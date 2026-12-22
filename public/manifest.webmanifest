@@ -1,0 +1,18 @@
+{
+  "name": "PlanoCorte 3D",
+  "short_name": "PlanoCorte",
+  "description": "Mide tu espacio en 3D, exporta planos gratuitos, diseña muebles/tabiques a medida y obtén tu lista de cortes.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "lang": "es",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
