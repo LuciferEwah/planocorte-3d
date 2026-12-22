@@ -401,10 +401,87 @@ select {
 
 .mini-floorplan {
   width: 100%;
-  max-height: 200px;
+  max-height: 220px;
   border-radius: 8px;
   background: #0f172a;
   border: 1px solid var(--border);
+}
+
+.interactive-plan {
+  touch-action: none;
+  user-select: none;
+}
+
+.drag-vertex {
+  cursor: grab;
+}
+
+.drag-vertex:active {
+  cursor: grabbing;
+}
+
+.active-chip {
+  border-color: var(--sky);
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--sky);
+}
+
+.install-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  background: rgba(56, 189, 248, 0.12);
+  border-bottom: 1px solid rgba(56, 189, 248, 0.3);
+  font-size: 0.76rem;
+  flex-shrink: 0;
+}
+
+.install-banner-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #e0f2fe;
+}
+
+.install-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.banner-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(15, 23, 42, 0.75);
+  color: var(--text);
+  text-decoration: none;
+  font-size: 0.73rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.banner-btn.primary {
+  background: var(--sky);
+  color: #0f172a;
+  border-color: var(--sky);
+}
+
+.banner-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 3px;
 }
 
 .vertex-list {

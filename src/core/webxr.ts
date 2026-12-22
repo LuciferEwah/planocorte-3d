@@ -1,6 +1,38 @@
 import type { Point2D } from './types';
 
 // Declaraciones mínimas locales para WebXR sin conflictos con lib.dom.d.ts
+interface XRTransformLike {
+  position: { x: number; y: number; z: number };
+}
+
+interface XRPoseLike {
+  transform: XRTransformLike;
+}
+
+interface XRHitTestResultLike {
+  getPose(baseSpace: XRReferenceSpaceLike): XRPoseLike | null;
+}
+
+interface XRHitTestSourceLike {
+  cancel(): void;
+}
+
+interface XRReferenceSpaceLike {
+  readonly _brand?: 'XRReferenceSpace';
+}
+
+interface XRFrameLike {
+  getHitTestResults(source: XRHitTestSourceLike): XRHitTestResultLike[];
+}
+
+interface XRSessionLike {
+  end(): Promise<void>;
+  addEventListener(type: string, listener: (event?: unknown) => void): void;
+  requestReferenceSpace(type: 'local' | 'viewer'): Promise<XRReferenceSpaceLike>;
+  requestHitTestSource?(options: { space: XRReferenceSpaceLike }): Promise<XRHitTestSourceLike>;
+  requestAnimationFrame(cb: (time: number, frame: XRFrameLike) => void): number;
+}
+
 interface XRSystemLike {
   isSessionSupported(mode: 'immersive-ar' | 'immersive-vr' | 'inline'): Promise<boolean>;
   requestSession(
@@ -10,11 +42,6 @@ interface XRSystemLike {
       optionalFeatures?: string[];
     }
   ): Promise<XRSessionLike>;
-}
-
-interface XRSessionLike {
-  end(): Promise<void>;
-  addEventListener(type: string, listener: () => void): void;
 }
 
 function getXR(): XRSystemLike | null {
@@ -44,7 +71,7 @@ export async function checkWebXRStatus(): Promise<WebXRSessionStatus> {
     return {
       supported: false,
       reason:
-        'Tu navegador no expone WebXR AR. En Android usa Chrome con ARCore; en iPhone/iPad se requiere app nativa con Apple RoomPlan (LiDAR) o usar el editor rápido de medidas aquí abajo.',
+        'Tu navegador no expone WebXR AR. En Android usa Chrome con ARCore; en iPhone/iPad usa una app con LiDAR (RoomPlan) e importa el .OBJ/.GLB aquí abajo, o arrastra las esquinas en el plano 2D.',
     };
   }
   const ok = await isWebXRARSupported();
@@ -52,7 +79,7 @@ export async function checkWebXRStatus(): Promise<WebXRSessionStatus> {
     return {
       supported: false,
       reason:
-        'Este dispositivo no soporta sesiones immersive-ar (requiere Android con ARCore o visor XR). Puedes ingresar las medidas manualmente o desde un plano en segundos.',
+        'Este dispositivo no soporta sesiones immersive-ar (requiere Android con ARCore o visor XR). Puedes importar un escaneo .OBJ/.GLB o arrastrar las esquinas en el plano 2D.',
     };
   }
   return {
@@ -61,30 +88,118 @@ export async function checkWebXRStatus(): Promise<WebXRSessionStatus> {
   };
 }
 
+export interface InteractiveAROptions {
+  onCornerCaptured: (pointMm: Point2D, total: number) => void;
+  onStatus?: (message: string) => void;
+}
+
 /**
- * Inicia una sesión AR básica para validar permisos de cámara/WebXR en móvil.
- * Nota: la captura continua de esquinas via hit-test se expande en la Fase 2.
+ * Inicia una sesión AR WebXR interactiva con hit-test.
+ * Cada toque en la pantalla registra una esquina (X, Z) en milímetros.
  */
-export async function launchBasicARProbe(): Promise<{ ok: boolean; message: string }> {
+export async function startInteractiveARCapture(
+  options: InteractiveAROptions
+): Promise<{ ok: boolean; message: string; points: Point2D[] }> {
   const xr = getXR();
   if (!xr) {
-    return { ok: false, message: 'WebXR no disponible en este navegador.' };
+    return { ok: false, message: 'WebXR no disponible en este navegador.', points: [] };
   }
+
+  let session: XRSessionLike | null = null;
+  let hitTestSource: XRHitTestSourceLike | null = null;
+  const captured: Point2D[] = [];
+  let latestHitMm: Point2D | null = null;
+
   try {
-    const session = await xr.requestSession('immersive-ar', {
+    session = await xr.requestSession('immersive-ar', {
       requiredFeatures: ['local'],
       optionalFeatures: ['hit-test', 'dom-overlay'],
     });
-    await session.end();
+
+    const localSpace = await session.requestReferenceSpace('local');
+    let viewerSpace: XRReferenceSpaceLike | null = null;
+
+    if (typeof session.requestHitTestSource === 'function') {
+      try {
+        viewerSpace = await session.requestReferenceSpace('viewer');
+        hitTestSource = await session.requestHitTestSource({ space: viewerSpace });
+      } catch {
+        hitTestSource = null;
+      }
+    }
+
+    const onFrame = (_time: number, frame: XRFrameLike) => {
+      if (!session) return;
+      if (hitTestSource) {
+        const hits = frame.getHitTestResults(hitTestSource);
+        if (hits.length > 0) {
+          const pose = hits[0].getPose(localSpace);
+          if (pose) {
+            latestHitMm = {
+              x: snapToGridMm(pose.transform.position.x * 1000, 10),
+              y: snapToGridMm(pose.transform.position.z * 1000, 10),
+            };
+          }
+        }
+      }
+      session.requestAnimationFrame(onFrame);
+    };
+
+    session.addEventListener('select', () => {
+      if (latestHitMm) {
+        captured.push(latestHitMm);
+        options.onCornerCaptured(latestHitMm, captured.length);
+      }
+    });
+
+    await new Promise<void>((resolve) => {
+      session!.addEventListener('end', () => resolve());
+      if (hitTestSource) {
+        session!.requestAnimationFrame(onFrame);
+        options.onStatus?.(
+          'Apunta al piso y toca la pantalla en cada esquina de la pieza. Cierra la sesión AR al terminar.'
+        );
+      } else {
+        // Fallback: si no hay hit-test activo, cierra limpiamente con mensaje guiado
+        session!.end().catch(() => resolve());
+      }
+    });
+
+    hitTestSource?.cancel();
+
+    if (captured.length >= 3) {
+      // Normalizar para que el mínimo sea (0, 0)
+      const minX = Math.min(...captured.map((p) => p.x));
+      const minY = Math.min(...captured.map((p) => p.y));
+      const normalized = captured.map((p) => ({ x: p.x - minX, y: p.y - minY }));
+      return {
+        ok: true,
+        message: `Se capturaron ${normalized.length} esquinas en AR y se cargaron al plano.`,
+        points: normalized,
+      };
+    }
+
     return {
       ok: true,
       message:
-        'Sesión WebXR AR iniciada correctamente. Por ahora usa el editor guiado de medidas para guardar los vértices exactos de tu habitación.',
+        captured.length > 0
+          ? `Se registraron ${captured.length} punto(s). Se necesitan al menos 3 esquinas para formar una habitación.`
+          : 'Sesión AR iniciada correctamente. Si tu dispositivo no envió puntos de hit-test, usa el editor táctil 2D.',
+      points: [],
     };
   } catch (err) {
+    hitTestSource?.cancel();
     const msg = err instanceof Error ? err.message : 'No se pudo iniciar AR.';
-    return { ok: false, message: `Error al abrir WebXR AR: ${msg}` };
+    return { ok: false, message: `Error al abrir WebXR AR: ${msg}`, points: [] };
   }
+}
+
+/**
+ * Redondea un valor en mm al múltiplo de grilla más cercano (por defecto 50 mm = 5 cm).
+ */
+export function snapToGridMm(valueMm: number, stepMm = 50): number {
+  const step = Math.max(1, stepMm);
+  return Math.round(valueMm / step) * step;
 }
 
 /**

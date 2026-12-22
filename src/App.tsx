@@ -1,10 +1,14 @@
 import { useEffect, useState } from 'react';
+import type * as THREE from 'three';
 import { Box, Download, RotateCcw, ScanLine, Scissors } from 'lucide-react';
 import { CapturePanel } from './components/CapturePanel';
 import { CutListPanel } from './components/CutListPanel';
 import { ExportPanel } from './components/ExportPanel';
+import { InstallBanner } from './components/InstallBanner';
 import { ModelBuilderPanel } from './components/ModelBuilderPanel';
 import { Viewport3D } from './components/Viewport3D';
+import { loadExternalScanFile } from './core/scanImporter';
+import { disposeObject3D } from './core/sceneBuilder';
 import {
   createInitialProjectState,
   type CustomModel,
@@ -38,6 +42,33 @@ export function App() {
   );
   const [explodeFactor, setExplodeFactor] = useState(0);
   const [showWalls, setShowWalls] = useState(true);
+  const [externalScan, setExternalScan] = useState<THREE.Group | null>(null);
+  const [externalScanName, setExternalScanName] = useState<string | null>(null);
+  const [scanScale, setScanScale] = useState(1);
+
+  useEffect(() => {
+    return () => {
+      if (externalScan) disposeObject3D(externalScan);
+    };
+  }, [externalScan]);
+
+  const handleLoadExternalScan = async (file: File) => {
+    const loaded = await loadExternalScanFile(file);
+    setExternalScan((prev) => {
+      if (prev) disposeObject3D(prev);
+      return loaded;
+    });
+    setExternalScanName(file.name);
+    setScanScale(1);
+  };
+
+  const handleClearExternalScan = () => {
+    setExternalScan((prev) => {
+      if (prev) disposeObject3D(prev);
+      return null;
+    });
+    setExternalScanName(null);
+  };
 
   useEffect(() => {
     try {
@@ -94,7 +125,7 @@ export function App() {
     <div className="app-shell">
       <header className="app-header no-print">
         <div className="brand">
-          <img src="/icon.svg" alt="PlanoCorte 3D" className="brand-icon" />
+          <img src="./icon.svg" alt="PlanoCorte 3D" className="brand-icon" />
           <div>
             <h1>PlanoCorte 3D</h1>
             <span className="brand-sub">Open-source · Espacio → 3D → Despiece</span>
@@ -111,6 +142,8 @@ export function App() {
         </button>
       </header>
 
+      <InstallBanner />
+
       <main className="app-main">
         <section className="viewport-pane no-print" aria-label="Visor 3D interactivo">
           <Viewport3D
@@ -121,6 +154,8 @@ export function App() {
             showWalls={showWalls}
             onToggleWalls={() => setShowWalls((v) => !v)}
             selectedModelId={selectedModelId}
+            externalScan={externalScan}
+            scanScale={scanScale}
           />
         </section>
 
@@ -161,6 +196,11 @@ export function App() {
               <CapturePanel
                 room={project.room}
                 onChangeRoom={(room) => setProject((prev) => ({ ...prev, room }))}
+                externalScanName={externalScanName}
+                scanScale={scanScale}
+                onLoadExternalScan={handleLoadExternalScan}
+                onChangeScanScale={setScanScale}
+                onClearExternalScan={handleClearExternalScan}
               />
             )}
             {activeTab === 'model' && (

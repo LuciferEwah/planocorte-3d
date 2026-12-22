@@ -7,6 +7,15 @@ Aplicación web móvil-first (PWA) **100% open-source** (licencia MIT) para:
 3. **Diseñar modelos a medida** dentro del espacio (estantería, mueble base, closet, escritorio, tabique divisorio) con **vista explotada** para ver cómo se separan todas las piezas.
 4. **Generar el inventario de cortes** automáticamente: despiece exacto en milímetros, cálculo de m², checklist de taller, optimizador visual de cortes en planchas estándar (`1830×2500 mm`, `1220×2440 mm` o personalizada), exportación a `.CSV` y vista imprimible/PDF.
 
+## Instalar en tu celular (desde este mismo GitHub)
+
+Puedes instalar **PlanoCorte 3D** directamente sin tiendas pagadas ni intermediarios:
+
+- **Android (Instalador `.APK` directo):** entra a [**Releases**](https://github.com/LuciferEwah/planocorte-3d/releases/latest) y descarga `PlanoCorte3D-android.apk`. El APK se compila automáticamente en GitHub Actions con Capacitor 6.
+- **Android y iPhone (App Web / PWA offline):** abre [**luciferewah.github.io/planocorte-3d**](https://luciferewah.github.io/planocorte-3d/) en tu celular:
+  - En **Android (Chrome):** toca **"Instalar App"** en el aviso superior (o menú `⋮ → Instalar aplicación`).
+  - En **iPhone / iPad (Safari):** toca **Compartir → Agregar a pantalla de inicio**.
+
 ## Flujo de trabajo
 
 ```text

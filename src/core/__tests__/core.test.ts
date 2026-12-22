@@ -6,6 +6,7 @@ import {
 } from '../exporters';
 import { aggregateCutList, generateModelPieces } from '../modelGenerator';
 import { optimizeSheetCuts } from '../sheetOptimizer';
+import { computeFloorAreaM2, computeWallLengthsMm, snapToGridMm } from '../webxr';
 import {
   createModelPreset,
   ROOM_PRESETS,
@@ -158,5 +159,20 @@ describe('exporters', () => {
     expect(csv.startsWith('\uFEFF')).toBe(true);
     expect(csv).toContain('Pieza,Modelo(s),Material');
     expect(csv.split('\n').length).toBeGreaterThan(3);
+  });
+});
+
+describe('geometry helpers (webxr)', () => {
+  it('snaps coordinates to grid step in mm', () => {
+    expect(snapToGridMm(123, 50)).toBe(100);
+    expect(snapToGridMm(126, 50)).toBe(150);
+    expect(snapToGridMm(0, 50)).toBe(0);
+    expect(snapToGridMm(-74, 50)).toBe(-50);
+  });
+
+  it('computes wall lengths and floor area accurately for rectangular room', () => {
+    const rect = ROOM_PRESETS.rectangular.room.vertices; // 4000 x 3200 mm
+    expect(computeWallLengthsMm(rect)).toEqual([4000, 3200, 4000, 3200]);
+    expect(computeFloorAreaM2(rect)).toBe(12.8);
   });
 });

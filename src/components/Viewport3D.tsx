@@ -18,6 +18,8 @@ interface Viewport3DProps {
   showWalls: boolean;
   onToggleWalls: () => void;
   selectedModelId: string | null;
+  externalScan: THREE.Group | null;
+  scanScale: number;
 }
 
 export function Viewport3D({
@@ -28,12 +30,15 @@ export function Viewport3D({
   showWalls,
   onToggleWalls,
   selectedModelId,
+  externalScan,
+  scanScale,
 }: Viewport3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const projectGroupRef = useRef<THREE.Group | null>(null);
+  const scanHolderRef = useRef<THREE.Group | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
 
   const resetCamera = () => {
@@ -95,6 +100,11 @@ export function Viewport3D({
     grid.position.y = -0.005;
     scene.add(grid);
     gridRef.current = grid;
+
+    const scanHolder = new THREE.Group();
+    scanHolder.name = 'Escaneo_Holder';
+    scene.add(scanHolder);
+    scanHolderRef.current = scanHolder;
 
     resetCamera();
 
@@ -159,6 +169,23 @@ export function Viewport3D({
       gridRef.current.position.set(bounds.centerX * MM_TO_M, -0.005, bounds.centerY * MM_TO_M);
     }
   }, [room, models, explodeFactor, showWalls, selectedModelId]);
+
+  // Montar/actualizar escaneo 3D externo sin destruir la malla al editar muebles
+  useEffect(() => {
+    const holder = scanHolderRef.current;
+    if (!holder) return;
+
+    while (holder.children.length > 0) {
+      holder.remove(holder.children[0]);
+    }
+
+    if (externalScan) {
+      const bounds = getRoomBounds(room);
+      externalScan.scale.setScalar(scanScale);
+      holder.position.set(bounds.centerX * MM_TO_M, 0, bounds.centerY * MM_TO_M);
+      holder.add(externalScan);
+    }
+  }, [externalScan, scanScale, room]);
 
   return (
     <div className="viewport-shell">
