@@ -5,8 +5,8 @@
 ## Cómo levantar el entorno local
 
 ```bash
-npm install
-npm run dev
+bun install
+bun run dev
 ```
 
 ## Cómo verificar cambios
@@ -14,8 +14,8 @@ npm run dev
 Antes de abrir un Pull Request, asegúrate de que las pruebas y el build pasen:
 
 ```bash
-npm test
-npm run build
+bun test
+bun run build
 ```
 
 ## Ideas donde se necesita ayuda

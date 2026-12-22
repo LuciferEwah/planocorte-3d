@@ -27,13 +27,13 @@ Aplicación web móvil-first (PWA) **100% open-source** (licencia MIT) para:
 
 ## Cómo ejecutarlo en local
 
-Requisitos: Node.js 18+.
+Requisitos: [Bun](https://bun.sh/) 1.x.
 
 ```bash
 git clone https://github.com/LuciferEwah/planocorte-3d.git
 cd planocorte-3d
-npm install
-npm run dev
+bun install
+bun run dev
 ```
 
 Para probarlo desde el celular en tu misma red Wi-Fi, el servidor Vite escucha en `host: true`: abre la dirección `http://<tu-ip-local>:5173` en el navegador de tu teléfono (para WebXR AR en Android se requiere HTTPS o `localhost`).
@@ -41,8 +41,8 @@ Para probarlo desde el celular en tu misma red Wi-Fi, el servidor Vite escucha e
 ## Pruebas y compilación
 
 ```bash
-npm test
-npm run build
+bun test
+bun run build
 ```
 
 ## Proyectos open-source de referencia
