@@ -89,6 +89,7 @@ select {
   min-height: 240px;
   flex-shrink: 0;
   border-bottom: 1px solid var(--border);
+  contain: layout style;
 }
 
 .viewport-shell {
@@ -116,9 +117,8 @@ select {
 }
 
 .hud-badge {
-  background: rgba(15, 23, 42, 0.78);
+  background: rgba(15, 23, 42, 0.92);
   border: 1px solid rgba(148, 163, 184, 0.25);
-  backdrop-filter: blur(8px);
   padding: 5px 10px;
   border-radius: 999px;
   font-size: 0.72rem;
@@ -153,9 +153,8 @@ select {
   left: 10px;
   right: 10px;
   bottom: 10px;
-  background: rgba(15, 23, 42, 0.82);
+  background: rgba(15, 23, 42, 0.92);
   border: 1px solid rgba(148, 163, 184, 0.25);
-  backdrop-filter: blur(8px);
   padding: 8px 12px;
   border-radius: 10px;
 }
@@ -180,6 +179,7 @@ select {
   display: flex;
   flex-direction: column;
   background: var(--bg);
+  contain: layout style;
 }
 
 .desktop-tabs {
@@ -888,9 +888,8 @@ select {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  background: rgba(15, 23, 42, 0.8);
+  background: rgba(15, 23, 42, 0.92);
   border: 1px solid rgba(148, 163, 184, 0.25);
-  backdrop-filter: blur(8px);
   padding: 3px;
   border-radius: 999px;
   pointer-events: auto;
@@ -917,9 +916,8 @@ select {
   left: 10px;
   bottom: 72px;
   max-width: 280px;
-  background: rgba(15, 23, 42, 0.92);
+  background: rgba(15, 23, 42, 0.95);
   border: 1px solid rgba(245, 158, 11, 0.6);
-  backdrop-filter: blur(10px);
   border-radius: 10px;
   padding: 9px 11px;
   display: flex;

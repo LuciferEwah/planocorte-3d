@@ -216,15 +216,43 @@ export function App() {
     });
   }, [project, activeProjectId]);
 
-  // Persistir cualquier cambio en la librería (incluido borrar un proyecto inactivo)
+  // Persistir con debounce (350 ms) para evitar micro-tirones al arrastrar en 2D o sliders
+  const pendingPersistRef = useRef<{ library: StoredProjectEntry[]; activeId: string } | null>(null);
+
   useEffect(() => {
-    try {
-      window.localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(library));
-      window.localStorage.setItem(ACTIVE_ID_KEY, activeProjectId);
-    } catch {
-      // Ignorar si almacenamiento local no está disponible
-    }
+    pendingPersistRef.current = { library, activeId: activeProjectId };
+    const timer = window.setTimeout(() => {
+      try {
+        window.localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(library));
+        window.localStorage.setItem(ACTIVE_ID_KEY, activeProjectId);
+        pendingPersistRef.current = null;
+      } catch {
+        // Ignorar si almacenamiento local no está disponible
+      }
+    }, 350);
+    return () => window.clearTimeout(timer);
   }, [library, activeProjectId]);
+
+  useEffect(() => {
+    const flush = () => {
+      const pending = pendingPersistRef.current;
+      if (!pending) return;
+      try {
+        window.localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(pending.library));
+        window.localStorage.setItem(ACTIVE_ID_KEY, pending.activeId);
+        pendingPersistRef.current = null;
+      } catch {
+        // Ignorar
+      }
+    };
+    window.addEventListener('beforeunload', flush);
+    window.addEventListener('pagehide', flush);
+    return () => {
+      flush();
+      window.removeEventListener('beforeunload', flush);
+      window.removeEventListener('pagehide', flush);
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -348,7 +376,7 @@ export function App() {
           <img src="./icon.svg" alt="PlanoCorte 3D" className="brand-icon" />
           <div>
             <h1>PlanoCorte 3D</h1>
-            <span className="brand-sub">{project.room.name} · v0.2</span>
+            <span className="brand-sub">{project.room.name} · v0.2.1</span>
           </div>
         </div>
         <div className="hud-actions">

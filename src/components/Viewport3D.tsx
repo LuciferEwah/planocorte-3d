@@ -46,6 +46,7 @@ export function Viewport3D({
 }: Viewport3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const projectGroupRef = useRef<THREE.Group | null>(null);
@@ -100,14 +101,25 @@ export function Viewport3D({
     const camera = new THREE.PerspectiveCamera(45, width / height, 0.05, 100);
     cameraRef.current = camera;
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const isCoarsePointer =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches;
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isCoarsePointer ? 1.5 : 2));
     renderer.setSize(width, height);
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = true;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.04;
     container.appendChild(renderer.domElement);
+    rendererRef.current = renderer;
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -117,16 +129,17 @@ export function Viewport3D({
     controls.maxDistance = 32;
     controlsRef.current = controls;
 
-    // Iluminación con sombras suaves
+    // Iluminación con sombras suaves cacheadas (0 costo de shadow-pass al rotar)
     const hemi = new THREE.HemisphereLight(0xf8fafc, 0x334155, 1.08);
     hemi.position.set(0, 10, 0);
     scene.add(hemi);
 
+    const shadowRes = isCoarsePointer ? 512 : 1024;
     const dir = new THREE.DirectionalLight(0xffffff, 1.15);
     dir.position.set(6, 11, 7);
     dir.castShadow = true;
-    dir.shadow.mapSize.width = 1024;
-    dir.shadow.mapSize.height = 1024;
+    dir.shadow.mapSize.width = shadowRes;
+    dir.shadow.mapSize.height = shadowRes;
     dir.shadow.camera.near = 1;
     dir.shadow.camera.far = 30;
     const s = 6;
@@ -191,20 +204,23 @@ export function Viewport3D({
 
     let animId = 0;
     let disposed = false;
-    let framesLeft = 12;
+    let isInteracting = false;
+    let framesLeft = 16;
 
     const renderLoop = () => {
       animId = 0;
       if (disposed || document.hidden) return;
       controls.update();
       renderer.render(scene, camera);
-      framesLeft -= 1;
-      if (framesLeft > 0) {
+      if (!isInteracting) {
+        framesLeft -= 1;
+      }
+      if (isInteracting || framesLeft > 0) {
         animId = requestAnimationFrame(renderLoop);
       }
     };
 
-    const requestRender = (frames = 2) => {
+    const requestRender = (frames = 4) => {
       if (disposed || document.hidden) return;
       framesLeft = Math.max(framesLeft, frames);
       if (animId === 0) {
@@ -213,12 +229,20 @@ export function Viewport3D({
     };
     requestRenderRef.current = requestRender;
 
-    const onControlChange = () => requestRender(6);
-    const onControlStart = () => requestRender(12);
-    const onControlEnd = () => requestRender(45);
+    const onControlChange = () => requestRender(10);
+    const onControlStart = () => {
+      isInteracting = true;
+      requestRender(60);
+    };
+    const onControlEnd = () => {
+      isInteracting = false;
+      requestRender(60);
+    };
+    const onWheel = () => requestRender(45);
     controls.addEventListener('change', onControlChange);
     controls.addEventListener('start', onControlStart);
     controls.addEventListener('end', onControlEnd);
+    renderer.domElement.addEventListener('wheel', onWheel, { passive: true });
 
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -251,12 +275,14 @@ export function Viewport3D({
       controls.removeEventListener('change', onControlChange);
       controls.removeEventListener('start', onControlStart);
       controls.removeEventListener('end', onControlEnd);
+      renderer.domElement.removeEventListener('wheel', onWheel);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (animId !== 0) cancelAnimationFrame(animId);
       renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
       renderer.domElement.removeEventListener('pointerup', handlePointerUp);
       resizeObserver.disconnect();
       controls.dispose();
+      rendererRef.current = null;
       if (projectGroupRef.current) {
         disposeObject3D(projectGroupRef.current);
         scene.remove(projectGroupRef.current);
@@ -318,6 +344,7 @@ export function Viewport3D({
       dirLightRef.current.shadow.camera.bottom = -halfSpan;
       dirLightRef.current.shadow.camera.updateProjectionMatrix();
     }
+    if (rendererRef.current) rendererRef.current.shadowMap.needsUpdate = true;
     requestRenderRef.current(3);
   }, [room, models, showWalls, selectedModelId, selectedPiece?.pieceId, showPhysics]);
 
@@ -325,6 +352,7 @@ export function Viewport3D({
   useEffect(() => {
     if (!projectGroupRef.current) return;
     applyExplodeFactor(projectGroupRef.current, explodeFactor);
+    if (rendererRef.current) rendererRef.current.shadowMap.needsUpdate = true;
     requestRenderRef.current(2);
   }, [explodeFactor]);
 
@@ -381,6 +409,7 @@ export function Viewport3D({
       );
       holder.add(externalScan);
     }
+    if (rendererRef.current) rendererRef.current.shadowMap.needsUpdate = true;
     requestRenderRef.current(3);
   }, [externalScan, scanTransform, room]);
 
