@@ -7,10 +7,10 @@ import {
   Plus,
   Redo2,
   RotateCcw,
-  ScanLine,
   Scissors,
   Trash2,
   Undo2,
+  Video,
 } from 'lucide-react';
 import { CapturePanel } from './components/CapturePanel';
 import { CutListPanel } from './components/CutListPanel';
@@ -379,7 +379,7 @@ export function App() {
           <img src="./icon.svg" alt="PlanoCorte 3D" className="brand-icon" />
           <div>
             <h1>PlanoCorte 3D</h1>
-            <span className="brand-sub">{project.room.name} · v0.2.2</span>
+            <span className="brand-sub">{project.room.name} · v0.3.0</span>
           </div>
         </div>
         <div className="hud-actions">
@@ -489,7 +489,7 @@ export function App() {
               className={`tab-btn ${activeTab === 'capture' ? 'active' : ''}`}
               onClick={() => setActiveTab('capture')}
             >
-              <ScanLine size={16} /> Espacio
+              <Video size={16} /> Grabar
             </button>
             <button
               type="button"
@@ -518,7 +518,7 @@ export function App() {
             {activeTab === 'capture' && (
               <CapturePanel
                 room={project.room}
-                onChangeRoom={(room) => commitProject((prev) => ({ ...prev, room }))}
+                onChangeRoom={(room, opts) => commitProject((prev) => ({ ...prev, room }), opts)}
                 externalScanName={externalScanName}
                 externalScanMeta={externalScanMeta}
                 scanFootprint2D={scanFootprint2D}
@@ -596,8 +596,8 @@ export function App() {
           className={`mobile-nav-btn ${activeTab === 'capture' ? 'active' : ''}`}
           onClick={() => setActiveTab('capture')}
         >
-          <ScanLine size={19} />
-          <span>Espacio</span>
+          <Video size={19} />
+          <span>Grabar</span>
         </button>
         <button
           type="button"

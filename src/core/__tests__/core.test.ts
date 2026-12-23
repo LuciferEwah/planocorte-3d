@@ -17,6 +17,17 @@ import {
   generateModelPieces,
 } from '../modelGenerator';
 import { optimizeSheetCuts } from '../sheetOptimizer';
+import {
+  deleteRecordedCapture,
+  listRecordedCaptures,
+  saveRecordedCapture,
+} from '../captureStorage';
+import {
+  buildRoomVerticesFromCaptures,
+  estimateCeilingHeightMm,
+  estimateFloorDistanceMm,
+  projectCornerPointMm,
+} from '../roomRecorder';
 import { analyzeModelPhysics } from '../physicsEngine';
 import {
   applyExplodeFactor,
@@ -592,5 +603,69 @@ describe('physicsEngine (peso, centro de gravedad y anclajes)', () => {
     expect(mGroup?.position.z).toBeCloseTo(1.4, 4);
     expect(mGroup?.rotation.y).toBeCloseTo(Math.PI / 2, 4);
     disposeObject3D(group);
+  });
+});
+
+describe('roomRecorder & captureStorage', () => {
+  it('estimates floor distance, ceiling height, and polar projections accurately', () => {
+    expect(estimateFloorDistanceMm(1500, 45)).toBeCloseTo(1500, -1);
+    expect(estimateFloorDistanceMm(1500, 1)).toBeLessThanOrEqual(12000);
+    expect(estimateFloorDistanceMm(1500, 89)).toBeGreaterThanOrEqual(500);
+
+    expect(projectCornerPointMm(2000, 0)).toEqual({ x: 2000, y: 0 });
+    expect(projectCornerPointMm(2000, 90)).toEqual({ x: 0, y: 2000 });
+    expect(projectCornerPointMm(2000, 180)).toEqual({ x: -2000, y: 0 });
+
+    expect(estimateCeilingHeightMm(1500, 2000, 45)).toBeCloseTo(3500, -1);
+    expect(estimateCeilingHeightMm(1500, 2000, 80)).toBeLessThanOrEqual(5000);
+  });
+
+  it('builds normalized room polygon from captured corners and deduplicates close points', () => {
+    const corners = [
+      { id: 'c1', label: 'P1', pointMm: { x: 0, y: 0 }, distanceMm: 2000, headingDeg: 0, tiltDownDeg: 35 },
+      { id: 'c1b', label: 'P1b', pointMm: { x: 30, y: 20 }, distanceMm: 2000, headingDeg: 1, tiltDownDeg: 35 },
+      { id: 'c2', label: 'P2', pointMm: { x: 4000, y: 0 }, distanceMm: 4000, headingDeg: 0, tiltDownDeg: 20 },
+      { id: 'c3', label: 'P3', pointMm: { x: 4000, y: 3000 }, distanceMm: 5000, headingDeg: 37, tiltDownDeg: 16 },
+      { id: 'c4', label: 'P4', pointMm: { x: 0, y: 3000 }, distanceMm: 3000, headingDeg: 90, tiltDownDeg: 26 },
+    ];
+    const verts = buildRoomVerticesFromCaptures(corners, 50);
+    expect(verts).toHaveLength(4);
+    expect(Math.min(...verts.map((v) => v.x))).toBe(0);
+    expect(Math.min(...verts.map((v) => v.y))).toBe(0);
+    expect(computeFloorAreaM2(verts)).toBe(12);
+  });
+
+  it('persists, lists newest-first, and deletes captures in fallback memory store', async () => {
+    await saveRecordedCapture({
+      id: 'cap-old',
+      name: 'Pieza Antigua',
+      createdAt: 1000,
+      durationSec: 12,
+      mimeType: 'video/webm',
+      keyframes: [],
+      vertices: ROOM_PRESETS.rectangular.room.vertices,
+      ceilingHeightMm: 2400,
+      areaM2: 12.8,
+    });
+    await saveRecordedCapture({
+      id: 'cap-new',
+      name: 'Cocina Nueva',
+      createdAt: 2000,
+      durationSec: 18,
+      mimeType: 'video/mp4',
+      keyframes: [],
+      vertices: ROOM_PRESETS.cocina.room.vertices,
+      ceilingHeightMm: 2400,
+      areaM2: 8.64,
+    });
+
+    const list = await listRecordedCaptures();
+    expect(list.length).toBeGreaterThanOrEqual(2);
+    expect(list[0].id).toBe('cap-new');
+
+    await deleteRecordedCapture('cap-new');
+    await deleteRecordedCapture('cap-old');
+    const after = await listRecordedCaptures();
+    expect(after.find((c) => c.id === 'cap-new')).toBeUndefined();
   });
 });

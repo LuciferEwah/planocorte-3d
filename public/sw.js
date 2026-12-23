@@ -1,4 +1,4 @@
-const CACHE_NAME = 'planocorte-3d-v2.2';
+const CACHE_NAME = 'planocorte-3d-v3.0';
 const PRECACHE_URLS = [
   './',
   './index.html',

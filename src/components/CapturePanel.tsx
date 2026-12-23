@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Camera, DoorOpen, Plus, Ruler, Sparkles, Trash2, Upload, X } from 'lucide-react';
+import { DoorOpen, Plus, Ruler, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { Floorplan2DEditor } from './Floorplan2DEditor';
+import { RoomRecorderStudio } from './RoomRecorderStudio';
 import { getRoomBounds } from '../core/sceneBuilder';
 import {
   DEFAULT_SCAN_TRANSFORM,
@@ -21,7 +22,7 @@ import {
 
 interface CapturePanelProps {
   room: RoomConfig;
-  onChangeRoom: (room: RoomConfig) => void;
+  onChangeRoom: (room: RoomConfig, options?: { coalesce?: boolean }) => void;
   externalScanName: string | null;
   externalScanMeta: { boundsMm: { widthMm: number; heightMm: number; depthMm: number }; triangleCount: number } | null;
   scanFootprint2D: Point2D[];
@@ -83,16 +84,36 @@ export function CapturePanel({
       });
       setArFeedback(res.message);
       if (res.ok && res.points.length >= 3) {
-        onChangeRoom({
-          ...room,
-          vertices: res.points,
-          openings: [],
-        });
+        onChangeRoom(
+          {
+            ...room,
+            vertices: res.points,
+            openings: [],
+          },
+          { coalesce: false }
+        );
       }
     } finally {
       arCtrlRef.current = null;
       setArActive(false);
     }
+  };
+
+  const handleApplyCapturedRoom = (payload: {
+    name: string;
+    vertices: Point2D[];
+    ceilingHeightMm: number;
+  }) => {
+    onChangeRoom(
+      {
+        ...room,
+        name: payload.name,
+        vertices: payload.vertices,
+        ceilingHeightMm: payload.ceilingHeightMm,
+        openings: [],
+      },
+      { coalesce: false }
+    );
   };
 
   const handleScanFileChange = async (file: File | null) => {
@@ -134,13 +155,18 @@ export function CapturePanel({
     const ceilingHeightMm = externalScanMeta
       ? Math.max(2000, Math.min(4500, snapToGridMm(externalScanMeta.boundsMm.heightMm * scale, 50)))
       : room.ceilingHeightMm;
-    onChangeRoom({
-      ...room,
-      vertices: normalized,
-      ceilingHeightMm,
-      openings: [],
-    });
-    setScanFeedback(`Contorno calcado al plano (${normalized.length} esquinas, cielo ${(ceilingHeightMm / 1000).toFixed(2)} m).`);
+    onChangeRoom(
+      {
+        ...room,
+        vertices: normalized,
+        ceilingHeightMm,
+        openings: [],
+      },
+      { coalesce: false }
+    );
+    setScanFeedback(
+      `Contorno calcado al plano (${normalized.length} esquinas, cielo ${(ceilingHeightMm / 1000).toFixed(2)} m).`
+    );
   };
 
   const bounds = getRoomBounds(room);
@@ -156,16 +182,19 @@ export function CapturePanel({
   const addVertex = () => {
     const last = room.vertices[room.vertices.length - 1] ?? { x: 0, y: 0 };
     const nextPt: Point2D = { x: last.x + 1000, y: last.y };
-    onChangeRoom({ ...room, vertices: [...room.vertices, nextPt] });
+    onChangeRoom({ ...room, vertices: [...room.vertices, nextPt] }, { coalesce: false });
   };
 
   const removeVertex = (index: number) => {
     if (room.vertices.length <= 3) return;
-    onChangeRoom({
-      ...room,
-      vertices: room.vertices.filter((_, i) => i !== index),
-      openings: openings.filter((o) => o.wallIndex < room.vertices.length - 1),
-    });
+    onChangeRoom(
+      {
+        ...room,
+        vertices: room.vertices.filter((_, i) => i !== index),
+        openings: openings.filter((o) => o.wallIndex < room.vertices.length - 1),
+      },
+      { coalesce: false }
+    );
   };
 
   const applyRectSize = (widthMm: number, depthMm: number) => {
@@ -192,7 +221,7 @@ export function CapturePanel({
       heightMm: kind === 'door' ? 2050 : 1200,
       sillHeightMm: kind === 'door' ? 0 : 900,
     };
-    onChangeRoom({ ...room, openings: [...openings, nextOpening] });
+    onChangeRoom({ ...room, openings: [...openings, nextOpening] }, { coalesce: false });
   };
 
   const updateOpening = (id: string, patch: Partial<WallOpening>) => {
@@ -212,212 +241,53 @@ export function CapturePanel({
   const applyWallSegments = () => {
     const pts = buildVerticesFromWallSegments(wallSegments);
     if (pts.length >= 3) {
-      onChangeRoom({ ...room, vertices: pts, openings: [] });
+      onChangeRoom({ ...room, vertices: pts, openings: [] }, { coalesce: false });
       setArFeedback(`Plano generado desde ${wallSegments.length} muros (${pts.length} esquinas).`);
     }
   };
 
   return (
     <div className="panel-section">
-      <h2 className="panel-title">1. Capturar Espacio 3D</h2>
-      <p className="panel-desc">
-        Escanea con AR, importa un escaneo LiDAR (<code>.obj/.glb/.usdz/.stl</code>), ingresa muros
-        con huincha/láser o arrastra las esquinas del plano 2D.
-      </p>
+      {/* #1 Experiencia principal al abrir la app: Grabar y guardar el espacio */}
+      <RoomRecorderStudio
+        currentRoomName={room.name}
+        currentCeilingHeightMm={room.ceilingHeightMm}
+        xrSupported={Boolean(xrStatus?.supported)}
+        onStartWebXR={handleARClick}
+        onApplyCapturedRoom={handleApplyCapturedRoom}
+      />
 
-      <div className="card">
-        <div className="card-header">
-          <Camera size={18} className="accent-sky" />
-          <strong>Escáner AR móvil (WebXR)</strong>
-        </div>
-        <p className="muted-text">
-          {xrStatus
-            ? xrStatus.reason
-            : 'Comprobando si tu navegador soporta WebXR immersive-ar...'}
-        </p>
-        <button
-          type="button"
-          className="btn-primary full-width"
-          onClick={handleARClick}
-          disabled={!xrStatus?.supported}
-        >
-          <Camera size={16} />
-          {xrStatus?.supported
-            ? 'Escanear habitación con AR (WebXR)'
-            : 'AR no disponible en este navegador'}
-        </button>
-        {arFeedback && <p className="info-note">{arFeedback}</p>}
+      {arFeedback && <p className="info-note">{arFeedback}</p>}
 
-        {/* Contenedor DOM Overlay para sesiones ARCore en Android */}
-        <div ref={overlayRef} className={arActive ? 'ar-overlay active' : 'ar-overlay'}>
-          {arActive && (
-            <div className="ar-overlay-bar">
-              <span>{arFeedback ?? 'Apunta al piso y toca cada esquina'}</span>
-              <div className="row-actions">
-                <button
-                  type="button"
-                  className="chip-btn"
-                  onClick={() => arCtrlRef.current?.undoLast()}
-                >
-                  Deshacer
-                </button>
-                <button
-                  type="button"
-                  className="banner-btn primary"
-                  onClick={() => arCtrlRef.current?.finish()}
-                >
-                  Finalizar
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      <div className="card">
-        <div className="card-header between">
-          <strong>Importar escaneo 3D (.OBJ / .GLB / .USDZ / .STL)</strong>
-          {externalScanName && (
-            <button
-              type="button"
-              className="icon-danger-btn"
-              onClick={() => {
-                onClearExternalScan();
-                setScanFeedback(null);
-              }}
-              title="Quitar escaneo de referencia"
-            >
-              <X size={14} />
-            </button>
-          )}
-        </div>
-        <p className="muted-text">
-          Compatible con Apple RoomPlan (<code>.usdz</code>), OpenPlan3D, Polycam y Scaniverse.
-        </p>
-        <button
-          type="button"
-          className="btn-secondary full-width"
-          onClick={() => scanInputRef.current?.click()}
-        >
-          <Upload size={16} />{' '}
-          {externalScanName ? `Cambiar: ${externalScanName}` : 'Subir archivo 3D'}
-        </button>
-        <input
-          ref={scanInputRef}
-          type="file"
-          accept=".obj,.glb,.gltf,.usdz,.stl"
-          hidden
-          onChange={(e) => handleScanFileChange(e.target.files?.[0] ?? null)}
-        />
-        {externalScanName && (
-          <>
-            {externalScanMeta && (
-              <div className="muted-text mono">
-                {externalScanMeta.boundsMm.widthMm}×{externalScanMeta.boundsMm.depthMm}×
-                {externalScanMeta.boundsMm.heightMm} mm ·{' '}
-                {externalScanMeta.triangleCount.toLocaleString()} triángulos
-              </div>
-            )}
-            <div className="preset-row">
-              {[
-                { label: '1× (m)', value: 1 },
-                { label: '0.01× (cm→m)', value: 0.01 },
-                { label: '0.001× (mm→m)', value: 0.001 },
-              ].map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  className={`chip-btn ${scanTransform.scale === opt.value ? 'active-chip' : ''}`}
-                  onClick={() => onChangeScanTransform({ ...scanTransform, scale: opt.value })}
-                >
-                  {opt.label}
-                </button>
-              ))}
+      {/* Contenedor DOM Overlay para sesiones ARCore en Android */}
+      <div ref={overlayRef} className={arActive ? 'ar-overlay active' : 'ar-overlay'}>
+        {arActive && (
+          <div className="ar-overlay-bar">
+            <span>{arFeedback ?? 'Apunta al piso y toca cada esquina'}</span>
+            <div className="row-actions">
               <button
                 type="button"
                 className="chip-btn"
-                onClick={() => onChangeScanTransform({ ...DEFAULT_SCAN_TRANSFORM })}
+                onClick={() => arCtrlRef.current?.undoLast()}
               >
-                Reset
+                Deshacer
               </button>
-            </div>
-            <div className="grid-3">
-              <label className="field">
-                <span>Despl. X (mm)</span>
-                <input
-                  type="number"
-                  step={50}
-                  value={scanTransform.offsetXMm}
-                  onChange={(e) =>
-                    onChangeScanTransform({
-                      ...scanTransform,
-                      offsetXMm: Number(e.target.value) || 0,
-                    })
-                  }
-                />
-              </label>
-              <label className="field">
-                <span>Despl. Z (mm)</span>
-                <input
-                  type="number"
-                  step={50}
-                  value={scanTransform.offsetZMm}
-                  onChange={(e) =>
-                    onChangeScanTransform({
-                      ...scanTransform,
-                      offsetZMm: Number(e.target.value) || 0,
-                    })
-                  }
-                />
-              </label>
-              <label className="field">
-                <span>Giro (°)</span>
-                <input
-                  type="number"
-                  step={15}
-                  value={scanTransform.rotationDeg}
-                  onChange={(e) =>
-                    onChangeScanTransform({
-                      ...scanTransform,
-                      rotationDeg: Number(e.target.value) || 0,
-                    })
-                  }
-                />
-              </label>
-            </div>
-            <label className="field">
-              <span>Opacidad guía ({Math.round(scanTransform.opacity * 100)}%)</span>
-              <input
-                type="range"
-                min={0.1}
-                max={1}
-                step={0.05}
-                value={scanTransform.opacity}
-                onChange={(e) =>
-                  onChangeScanTransform({
-                    ...scanTransform,
-                    opacity: parseFloat(e.target.value),
-                  })
-                }
-              />
-            </label>
-            {scanFootprint2D.length >= 3 && (
               <button
                 type="button"
-                className="btn-primary full-width"
-                onClick={handleTraceScanToRoom}
+                className="banner-btn primary"
+                onClick={() => arCtrlRef.current?.finish()}
               >
-                <Sparkles size={16} /> Calcar contorno al plano
+                Finalizar
               </button>
-            )}
-          </>
+            </div>
+          </div>
         )}
-        {scanFeedback && <p className="info-note">{scanFeedback}</p>}
       </div>
 
+      {/* #2 Ajustar el plano 2D construido desde la grabación */}
       <div className="card">
         <div className="card-header between">
-          <strong>Plano 2D táctil</strong>
+          <strong>Plano 2D del espacio (editable)</strong>
           <div className="row-actions">
             {[50, 10].map((step) => (
               <button
@@ -457,7 +327,7 @@ export function CapturePanel({
               key={key}
               type="button"
               className="chip-btn"
-              onClick={() => onChangeRoom(structuredClone(preset.room))}
+              onClick={() => onChangeRoom(structuredClone(preset.room), { coalesce: false })}
             >
               {preset.label}
             </button>
@@ -635,7 +505,148 @@ export function CapturePanel({
         )}
       </div>
 
-      {/* Medir muro por muro (cinta / medidor láser) */}
+      {/* Herramientas avanzadas secundarias: Importar malla 3D, muro por muro, vértices */}
+      <div className="card">
+        <div className="card-header between">
+          <strong>Importar escaneo 3D (.OBJ / .GLB / .USDZ / .STL)</strong>
+          {externalScanName && (
+            <button
+              type="button"
+              className="icon-danger-btn"
+              onClick={() => {
+                onClearExternalScan();
+                setScanFeedback(null);
+              }}
+              title="Quitar escaneo de referencia"
+            >
+              <X size={14} />
+            </button>
+          )}
+        </div>
+        <p className="muted-text">
+          Compatible con Apple RoomPlan (<code>.usdz</code>), OpenPlan3D, Polycam y Scaniverse.
+        </p>
+        <button
+          type="button"
+          className="btn-secondary full-width"
+          onClick={() => scanInputRef.current?.click()}
+        >
+          <Upload size={16} />{' '}
+          {externalScanName ? `Cambiar: ${externalScanName}` : 'Subir archivo 3D'}
+        </button>
+        <input
+          ref={scanInputRef}
+          type="file"
+          accept=".obj,.glb,.gltf,.usdz,.stl"
+          hidden
+          onChange={(e) => handleScanFileChange(e.target.files?.[0] ?? null)}
+        />
+        {externalScanName && (
+          <>
+            {externalScanMeta && (
+              <div className="muted-text mono">
+                {externalScanMeta.boundsMm.widthMm}×{externalScanMeta.boundsMm.depthMm}×
+                {externalScanMeta.boundsMm.heightMm} mm ·{' '}
+                {externalScanMeta.triangleCount.toLocaleString()} triángulos
+              </div>
+            )}
+            <div className="preset-row">
+              {[
+                { label: '1× (m)', value: 1 },
+                { label: '0.01× (cm→m)', value: 0.01 },
+                { label: '0.001× (mm→m)', value: 0.001 },
+              ].map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`chip-btn ${scanTransform.scale === opt.value ? 'active-chip' : ''}`}
+                  onClick={() => onChangeScanTransform({ ...scanTransform, scale: opt.value })}
+                >
+                  {opt.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="chip-btn"
+                onClick={() => onChangeScanTransform({ ...DEFAULT_SCAN_TRANSFORM })}
+              >
+                Reset
+              </button>
+            </div>
+            <div className="grid-3">
+              <label className="field">
+                <span>Despl. X (mm)</span>
+                <input
+                  type="number"
+                  step={50}
+                  value={scanTransform.offsetXMm}
+                  onChange={(e) =>
+                    onChangeScanTransform({
+                      ...scanTransform,
+                      offsetXMm: Number(e.target.value) || 0,
+                    })
+                  }
+                />
+              </label>
+              <label className="field">
+                <span>Despl. Z (mm)</span>
+                <input
+                  type="number"
+                  step={50}
+                  value={scanTransform.offsetZMm}
+                  onChange={(e) =>
+                    onChangeScanTransform({
+                      ...scanTransform,
+                      offsetZMm: Number(e.target.value) || 0,
+                    })
+                  }
+                />
+              </label>
+              <label className="field">
+                <span>Giro (°)</span>
+                <input
+                  type="number"
+                  step={15}
+                  value={scanTransform.rotationDeg}
+                  onChange={(e) =>
+                    onChangeScanTransform({
+                      ...scanTransform,
+                      rotationDeg: Number(e.target.value) || 0,
+                    })
+                  }
+                />
+              </label>
+            </div>
+            <label className="field">
+              <span>Opacidad guía ({Math.round(scanTransform.opacity * 100)}%)</span>
+              <input
+                type="range"
+                min={0.1}
+                max={1}
+                step={0.05}
+                value={scanTransform.opacity}
+                onChange={(e) =>
+                  onChangeScanTransform({
+                    ...scanTransform,
+                    opacity: parseFloat(e.target.value),
+                  })
+                }
+              />
+            </label>
+            {scanFootprint2D.length >= 3 && (
+              <button
+                type="button"
+                className="btn-primary full-width"
+                onClick={handleTraceScanToRoom}
+              >
+                <Sparkles size={16} /> Calcar contorno al plano
+              </button>
+            )}
+          </>
+        )}
+        {scanFeedback && <p className="info-note">{scanFeedback}</p>}
+      </div>
+
       <div className="card">
         <div className="card-header between">
           <div className="card-header">
