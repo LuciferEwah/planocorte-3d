@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { DoorOpen, Plus, Ruler, Sparkles, Trash2, Upload, X } from 'lucide-react';
-import { Floorplan2DEditor } from './Floorplan2DEditor';
 import { RoomRecorderStudio } from './RoomRecorderStudio';
 import { getRoomBounds } from '../core/sceneBuilder';
 import {
@@ -21,8 +20,10 @@ import {
 } from '../core/webxr';
 
 interface CapturePanelProps {
+  section?: 'record' | 'settings';
   room: RoomConfig;
   onChangeRoom: (room: RoomConfig, options?: { coalesce?: boolean }) => void;
+  onOpenPlan?: () => void;
   externalScanName: string | null;
   externalScanMeta: { boundsMm: { widthMm: number; heightMm: number; depthMm: number }; triangleCount: number } | null;
   scanFootprint2D: Point2D[];
@@ -33,8 +34,10 @@ interface CapturePanelProps {
 }
 
 export function CapturePanel({
+  section = 'settings',
   room,
   onChangeRoom,
+  onOpenPlan,
   externalScanName,
   externalScanMeta,
   scanFootprint2D,
@@ -52,7 +55,6 @@ export function CapturePanel({
     { lengthMm: 3200, turnDeg: 90 },
     { lengthMm: 4000, turnDeg: 90 },
   ]);
-  const [snapStepMm, setSnapStepMm] = useState(50);
 
   const scanInputRef = useRef<HTMLInputElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
@@ -114,6 +116,7 @@ export function CapturePanel({
       },
       { coalesce: false }
     );
+    onOpenPlan?.();
   };
 
   const handleScanFileChange = async (file: File | null) => {
@@ -246,71 +249,56 @@ export function CapturePanel({
     }
   };
 
+  if (section === 'record') {
+    return (
+      <div className="panel-section">
+        <RoomRecorderStudio
+          currentRoomName={room.name}
+          currentCeilingHeightMm={room.ceilingHeightMm}
+          xrSupported={Boolean(xrStatus?.supported)}
+          onStartWebXR={handleARClick}
+          onApplyCapturedRoom={handleApplyCapturedRoom}
+        />
+
+        {onOpenPlan && (
+          <button type="button" className="btn-secondary full-width" onClick={onOpenPlan}>
+            Ir directo a ver el plano (3D / 2D) →
+          </button>
+        )}
+
+        {arFeedback && <p className="info-note">{arFeedback}</p>}
+
+        {/* Contenedor DOM Overlay para sesiones ARCore en Android */}
+        <div ref={overlayRef} className={arActive ? 'ar-overlay active' : 'ar-overlay'}>
+          {arActive && (
+            <div className="ar-overlay-bar">
+              <span>{arFeedback ?? 'Apunta al piso y toca cada esquina'}</span>
+              <div className="row-actions">
+                <button
+                  type="button"
+                  className="chip-btn"
+                  onClick={() => arCtrlRef.current?.undoLast()}
+                >
+                  Deshacer
+                </button>
+                <button
+                  type="button"
+                  className="banner-btn primary"
+                  onClick={() => arCtrlRef.current?.finish()}
+                >
+                  Finalizar
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="panel-section">
-      {/* #1 Experiencia principal al abrir la app: Grabar y guardar el espacio */}
-      <RoomRecorderStudio
-        currentRoomName={room.name}
-        currentCeilingHeightMm={room.ceilingHeightMm}
-        xrSupported={Boolean(xrStatus?.supported)}
-        onStartWebXR={handleARClick}
-        onApplyCapturedRoom={handleApplyCapturedRoom}
-      />
-
-      {arFeedback && <p className="info-note">{arFeedback}</p>}
-
-      {/* Contenedor DOM Overlay para sesiones ARCore en Android */}
-      <div ref={overlayRef} className={arActive ? 'ar-overlay active' : 'ar-overlay'}>
-        {arActive && (
-          <div className="ar-overlay-bar">
-            <span>{arFeedback ?? 'Apunta al piso y toca cada esquina'}</span>
-            <div className="row-actions">
-              <button
-                type="button"
-                className="chip-btn"
-                onClick={() => arCtrlRef.current?.undoLast()}
-              >
-                Deshacer
-              </button>
-              <button
-                type="button"
-                className="banner-btn primary"
-                onClick={() => arCtrlRef.current?.finish()}
-              >
-                Finalizar
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* #2 Ajustar el plano 2D construido desde la grabación */}
-      <div className="card">
-        <div className="card-header between">
-          <strong>Plano 2D del espacio (editable)</strong>
-          <div className="row-actions">
-            {[50, 10].map((step) => (
-              <button
-                key={step}
-                type="button"
-                className={`chip-btn ${snapStepMm === step ? 'active-chip' : ''}`}
-                onClick={() => setSnapStepMm(step)}
-              >
-                {step}mm
-              </button>
-            ))}
-          </div>
-        </div>
-        <Floorplan2DEditor
-          mode="room"
-          room={room}
-          snapStepMm={snapStepMm}
-          scanFootprint2D={scanFootprint2D}
-          scanTransform={scanTransform}
-          onChangeRoom={onChangeRoom}
-        />
-      </div>
-
+      {/* Ajustes del plano: presets, medidas, puertas/ventanas, escaneo 3D y vértices */}
       <div className="card">
         <label className="field">
           <span>Nombre del espacio</span>

@@ -21,6 +21,8 @@ export interface PieceUserData {
 }
 
 const woodTextureCache = new Map<string, THREE.CanvasTexture>();
+const UNIT_BOX_GEO = new THREE.BoxGeometry(1, 1, 1);
+const UNIT_BOX_EDGES = new THREE.EdgesGeometry(UNIT_BOX_GEO);
 
 function getWoodGrainTexture(baseHex: string, direction: GrainDirection): THREE.CanvasTexture | null {
   if (direction === 'none' || typeof document === 'undefined') return null;
@@ -187,12 +189,12 @@ function addWallBox(
   edgeMat: THREE.LineBasicMaterial
 ): void {
   if (lenM < 0.01 || hM < 0.01 || tM < 0.01) return;
-  const geo = new THREE.BoxGeometry(lenM, hM, tM);
-  const mesh = new THREE.Mesh(geo, wallMat);
+  const mesh = new THREE.Mesh(UNIT_BOX_GEO, wallMat);
   mesh.name = name;
+  mesh.scale.set(lenM, hM, tM);
   mesh.position.set(localCenterX, localCenterY, 0);
   mesh.receiveShadow = false;
-  mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), edgeMat));
+  mesh.add(new THREE.LineSegments(UNIT_BOX_EDGES, edgeMat));
   parent.add(mesh);
 }
 
@@ -245,6 +247,7 @@ export function buildProjectGroup(
         color: 0xe2e8f0,
         transparent: true,
         opacity: 0.34,
+        depthWrite: false,
       });
       const frameMat = new THREE.MeshLambertMaterial({
         color: 0x475569,
@@ -254,11 +257,13 @@ export function buildProjectGroup(
         transparent: true,
         opacity: 0.28,
         side: THREE.DoubleSide,
+        depthWrite: false,
       });
       const doorLeafMat = new THREE.MeshLambertMaterial({
         color: 0xb08968,
         transparent: true,
         opacity: 0.42,
+        depthWrite: false,
       });
       const edgeLineMat = new THREE.LineBasicMaterial({ color: 0x94a3b8 });
       const openings = room.openings ?? [];
@@ -398,25 +403,25 @@ export function buildProjectGroup(
                 frameMat,
                 edgeLineMat
               );
-              const glassGeo = new THREE.BoxGeometry(
+              const glassMesh = new THREE.Mesh(UNIT_BOX_GEO, glassMat);
+              glassMesh.name = `Ventana_Vidrio_${opIdx}`;
+              glassMesh.scale.set(
                 Math.max(0.05, opWM - frameT * 2),
                 Math.max(0.05, opHM - frameT * 2),
                 0.015
               );
-              const glassMesh = new THREE.Mesh(glassGeo, glassMat);
-              glassMesh.name = `Ventana_Vidrio_${opIdx}`;
               glassMesh.position.set(opCenterX, opMidY, 0);
               wallGroup.add(glassMesh);
             } else {
-              const leafGeo = new THREE.BoxGeometry(
+              const leafMesh = new THREE.Mesh(UNIT_BOX_GEO, doorLeafMat);
+              leafMesh.name = `Puerta_Hoja_${opIdx}`;
+              leafMesh.scale.set(
                 Math.max(0.05, opWM - frameT * 2),
                 Math.max(0.05, opHM - frameT),
                 0.036
               );
-              const leafMesh = new THREE.Mesh(leafGeo, doorLeafMat);
-              leafMesh.name = `Puerta_Hoja_${opIdx}`;
               leafMesh.position.set(opCenterX, (opHM - frameT) / 2, 0);
-              leafMesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(leafGeo), edgeLineMat));
+              leafMesh.add(new THREE.LineSegments(UNIT_BOX_EDGES, edgeLineMat));
               wallGroup.add(leafMesh);
             }
 
@@ -471,11 +476,6 @@ export function buildProjectGroup(
     const grainDir: GrainDirection = model.grainDirection ?? 'none';
 
     for (const piece of pieces) {
-      const geo = new THREE.BoxGeometry(
-        piece.size3D.x * MM_TO_M,
-        piece.size3D.y * MM_TO_M,
-        piece.size3D.z * MM_TO_M
-      );
       const isPieceSelected = selectedPieceId === piece.id;
       const useGrain = grainDir !== 'none' && piece.thicknessMm >= 12 && piece.grainLocked !== false;
       const matKey = `${piece.color}|${useGrain ? grainDir : 'none'}|${isPieceSelected ? 'p' : isModelSelected ? 'm' : 'n'}`;
@@ -501,8 +501,13 @@ export function buildProjectGroup(
         z: piece.position3D.z * MM_TO_M,
       };
 
-      const mesh = new THREE.Mesh(geo, mat);
+      const mesh = new THREE.Mesh(UNIT_BOX_GEO, mat);
       mesh.name = `${piece.label}`.replace(/\s+/g, '_');
+      mesh.scale.set(
+        piece.size3D.x * MM_TO_M,
+        piece.size3D.y * MM_TO_M,
+        piece.size3D.z * MM_TO_M
+      );
       mesh.castShadow = true;
       mesh.receiveShadow = false;
       mesh.position.set(
@@ -531,7 +536,7 @@ export function buildProjectGroup(
         : isModelSelected
           ? edgeModelSelMat
           : edgeNormalMat;
-      mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), edgeMat));
+      mesh.add(new THREE.LineSegments(UNIT_BOX_EDGES, edgeMat));
 
       mGroup.add(mesh);
     }
@@ -690,7 +695,11 @@ export function disposeObject3D(object: THREE.Object3D): void {
 
   object.traverse((child) => {
     if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments || child instanceof THREE.Line) {
-      if (!disposedGeometries.has(child.geometry)) {
+      if (
+        child.geometry !== UNIT_BOX_GEO &&
+        child.geometry !== UNIT_BOX_EDGES &&
+        !disposedGeometries.has(child.geometry)
+      ) {
         disposedGeometries.add(child.geometry);
         child.geometry.dispose();
       }

@@ -4,6 +4,7 @@ import {
   Box,
   Download,
   FolderOpen,
+  Map as MapIcon,
   Plus,
   Redo2,
   RotateCcw,
@@ -15,6 +16,7 @@ import {
 import { CapturePanel } from './components/CapturePanel';
 import { CutListPanel } from './components/CutListPanel';
 import { ExportPanel } from './components/ExportPanel';
+import { Floorplan2DEditor } from './components/Floorplan2DEditor';
 import { InstallBanner } from './components/InstallBanner';
 import { ModelBuilderPanel } from './components/ModelBuilderPanel';
 import { Viewport3D } from './components/Viewport3D';
@@ -30,7 +32,9 @@ import {
   type ScanTransform,
 } from './core/types';
 
-type TabId = 'capture' | 'model' | 'cutlist' | 'export';
+type TabId = 'record' | 'plan' | 'model' | 'cutlist' | 'export';
+type PlanSubView = '3d' | '2d' | 'settings';
+type ModelMobileView = 'edit' | '3d';
 
 interface StoredProjectEntry {
   id: string;
@@ -63,7 +67,7 @@ function loadLibrary(): { entries: StoredProjectEntry[]; activeId: string } {
               state: normalizeProjectState(e.state),
             });
           } catch {
-            // Ignorar entrada corrupta y conservar las válidas
+            // Ignorar entrada corrupta
           }
         }
         if (normalized.length > 0) {
@@ -111,7 +115,12 @@ export function App() {
 
   const [showProjectsMenu, setShowProjectsMenu] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<TabId>('capture');
+  // Pantalla inicial limpia enfocada en Grabar el espacio
+  const [activeTab, setActiveTab] = useState<TabId>('record');
+  const [planSubView, setPlanSubView] = useState<PlanSubView>('3d');
+  const [modelMobileView, setModelMobileView] = useState<ModelMobileView>('edit');
+  const [snapStepMm, setSnapStepMm] = useState(50);
+
   const [selectedModelId, setSelectedModelId] = useState<string | null>(
     () => history.project.models[0]?.id ?? null
   );
@@ -179,14 +188,12 @@ export function App() {
     });
   }, []);
 
-  // Reconciliar selección tras undo/redo o cambios de proyecto
   useEffect(() => {
     if (selectedModelId && !project.models.some((m) => m.id === selectedModelId)) {
       setSelectedModelId(project.models[0]?.id ?? null);
     }
   }, [project.models, selectedModelId]);
 
-  // Atajos de teclado Undo / Redo
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -204,7 +211,6 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleUndo, handleRedo]);
 
-  // Sincronizar proyecto activo dentro de la librería
   useEffect(() => {
     setLibrary((prev) => {
       const exists = prev.some((e) => e.id === activeProjectId);
@@ -216,7 +222,6 @@ export function App() {
     });
   }, [project, activeProjectId]);
 
-  // Persistir con debounce (350 ms) para evitar micro-tirones al arrastrar en 2D o sliders
   const pendingPersistRef = useRef<{ library: StoredProjectEntry[]; activeId: string } | null>(null);
 
   useEffect(() => {
@@ -227,7 +232,7 @@ export function App() {
         window.localStorage.setItem(ACTIVE_ID_KEY, activeProjectId);
         pendingPersistRef.current = null;
       } catch {
-        // Ignorar si almacenamiento local no está disponible
+        // Ignorar
       }
     }, 350);
     return () => window.clearTimeout(timer);
@@ -371,6 +376,18 @@ export function App() {
 
   const handleToggleWalls = useCallback(() => setShowWalls((v) => !v), []);
   const handleTogglePhysics = useCallback(() => setShowPhysics((v) => !v), []);
+  const handleOpenPlan3D = useCallback(() => {
+    setActiveTab('plan');
+    setPlanSubView('3d');
+  }, []);
+
+  const navItems: Array<{ id: TabId; label: string; icon: typeof Video }> = [
+    { id: 'record', label: 'Grabar', icon: Video },
+    { id: 'plan', label: 'Plano', icon: MapIcon },
+    { id: 'model', label: 'Muebles', icon: Box },
+    { id: 'cutlist', label: 'Cortes', icon: Scissors },
+    { id: 'export', label: 'Exportar', icon: Download },
+  ];
 
   return (
     <div className="app-shell">
@@ -379,7 +396,7 @@ export function App() {
           <img src="./icon.svg" alt="PlanoCorte 3D" className="brand-icon" />
           <div>
             <h1>PlanoCorte 3D</h1>
-            <span className="brand-sub">{project.room.name} · v0.3.0</span>
+            <span className="brand-sub">{project.room.name} · v0.3.1</span>
           </div>
         </div>
         <div className="hud-actions">
@@ -425,6 +442,19 @@ export function App() {
         </div>
       </header>
 
+      <nav className="desktop-tabs-bar no-print" aria-label="Modos principales">
+        {navItems.map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            className={`tab-btn ${activeTab === id ? 'active' : ''}`}
+            onClick={() => setActiveTab(id)}
+          >
+            <Icon size={16} /> {label}
+          </button>
+        ))}
+      </nav>
+
       {showProjectsMenu && (
         <div className="projects-drawer no-print">
           <div className="card-header between">
@@ -464,61 +494,16 @@ export function App() {
 
       <InstallBanner />
 
-      <main className="app-main">
-        <section className="viewport-pane no-print" aria-label="Visor 3D interactivo">
-          <Viewport3D
-            room={project.room}
-            models={project.models}
-            explodeFactor={explodeFactor}
-            onExplodeChange={setExplodeFactor}
-            showWalls={showWalls}
-            onToggleWalls={handleToggleWalls}
-            showPhysics={showPhysics}
-            onTogglePhysics={handleTogglePhysics}
-            selectedModelId={selectedModelId}
-            onSelectModel={setSelectedModelId}
-            externalScan={externalScan}
-            scanTransform={scanTransform}
-          />
-        </section>
-
-        <aside className="side-pane">
-          <nav className="desktop-tabs no-print" aria-label="Secciones principales">
-            <button
-              type="button"
-              className={`tab-btn ${activeTab === 'capture' ? 'active' : ''}`}
-              onClick={() => setActiveTab('capture')}
-            >
-              <Video size={16} /> Grabar
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${activeTab === 'model' ? 'active' : ''}`}
-              onClick={() => setActiveTab('model')}
-            >
-              <Box size={16} /> Modelo
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${activeTab === 'cutlist' ? 'active' : ''}`}
-              onClick={() => setActiveTab('cutlist')}
-            >
-              <Scissors size={16} /> Cortes
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${activeTab === 'export' ? 'active' : ''}`}
-              onClick={() => setActiveTab('export')}
-            >
-              <Download size={16} /> Exportar
-            </button>
-          </nav>
-
-          <div className="panel-scroll">
-            {activeTab === 'capture' && (
+      <main className="mode-main">
+        {/* MODO 1: GRABAR (pantalla inicial limpia, sin WebGL compitiendo) */}
+        {activeTab === 'record' && (
+          <div className="single-mode-scroll">
+            <div className="single-mode-container">
               <CapturePanel
+                section="record"
                 room={project.room}
                 onChangeRoom={(room, opts) => commitProject((prev) => ({ ...prev, room }), opts)}
+                onOpenPlan={handleOpenPlan3D}
                 externalScanName={externalScanName}
                 externalScanMeta={externalScanMeta}
                 scanFootprint2D={scanFootprint2D}
@@ -527,21 +512,170 @@ export function App() {
                 onChangeScanTransform={setScanTransform}
                 onClearExternalScan={handleClearExternalScan}
               />
+            </div>
+          </div>
+        )}
+
+        {/* MODO 2: VER EL PLANO (pantalla completa 3D, 2D o Ajustes) */}
+        {activeTab === 'plan' && (
+          <div className="plan-mode-shell">
+            <div className="mode-subbar no-print">
+              <button
+                type="button"
+                className={`subtab-btn ${planSubView === '3d' ? 'active' : ''}`}
+                onClick={() => setPlanSubView('3d')}
+              >
+                Vista 3D
+              </button>
+              <button
+                type="button"
+                className={`subtab-btn ${planSubView === '2d' ? 'active' : ''}`}
+                onClick={() => setPlanSubView('2d')}
+              >
+                Plano 2D
+              </button>
+              <button
+                type="button"
+                className={`subtab-btn ${planSubView === 'settings' ? 'active' : ''}`}
+                onClick={() => setPlanSubView('settings')}
+              >
+                Muros y Aberturas
+              </button>
+            </div>
+
+            {planSubView === '3d' && (
+              <div className="fullscreen-viewport no-print">
+                <Viewport3D
+                  room={project.room}
+                  models={project.models}
+                  explodeFactor={explodeFactor}
+                  onExplodeChange={setExplodeFactor}
+                  showWalls={showWalls}
+                  onToggleWalls={handleToggleWalls}
+                  showPhysics={showPhysics}
+                  onTogglePhysics={handleTogglePhysics}
+                  selectedModelId={selectedModelId}
+                  onSelectModel={setSelectedModelId}
+                  externalScan={externalScan}
+                  scanTransform={scanTransform}
+                />
+              </div>
             )}
-            {activeTab === 'model' && (
-              <ModelBuilderPanel
-                room={project.room}
-                models={project.models}
-                selectedModelId={selectedModelId}
-                scanFootprint2D={scanFootprint2D}
-                scanTransform={scanTransform}
-                onSelectModel={setSelectedModelId}
-                onAddModel={handleAddModel}
-                onUpdateModel={handleUpdateModel}
-                onDeleteModel={handleDeleteModel}
-              />
+
+            {planSubView === '2d' && (
+              <div className="single-mode-scroll">
+                <div className="single-mode-container wide">
+                  <div className="card">
+                    <div className="card-header between">
+                      <strong>Editor táctil 2D del plano</strong>
+                      <div className="row-actions">
+                        {[50, 10].map((step) => (
+                          <button
+                            key={step}
+                            type="button"
+                            className={`chip-btn ${snapStepMm === step ? 'active-chip' : ''}`}
+                            onClick={() => setSnapStepMm(step)}
+                          >
+                            {step}mm
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <Floorplan2DEditor
+                      mode="room"
+                      room={project.room}
+                      models={project.models}
+                      snapStepMm={snapStepMm}
+                      scanFootprint2D={scanFootprint2D}
+                      scanTransform={scanTransform}
+                      onChangeRoom={(room) => commitProject((prev) => ({ ...prev, room }))}
+                    />
+                  </div>
+                </div>
+              </div>
             )}
-            {activeTab === 'cutlist' && (
+
+            {planSubView === 'settings' && (
+              <div className="single-mode-scroll">
+                <div className="single-mode-container">
+                  <CapturePanel
+                    section="settings"
+                    room={project.room}
+                    onChangeRoom={(room, opts) => commitProject((prev) => ({ ...prev, room }), opts)}
+                    externalScanName={externalScanName}
+                    externalScanMeta={externalScanMeta}
+                    scanFootprint2D={scanFootprint2D}
+                    scanTransform={scanTransform}
+                    onLoadExternalScan={handleLoadExternalScan}
+                    onChangeScanTransform={setScanTransform}
+                    onClearExternalScan={handleClearExternalScan}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* MODO 3: MUEBLES (toggle limpio en móvil, split fluido en desktop) */}
+        {activeTab === 'model' && (
+          <div className="model-mode-shell">
+            <div className="mode-subbar mobile-only no-print">
+              <button
+                type="button"
+                className={`subtab-btn ${modelMobileView === 'edit' ? 'active' : ''}`}
+                onClick={() => setModelMobileView('edit')}
+              >
+                Diseñar muebles
+              </button>
+              <button
+                type="button"
+                className={`subtab-btn ${modelMobileView === '3d' ? 'active' : ''}`}
+                onClick={() => setModelMobileView('3d')}
+              >
+                Ver 3D completo
+              </button>
+            </div>
+
+            <div className={`model-split ${modelMobileView === '3d' ? 'show-3d' : 'show-edit'}`}>
+              <section className="model-viewport-pane no-print" aria-label="Visor 3D de muebles">
+                <Viewport3D
+                  room={project.room}
+                  models={project.models}
+                  explodeFactor={explodeFactor}
+                  onExplodeChange={setExplodeFactor}
+                  showWalls={showWalls}
+                  onToggleWalls={handleToggleWalls}
+                  showPhysics={showPhysics}
+                  onTogglePhysics={handleTogglePhysics}
+                  selectedModelId={selectedModelId}
+                  onSelectModel={setSelectedModelId}
+                  externalScan={externalScan}
+                  scanTransform={scanTransform}
+                />
+              </section>
+              <aside className="model-side-pane">
+                <div className="panel-scroll">
+                  <ModelBuilderPanel
+                    room={project.room}
+                    models={project.models}
+                    selectedModelId={selectedModelId}
+                    scanFootprint2D={scanFootprint2D}
+                    scanTransform={scanTransform}
+                    onSelectModel={setSelectedModelId}
+                    onAddModel={handleAddModel}
+                    onUpdateModel={handleUpdateModel}
+                    onDeleteModel={handleDeleteModel}
+                  />
+                </div>
+              </aside>
+            </div>
+          </div>
+        )}
+
+        {/* MODO 4: CORTES (pantalla completa enfocada) */}
+        {activeTab === 'cutlist' && (
+          <div className="single-mode-scroll">
+            <div className="single-mode-container wide">
               <CutListPanel
                 project={project}
                 models={project.models}
@@ -575,54 +709,39 @@ export function App() {
                 }
                 onToggleCutDone={handleToggleCutDone}
               />
-            )}
-            {activeTab === 'export' && (
+            </div>
+          </div>
+        )}
+
+        {/* MODO 5: EXPORTAR (pantalla completa enfocada) */}
+        {activeTab === 'export' && (
+          <div className="single-mode-scroll">
+            <div className="single-mode-container">
               <ExportPanel
                 project={project}
                 explodeFactor={explodeFactor}
                 onImportProject={(imported) => {
-                  commitProject(() => imported);
+                  commitProject(() => imported, { coalesce: false });
                   setSelectedModelId(imported.models[0]?.id ?? null);
                 }}
               />
-            )}
+            </div>
           </div>
-        </aside>
+        )}
       </main>
 
-      <nav className="mobile-bottom-nav no-print" aria-label="Navegación móvil">
-        <button
-          type="button"
-          className={`mobile-nav-btn ${activeTab === 'capture' ? 'active' : ''}`}
-          onClick={() => setActiveTab('capture')}
-        >
-          <Video size={19} />
-          <span>Grabar</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-nav-btn ${activeTab === 'model' ? 'active' : ''}`}
-          onClick={() => setActiveTab('model')}
-        >
-          <Box size={19} />
-          <span>Modelo</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-nav-btn ${activeTab === 'cutlist' ? 'active' : ''}`}
-          onClick={() => setActiveTab('cutlist')}
-        >
-          <Scissors size={19} />
-          <span>Cortes</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-nav-btn ${activeTab === 'export' ? 'active' : ''}`}
-          onClick={() => setActiveTab('export')}
-        >
-          <Download size={19} />
-          <span>Exportar</span>
-        </button>
+      <nav className="mobile-bottom-nav five no-print" aria-label="Navegación móvil">
+        {navItems.map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            className={`mobile-nav-btn ${activeTab === id ? 'active' : ''}`}
+            onClick={() => setActiveTab(id)}
+          >
+            <Icon size={18} />
+            <span>{label}</span>
+          </button>
+        ))}
       </nav>
     </div>
   );

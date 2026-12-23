@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { Eye, EyeOff, RotateCcw, Scale, X } from 'lucide-react';
+import { Eye, EyeOff, RotateCcw, Scale, Sun, X } from 'lucide-react';
 import { setScanGroupOpacity } from '../core/scanImporter';
 import {
   applyExplodeFactor,
@@ -55,7 +55,6 @@ function buildGeometryKey(
     .join(';')}:${(room.openings ?? [])
     .map((o) => `${o.id},${o.wallIndex},${o.kind},${o.offsetMm},${o.widthMm},${o.heightMm},${o.sillHeightMm}`)
     .join(';')}`;
-  // Excluye posXMm, posZMm, rotationDeg, elevationMm para mover en <0.02 ms sin reconstruir
   const modelPart = models
     .map(
       (m) =>
@@ -80,6 +79,7 @@ function Viewport3DInner({
   scanTransform,
 }: Viewport3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const fpsBadgeRef = useRef<HTMLSpanElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
@@ -92,9 +92,11 @@ function Viewport3DInner({
   const explodeFactorRef = useRef(explodeFactor);
   const requestRenderRef = useRef<(frames?: number) => void>(() => {});
   const onSelectModelRef = useRef(onSelectModel);
+
   const [selectedPiece, setSelectedPiece] = useState<PieceUserData | null>(null);
   const [activePreset, setActivePreset] = useState<CameraPreset>('iso');
-  const [fpsDisplay, setFpsDisplay] = useState<number | null>(null);
+  // Sombras apagadas por defecto para girar a 60-120 FPS instantáneos en cualquier equipo
+  const [shadowsEnabled, setShadowsEnabled] = useState(false);
 
   explodeFactorRef.current = explodeFactor;
   onSelectModelRef.current = onSelectModel;
@@ -135,7 +137,7 @@ function Viewport3DInner({
     controls.target.set(cx, targetY, cz);
     controls.update();
     setActivePreset(preset);
-    requestRenderRef.current(50);
+    requestRenderRef.current(25);
   };
 
   // Inicialización única del renderer, escena y controles
@@ -162,52 +164,46 @@ function Viewport3DInner({
       powerPreference: 'high-performance',
     });
     const softwareMode = isSoftwareWebGL(renderer.getContext());
-    const targetDpr = softwareMode
-      ? 1
-      : Math.min(window.devicePixelRatio || 1, isCoarsePointer ? 1.25 : 1.5);
+    const targetDpr =
+      softwareMode || isCoarsePointer ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
 
     renderer.setPixelRatio(targetDpr);
     renderer.setSize(width, height);
-    renderer.shadowMap.enabled = !softwareMode;
+    renderer.shadowMap.enabled = false;
     renderer.shadowMap.type = THREE.BasicShadowMap;
     renderer.shadowMap.autoUpdate = false;
-    renderer.shadowMap.needsUpdate = !softwareMode;
     renderer.toneMapping = THREE.NoToneMapping;
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
-    controls.dampingFactor = 0.085;
+    // Damping ágil (0.25) para eliminar la sensación de arrastre/lag al girar de lado
+    controls.dampingFactor = 0.25;
+    controls.rotateSpeed = 1.1;
     controls.maxPolarAngle = Math.PI / 2 - 0.02;
     controls.minDistance = 0.6;
     controls.maxDistance = 32;
     controlsRef.current = controls;
 
     // Iluminación rápida optimizada para MeshLambertMaterial
-    const hemi = new THREE.HemisphereLight(0xf8fafc, 0x334155, 1.15);
+    const hemi = new THREE.HemisphereLight(0xf8fafc, 0x334155, 1.2);
     hemi.position.set(0, 10, 0);
     scene.add(hemi);
 
-    const shadowRes = isCoarsePointer ? 512 : 1024;
     const dir = new THREE.DirectionalLight(0xffffff, 0.95);
     dir.position.set(6, 11, 7);
-    dir.castShadow = !softwareMode;
-    dir.shadow.mapSize.width = shadowRes;
-    dir.shadow.mapSize.height = shadowRes;
+    dir.castShadow = false;
+    dir.shadow.mapSize.width = isCoarsePointer ? 512 : 1024;
+    dir.shadow.mapSize.height = isCoarsePointer ? 512 : 1024;
     dir.shadow.camera.near = 1;
     dir.shadow.camera.far = 30;
-    const s = 6;
-    dir.shadow.camera.left = -s;
-    dir.shadow.camera.right = s;
-    dir.shadow.camera.top = s;
-    dir.shadow.camera.bottom = -s;
     dir.shadow.bias = -0.001;
     scene.add(dir);
     scene.add(dir.target);
     dirLightRef.current = dir;
 
-    const fill = new THREE.DirectionalLight(0x93c5fd, 0.42);
+    const fill = new THREE.DirectionalLight(0x93c5fd, 0.45);
     fill.position.set(-5, 4, -5);
     scene.add(fill);
 
@@ -259,10 +255,10 @@ function Viewport3DInner({
     let animId = 0;
     let disposed = false;
     let isInteracting = false;
-    let framesLeft = 12;
+    let framesLeft = 10;
     let lastFrameTime = 0;
     let slowFrames = 0;
-    let downgraded = softwareMode;
+    let downgraded = softwareMode || targetDpr === 1;
     let fpsCounter = 0;
     let fpsWindowStart = 0;
 
@@ -274,19 +270,21 @@ function Viewport3DInner({
         const delta = now - lastFrameTime;
         fpsCounter += 1;
         if (fpsWindowStart === 0) fpsWindowStart = now;
-        if (now - fpsWindowStart >= 500) {
-          setFpsDisplay(Math.min(120, Math.round((fpsCounter * 1000) / (now - fpsWindowStart))));
+        if (now - fpsWindowStart >= 450) {
+          // Actualizar DOM directo sin disparar re-renders de React al girar
+          const fps = Math.min(120, Math.round((fpsCounter * 1000) / (now - fpsWindowStart)));
+          if (fpsBadgeRef.current) {
+            fpsBadgeRef.current.textContent = `${fps} FPS`;
+            fpsBadgeRef.current.style.display = 'inline-block';
+          }
           fpsCounter = 0;
           fpsWindowStart = now;
         }
-        // Auto-bajada adaptativa si el dispositivo cae bajo ~42 FPS
-        if (!downgraded && delta > 24 && delta < 200) {
+        if (!downgraded && delta > 22 && delta < 200) {
           slowFrames += 1;
-          if (slowFrames >= 8) {
+          if (slowFrames >= 6) {
             downgraded = true;
             renderer.setPixelRatio(1);
-            renderer.shadowMap.enabled = false;
-            dir.castShadow = false;
           }
         } else {
           slowFrames = 0;
@@ -309,7 +307,7 @@ function Viewport3DInner({
       }
     };
 
-    const requestRender = (frames = 4) => {
+    const requestRender = (frames = 3) => {
       if (disposed || document.hidden) return;
       framesLeft = Math.max(framesLeft, frames);
       if (animId === 0) {
@@ -318,16 +316,16 @@ function Viewport3DInner({
     };
     requestRenderRef.current = requestRender;
 
-    const onControlChange = () => requestRender(10);
+    const onControlChange = () => requestRender(6);
     const onControlStart = () => {
       isInteracting = true;
-      requestRender(60);
+      requestRender(25);
     };
     const onControlEnd = () => {
       isInteracting = false;
-      requestRender(55);
+      requestRender(25);
     };
-    const onWheel = () => requestRender(45);
+    const onWheel = () => requestRender(25);
     controls.addEventListener('change', onControlChange);
     controls.addEventListener('start', onControlStart);
     controls.addEventListener('end', onControlEnd);
@@ -391,7 +389,20 @@ function Viewport3DInner({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Reconstrucción de geometría SOLO cuando cambia estructura (NO al mover muebles en 2D)
+  // Activar/desactivar sombras opcionales desde el HUD
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    const dir = dirLightRef.current;
+    if (!renderer || !dir) return;
+    renderer.shadowMap.enabled = shadowsEnabled;
+    dir.castShadow = shadowsEnabled;
+    if (shadowsEnabled) {
+      renderer.shadowMap.needsUpdate = true;
+    }
+    requestRenderRef.current(2);
+  }, [shadowsEnabled]);
+
+  // Reconstrucción de geometría SOLO cuando cambia estructura
   useEffect(() => {
     const scene = sceneRef.current;
     if (!scene) return;
@@ -432,19 +443,19 @@ function Viewport3DInner({
       dirLightRef.current.shadow.camera.bottom = -halfSpan;
       dirLightRef.current.shadow.camera.updateProjectionMatrix();
     }
-    if (rendererRef.current && rendererRef.current.shadowMap.enabled) {
+    if (rendererRef.current?.shadowMap.enabled) {
       rendererRef.current.shadowMap.needsUpdate = true;
     }
     requestRenderRef.current(3);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [geometryKey]);
 
-  // Movimiento rápido de muebles en 3D (<0.02 ms, cero reconstrucción)
+  // Movimiento rápido de muebles en 3D (<0.02 ms)
   useEffect(() => {
     const group = projectGroupRef.current;
     if (!group) return;
     if (syncModelTransforms(group, models)) {
-      if (rendererRef.current && rendererRef.current.shadowMap.enabled) {
+      if (rendererRef.current?.shadowMap.enabled) {
         rendererRef.current.shadowMap.needsUpdate = true;
       }
       requestRenderRef.current(3);
@@ -455,13 +466,13 @@ function Viewport3DInner({
   useEffect(() => {
     if (!projectGroupRef.current) return;
     applyExplodeFactor(projectGroupRef.current, explodeFactor);
-    if (rendererRef.current && rendererRef.current.shadowMap.enabled) {
+    if (rendererRef.current?.shadowMap.enabled) {
       rendererRef.current.shadowMap.needsUpdate = true;
     }
     requestRenderRef.current(2);
   }, [explodeFactor]);
 
-  // Re-sincronizar inspector de pieza si el modelo fue editado o eliminado
+  // Re-sincronizar inspector de pieza
   useEffect(() => {
     if (!selectedPiece) return;
     const owner = models.find((m) => m.id === selectedPiece.modelId);
@@ -492,7 +503,7 @@ function Viewport3DInner({
     }
   }, [models, selectedPiece]);
 
-  // Montar/actualizar escaneo 3D externo con transformación completa
+  // Montar/actualizar escaneo 3D externo
   useEffect(() => {
     const holder = scanHolderRef.current;
     if (!holder) return;
@@ -513,7 +524,7 @@ function Viewport3DInner({
       );
       holder.add(externalScan);
     }
-    if (rendererRef.current && rendererRef.current.shadowMap.enabled) {
+    if (rendererRef.current?.shadowMap.enabled) {
       rendererRef.current.shadowMap.needsUpdate = true;
     }
     requestRenderRef.current(3);
@@ -540,20 +551,30 @@ function Viewport3DInner({
               {label}
             </button>
           ))}
-          {fpsDisplay !== null && (
-            <span className="fps-pill mono" title="FPS reales al mover la vista">
-              {fpsDisplay} FPS
-            </span>
-          )}
+          <span
+            ref={fpsBadgeRef}
+            className="fps-pill mono"
+            style={{ display: 'none' }}
+            title="FPS reales al girar"
+          />
         </div>
 
         <div className="hud-actions">
+          <button
+            type="button"
+            className={`hud-icon-btn ${shadowsEnabled ? 'active-hud-btn' : ''}`}
+            onClick={() => setShadowsEnabled((v) => !v)}
+            title={shadowsEnabled ? 'Desactivar sombras (más FPS)' : 'Activar sombras'}
+            aria-label="Alternar sombras"
+          >
+            <Sun size={15} />
+          </button>
           {onTogglePhysics && (
             <button
               type="button"
               className={`hud-icon-btn ${showPhysics ? 'active-hud-btn' : ''}`}
               onClick={onTogglePhysics}
-              title={showPhysics ? 'Ocultar centro de gravedad' : 'Mostrar física / centro de gravedad'}
+              title={showPhysics ? 'Ocultar centro de gravedad' : 'Mostrar física / CG'}
               aria-label="Alternar física 3D"
             >
               <Scale size={15} />
@@ -568,7 +589,6 @@ function Viewport3DInner({
             aria-label={showWalls ? 'Ocultar muros' : 'Mostrar muros'}
           >
             {showWalls ? <Eye size={15} /> : <EyeOff size={15} />}
-            <span className="hud-btn-label">{showWalls ? 'Muros' : 'Sin muros'}</span>
           </button>
           <button
             type="button"
@@ -578,7 +598,6 @@ function Viewport3DInner({
             aria-label="Centrar vista 3D"
           >
             <RotateCcw size={15} />
-            <span className="hud-btn-label">Centrar</span>
           </button>
         </div>
       </div>
