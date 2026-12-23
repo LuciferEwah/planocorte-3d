@@ -28,6 +28,12 @@ import {
   estimateFloorDistanceMm,
   projectCornerPointMm,
 } from '../roomRecorder';
+import {
+  analyzeScanProgress,
+  detectVisualFeatures,
+  estimateOpticalFlowDelta,
+  projectWorldPointToScreen,
+} from '../visualTracker';
 import { analyzeModelPhysics } from '../physicsEngine';
 import {
   applyExplodeFactor,
@@ -431,9 +437,18 @@ describe('Rust/WASM native engine', () => {
 });
 
 describe('exporters & workshop utilities', () => {
+  it('starts with an empty room and no default models', () => {
+    const project = createInitialProjectState();
+    expect(project.room.vertices).toEqual([]);
+    expect(project.models).toEqual([]);
+    const norm = normalizeProjectState(project);
+    expect(norm.room.vertices).toEqual([]);
+    expect(norm.models).toEqual([]);
+  });
+
   it('exports valid SVG, DXF (floorplan + CNC sheets), cutlist CSV, and hardware CSV', () => {
     const project = createInitialProjectState();
-    const room = project.room;
+    const room = structuredClone(ROOM_PRESETS.rectangular.room);
     const model = createModelPreset('mueble_base', 'exp');
     const pieces = generateModelPieces(model);
     const nesting = optimizeSheetCutsWasm(pieces, STANDARD_SHEETS[0], { trimMm: 0 }).result;
@@ -667,5 +682,82 @@ describe('roomRecorder & captureStorage', () => {
     await deleteRecordedCapture('cap-old');
     const after = await listRecordedCaptures();
     expect(after.find((c) => c.id === 'cap-new')).toBeUndefined();
+  });
+});
+
+describe('visualTracker (Measure-3D projection, CV features & 360° progress)', () => {
+  it('projects 3D floor points accurately onto screen center and right', () => {
+    const pose = {
+      camXMm: 0,
+      camYMm: 0,
+      camZMm: 1500,
+      yawDeg: 0,
+      pitchDownDeg: 45,
+    };
+    const center = projectWorldPointToScreen({ x: 1500, y: 0, z: 0 }, pose, 800, 600);
+    expect(center.visible).toBe(true);
+    expect(center.x).toBeCloseTo(400, 0);
+    expect(center.y).toBeCloseTo(300, 0);
+
+    const right = projectWorldPointToScreen({ x: 1500, y: 400, z: 0 }, pose, 800, 600);
+    expect(right.visible).toBe(true);
+    expect(right.x).toBeGreaterThan(400);
+
+    const behind = projectWorldPointToScreen({ x: -1000, y: 0, z: 0 }, pose, 800, 600);
+    expect(behind.visible).toBe(false);
+  });
+
+  it('detects checkerboard corners and ignores flat uniform frames', () => {
+    const w = 96;
+    const h = 72;
+    const flat = new Uint8Array(w * h).fill(120);
+    expect(detectVisualFeatures(flat, w, h, 40)).toEqual([]);
+
+    const checker = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        checker[y * w + x] = ((x >> 4) + (y >> 4)) % 2 === 0 ? 30 : 220;
+      }
+    }
+    const feats = detectVisualFeatures(checker, w, h, 40);
+    expect(feats.length).toBeGreaterThan(0);
+    for (const f of feats) {
+      expect(f.nx).toBeGreaterThanOrEqual(0);
+      expect(f.nx).toBeLessThanOrEqual(1);
+      expect(f.ny).toBeGreaterThanOrEqual(0);
+      expect(f.ny).toBeLessThanOrEqual(1);
+    }
+
+    // Flujo óptico en imagen desplazada a la izquierda (paneo a la derecha)
+    const shifted = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const sx = Math.min(w - 1, x + 4);
+        shifted[y * w + x] = checker[y * w + sx];
+      }
+    }
+    const flow = estimateOpticalFlowDelta(checker, shifted, w, h);
+    expect(flow.deltaYawDeg).toBeGreaterThan(0);
+  });
+
+  it('tracks 360° sector coverage, missing hints, and P1 loop-closure snap', () => {
+    const c1 = { id: '1', label: 'P1', pointMm: { x: 2000, y: 0 }, distanceMm: 2000, headingDeg: 0, tiltDownDeg: 30 };
+    const c2 = { id: '2', label: 'P2', pointMm: { x: 2000, y: 2000 }, distanceMm: 2828, headingDeg: 45, tiltDownDeg: 25 };
+    const c3 = { id: '3', label: 'P3', pointMm: { x: 0, y: 2000 }, distanceMm: 2000, headingDeg: 90, tiltDownDeg: 30 };
+
+    const partial = analyzeScanProgress([0, 30, 60, 90], [c1, c2, c3], { x: 0, y: 2500 }, false);
+    expect(partial.coveragePct).toBe(33);
+    expect(partial.canCloseLoop).toBe(false);
+    expect(partial.isReadyToBuild).toBe(true);
+    expect(partial.missingHint).toContain('Falta recorrer');
+
+    const snapping = analyzeScanProgress([0, 30, 60, 90], [c1, c2, c3], { x: 2150, y: 100 }, false);
+    expect(snapping.canCloseLoop).toBe(true);
+    expect(snapping.missingHint).toContain('P1');
+
+    const fullYaws = Array.from({ length: 12 }, (_, i) => i * 30);
+    const complete = analyzeScanProgress(fullYaws, [c1, c2, c3], { x: 0, y: 2500 }, true);
+    expect(complete.coveragePct).toBe(100);
+    expect(complete.missingHint).toContain('completo');
   });
 });

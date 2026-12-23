@@ -686,15 +686,16 @@ export function createModelPreset(type: ModelPresetType, idSuffix = ''): CustomM
 }
 
 export function createInitialProjectState(): ProjectState {
-  const initialShelf = createModelPreset('estanteria', 'demo');
-  initialShelf.id = 'estanteria-demo';
-  initialShelf.posXMm = 900;
-  initialShelf.posZMm = 260;
-
   return {
     version: 2,
-    room: structuredClone(ROOM_PRESETS.rectangular.room),
-    models: [initialShelf],
+    room: {
+      name: 'Espacio sin grabar',
+      vertices: [],
+      ceilingHeightMm: 2400,
+      wallThicknessMm: 120,
+      openings: [],
+    },
+    models: [],
     activeSheetId: STANDARD_SHEETS[0].id,
     customSheet: {
       id: 'custom',

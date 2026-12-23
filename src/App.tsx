@@ -389,6 +389,41 @@ export function App() {
     { id: 'export', label: 'Exportar', icon: Download },
   ];
 
+  const hasRoom = project.room.vertices.length >= 3;
+
+  const renderEmptyRoomState = (contextLabel: string) => (
+    <div className="empty-room-shell no-print">
+      <div className="card empty-room-card">
+        <Video size={28} className="empty-room-icon" />
+        <h2 className="panel-title">Aún no grabas tu espacio</h2>
+        <p className="panel-desc">
+          Para usar <strong>{contextLabel}</strong> primero escanea o graba la habitación en
+          pantalla completa. No cargamos un plano por defecto para que siempre trabajes con tus
+          medidas reales.
+        </p>
+        <div className="empty-room-actions">
+          <button
+            type="button"
+            className="btn-primary full-width"
+            onClick={() => setActiveTab('record')}
+          >
+            <Video size={16} /> Grabar espacio en pantalla completa
+          </button>
+          <button
+            type="button"
+            className="btn-secondary full-width"
+            onClick={() => {
+              setActiveTab('plan');
+              setPlanSubView('settings');
+            }}
+          >
+            <MapIcon size={15} /> Ingresar medidas manuales
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
   return (
     <div className="app-shell">
       <header className="app-header no-print">
@@ -396,7 +431,7 @@ export function App() {
           <img src="./icon.svg" alt="PlanoCorte 3D" className="brand-icon" />
           <div>
             <h1>PlanoCorte 3D</h1>
-            <span className="brand-sub">{project.room.name} · v0.3.1</span>
+            <span className="brand-sub">{project.room.name} · v0.4.0</span>
           </div>
         </div>
         <div className="hud-actions">
@@ -434,8 +469,8 @@ export function App() {
             type="button"
             className="hud-icon-btn"
             onClick={handleResetDemo}
-            title="Restablecer ejemplo inicial"
-            aria-label="Reiniciar ejemplo"
+            title="Nuevo espacio en blanco"
+            aria-label="Reiniciar espacio"
           >
             <RotateCcw size={15} />
           </button>
@@ -543,57 +578,63 @@ export function App() {
               </button>
             </div>
 
-            {planSubView === '3d' && (
-              <div className="fullscreen-viewport no-print">
-                <Viewport3D
-                  room={project.room}
-                  models={project.models}
-                  explodeFactor={explodeFactor}
-                  onExplodeChange={setExplodeFactor}
-                  showWalls={showWalls}
-                  onToggleWalls={handleToggleWalls}
-                  showPhysics={showPhysics}
-                  onTogglePhysics={handleTogglePhysics}
-                  selectedModelId={selectedModelId}
-                  onSelectModel={setSelectedModelId}
-                  externalScan={externalScan}
-                  scanTransform={scanTransform}
-                />
-              </div>
-            )}
+            {planSubView === '3d' &&
+              (hasRoom ? (
+                <div className="fullscreen-viewport no-print">
+                  <Viewport3D
+                    room={project.room}
+                    models={project.models}
+                    explodeFactor={explodeFactor}
+                    onExplodeChange={setExplodeFactor}
+                    showWalls={showWalls}
+                    onToggleWalls={handleToggleWalls}
+                    showPhysics={showPhysics}
+                    onTogglePhysics={handleTogglePhysics}
+                    selectedModelId={selectedModelId}
+                    onSelectModel={setSelectedModelId}
+                    externalScan={externalScan}
+                    scanTransform={scanTransform}
+                  />
+                </div>
+              ) : (
+                renderEmptyRoomState('Vista 3D')
+              ))}
 
-            {planSubView === '2d' && (
-              <div className="single-mode-scroll">
-                <div className="single-mode-container wide">
-                  <div className="card">
-                    <div className="card-header between">
-                      <strong>Editor táctil 2D del plano</strong>
-                      <div className="row-actions">
-                        {[50, 10].map((step) => (
-                          <button
-                            key={step}
-                            type="button"
-                            className={`chip-btn ${snapStepMm === step ? 'active-chip' : ''}`}
-                            onClick={() => setSnapStepMm(step)}
-                          >
-                            {step}mm
-                          </button>
-                        ))}
+            {planSubView === '2d' &&
+              (hasRoom ? (
+                <div className="single-mode-scroll">
+                  <div className="single-mode-container wide">
+                    <div className="card">
+                      <div className="card-header between">
+                        <strong>Editor táctil 2D del plano</strong>
+                        <div className="row-actions">
+                          {[50, 10].map((step) => (
+                            <button
+                              key={step}
+                              type="button"
+                              className={`chip-btn ${snapStepMm === step ? 'active-chip' : ''}`}
+                              onClick={() => setSnapStepMm(step)}
+                            >
+                              {step}mm
+                            </button>
+                          ))}
+                        </div>
                       </div>
+                      <Floorplan2DEditor
+                        mode="room"
+                        room={project.room}
+                        models={project.models}
+                        snapStepMm={snapStepMm}
+                        scanFootprint2D={scanFootprint2D}
+                        scanTransform={scanTransform}
+                        onChangeRoom={(room) => commitProject((prev) => ({ ...prev, room }))}
+                      />
                     </div>
-                    <Floorplan2DEditor
-                      mode="room"
-                      room={project.room}
-                      models={project.models}
-                      snapStepMm={snapStepMm}
-                      scanFootprint2D={scanFootprint2D}
-                      scanTransform={scanTransform}
-                      onChangeRoom={(room) => commitProject((prev) => ({ ...prev, room }))}
-                    />
                   </div>
                 </div>
-              </div>
-            )}
+              ) : (
+                renderEmptyRoomState('Plano 2D')
+              ))}
 
             {planSubView === 'settings' && (
               <div className="single-mode-scroll">
@@ -617,60 +658,63 @@ export function App() {
         )}
 
         {/* MODO 3: MUEBLES (toggle limpio en móvil, split fluido en desktop) */}
-        {activeTab === 'model' && (
-          <div className="model-mode-shell">
-            <div className="mode-subbar mobile-only no-print">
-              <button
-                type="button"
-                className={`subtab-btn ${modelMobileView === 'edit' ? 'active' : ''}`}
-                onClick={() => setModelMobileView('edit')}
-              >
-                Diseñar muebles
-              </button>
-              <button
-                type="button"
-                className={`subtab-btn ${modelMobileView === '3d' ? 'active' : ''}`}
-                onClick={() => setModelMobileView('3d')}
-              >
-                Ver 3D completo
-              </button>
-            </div>
+        {activeTab === 'model' &&
+          (hasRoom ? (
+            <div className="model-mode-shell">
+              <div className="mode-subbar mobile-only no-print">
+                <button
+                  type="button"
+                  className={`subtab-btn ${modelMobileView === 'edit' ? 'active' : ''}`}
+                  onClick={() => setModelMobileView('edit')}
+                >
+                  Diseñar muebles
+                </button>
+                <button
+                  type="button"
+                  className={`subtab-btn ${modelMobileView === '3d' ? 'active' : ''}`}
+                  onClick={() => setModelMobileView('3d')}
+                >
+                  Ver 3D completo
+                </button>
+              </div>
 
-            <div className={`model-split ${modelMobileView === '3d' ? 'show-3d' : 'show-edit'}`}>
-              <section className="model-viewport-pane no-print" aria-label="Visor 3D de muebles">
-                <Viewport3D
-                  room={project.room}
-                  models={project.models}
-                  explodeFactor={explodeFactor}
-                  onExplodeChange={setExplodeFactor}
-                  showWalls={showWalls}
-                  onToggleWalls={handleToggleWalls}
-                  showPhysics={showPhysics}
-                  onTogglePhysics={handleTogglePhysics}
-                  selectedModelId={selectedModelId}
-                  onSelectModel={setSelectedModelId}
-                  externalScan={externalScan}
-                  scanTransform={scanTransform}
-                />
-              </section>
-              <aside className="model-side-pane">
-                <div className="panel-scroll">
-                  <ModelBuilderPanel
+              <div className={`model-split ${modelMobileView === '3d' ? 'show-3d' : 'show-edit'}`}>
+                <section className="model-viewport-pane no-print" aria-label="Visor 3D de muebles">
+                  <Viewport3D
                     room={project.room}
                     models={project.models}
+                    explodeFactor={explodeFactor}
+                    onExplodeChange={setExplodeFactor}
+                    showWalls={showWalls}
+                    onToggleWalls={handleToggleWalls}
+                    showPhysics={showPhysics}
+                    onTogglePhysics={handleTogglePhysics}
                     selectedModelId={selectedModelId}
-                    scanFootprint2D={scanFootprint2D}
-                    scanTransform={scanTransform}
                     onSelectModel={setSelectedModelId}
-                    onAddModel={handleAddModel}
-                    onUpdateModel={handleUpdateModel}
-                    onDeleteModel={handleDeleteModel}
+                    externalScan={externalScan}
+                    scanTransform={scanTransform}
                   />
-                </div>
-              </aside>
+                </section>
+                <aside className="model-side-pane">
+                  <div className="panel-scroll">
+                    <ModelBuilderPanel
+                      room={project.room}
+                      models={project.models}
+                      selectedModelId={selectedModelId}
+                      scanFootprint2D={scanFootprint2D}
+                      scanTransform={scanTransform}
+                      onSelectModel={setSelectedModelId}
+                      onAddModel={handleAddModel}
+                      onUpdateModel={handleUpdateModel}
+                      onDeleteModel={handleDeleteModel}
+                    />
+                  </div>
+                </aside>
+              </div>
             </div>
-          </div>
-        )}
+          ) : (
+            renderEmptyRoomState('Muebles')
+          ))}
 
         {/* MODO 4: CORTES (pantalla completa enfocada) */}
         {activeTab === 'cutlist' && (

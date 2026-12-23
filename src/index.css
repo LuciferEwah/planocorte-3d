@@ -1345,13 +1345,336 @@ select {
   gap: 12px;
 }
 
-.recorder-hero-card {
-  border-color: rgba(56, 189, 248, 0.5);
-  background: linear-gradient(160deg, rgba(14, 116, 144, 0.22), var(--surface));
+/* ===== v0.4.0: Escáner full-screen estilo Measure 3D (neutro oscuro, cero blur) ===== */
+.scanner-idle-card {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: #111318;
 }
 
-.recorder-studio-card {
-  border-color: rgba(248, 113, 113, 0.55);
+.btn-scanner-start {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: none;
+  background: #f8fafc;
+  color: #09090b;
+  font-size: 0.94rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-scanner-start:hover {
+  background: #e2e8f0;
+}
+
+.rec-dot-dark {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #ef4444;
+  animation: rec-pulse 1.2s ease-in-out infinite;
+}
+
+.scanner-status-note {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 0.78rem;
+  color: #e2e8f0;
+}
+
+.empty-room-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 16px 86px;
+}
+
+.empty-room-card {
+  max-width: 420px;
+  width: 100%;
+  text-align: center;
+  align-items: center;
+  padding: 24px 20px;
+  background: #111318;
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.empty-room-icon {
+  color: #e2e8f0;
+}
+
+.empty-room-actions {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.measure-fullscreen-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: #000000;
+  overflow: hidden;
+  touch-action: none;
+}
+
+.measure-fullscreen-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.measure-fullscreen-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+}
+
+.measure-top-bar {
+  position: absolute;
+  top: max(12px, env(safe-area-inset-top, 12px));
+  left: 12px;
+  right: 12px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.measure-top-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: calc(100% - 128px);
+}
+
+.measure-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.measure-pill,
+.measure-rec-pill,
+.measure-hint-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(12, 12, 14, 0.76);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f8fafc;
+  font-size: 0.72rem;
+  font-weight: 600;
+  width: fit-content;
+}
+
+.measure-rec-pill {
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+.measure-rec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ef4444;
+  animation: rec-pulse 1.1s ease-in-out infinite;
+}
+
+.measure-hint-pill {
+  font-weight: 500;
+  color: #e4e4e7;
+  line-height: 1.25;
+}
+
+.measure-top-right {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  pointer-events: auto;
+}
+
+.measure-radar {
+  width: 72px;
+  height: 72px;
+  pointer-events: none;
+  flex-shrink: 0;
+}
+
+.measure-icon-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(12, 12, 14, 0.76);
+  color: #f8fafc;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.measure-bottom-dock {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: max(18px, env(safe-area-inset-bottom, 18px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.measure-controls-popover {
+  pointer-events: auto;
+  background: rgba(14, 14, 18, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 14px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 420px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.measure-popover-btn {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.measure-video-scrubber {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: rgba(12, 12, 14, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  max-width: 420px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.measure-video-scrubber input[type='range'] {
+  flex: 1;
+  accent-color: #ffffff;
+}
+
+.measure-scrub-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.measure-scrub-time {
+  font-size: 0.7rem;
+  color: #e4e4e7;
+}
+
+.measure-action-row {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+}
+
+.measure-round-btn {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(12, 12, 14, 0.76);
+  color: #f8fafc;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.measure-round-btn.active {
+  background: rgba(255, 255, 255, 0.24);
+  border-color: #ffffff;
+}
+
+.measure-round-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.measure-add-btn {
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  border: 3px solid rgba(255, 255, 255, 0.45);
+  background: #ffffff;
+  color: #09090b;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.measure-add-btn.snap-close {
+  background: #22c55e;
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.9);
+}
+
+.measure-finish-btn {
+  min-width: 112px;
+  height: 46px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(12, 12, 14, 0.78);
+  color: #f8fafc;
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.measure-finish-btn.ready {
+  background: #22c55e;
+  border-color: #22c55e;
+  color: #ffffff;
 }
 
 .steps-strip {
