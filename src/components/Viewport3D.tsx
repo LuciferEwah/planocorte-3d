@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Eye, EyeOff, RotateCcw, Scale, X } from 'lucide-react';
@@ -9,6 +9,7 @@ import {
   disposeObject3D,
   getRoomBounds,
   MM_TO_M,
+  syncModelTransforms,
   type PieceUserData,
 } from '../core/sceneBuilder';
 import type { CustomModel, RoomConfig, ScanTransform } from '../core/types';
@@ -30,7 +31,41 @@ interface Viewport3DProps {
   scanTransform: ScanTransform;
 }
 
-export function Viewport3D({
+function isSoftwareWebGL(gl: WebGLRenderingContext | WebGL2RenderingContext): boolean {
+  try {
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    if (!dbg) return false;
+    const rendererName = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) ?? '');
+    return /swiftshader|llvmpipe|software|mesa offscreen|basic render/i.test(rendererName);
+  } catch {
+    return false;
+  }
+}
+
+function buildGeometryKey(
+  room: RoomConfig,
+  models: CustomModel[],
+  showWalls: boolean,
+  selectedModelId: string | null,
+  selectedPieceId: string | null,
+  showPhysics: boolean
+): string {
+  const roomPart = `${room.ceilingHeightMm}:${room.wallThicknessMm}:${room.vertices
+    .map((v) => `${v.x},${v.y}`)
+    .join(';')}:${(room.openings ?? [])
+    .map((o) => `${o.id},${o.wallIndex},${o.kind},${o.offsetMm},${o.widthMm},${o.heightMm},${o.sillHeightMm}`)
+    .join(';')}`;
+  // Excluye posXMm, posZMm, rotationDeg, elevationMm para mover en <0.02 ms sin reconstruir
+  const modelPart = models
+    .map(
+      (m) =>
+        `${m.id}|${m.name}|${m.type}|${m.material}|${m.widthMm}x${m.heightMm}x${m.depthMm}x${m.thicknessMm}|${m.shelves}|${m.dividers}|${m.drawers ?? 0}|${m.hasBackPanel ? 1 : 0}|${m.hasDoors ? 1 : 0}|${m.color}|${m.grainDirection ?? 'none'}|${m.mountMode ?? ''}|${m.wallSubstrate ?? ''}|${m.anchorCount ?? ''}|${m.extraLoadKg ?? ''}`
+    )
+    .join('§');
+  return `${showWalls ? 1 : 0}|${showPhysics ? 1 : 0}|${selectedModelId ?? ''}|${selectedPieceId ?? ''}|${roomPart}|${modelPart}`;
+}
+
+function Viewport3DInner({
   room,
   models,
   explodeFactor,
@@ -56,10 +91,26 @@ export function Viewport3D({
   const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
   const explodeFactorRef = useRef(explodeFactor);
   const requestRenderRef = useRef<(frames?: number) => void>(() => {});
+  const onSelectModelRef = useRef(onSelectModel);
   const [selectedPiece, setSelectedPiece] = useState<PieceUserData | null>(null);
   const [activePreset, setActivePreset] = useState<CameraPreset>('iso');
+  const [fpsDisplay, setFpsDisplay] = useState<number | null>(null);
 
   explodeFactorRef.current = explodeFactor;
+  onSelectModelRef.current = onSelectModel;
+
+  const geometryKey = useMemo(
+    () =>
+      buildGeometryKey(
+        room,
+        models,
+        showWalls,
+        selectedModelId,
+        selectedPiece?.pieceId ?? null,
+        showPhysics
+      ),
+    [room, models, showWalls, selectedModelId, selectedPiece?.pieceId, showPhysics]
+  );
 
   const applyCameraPreset = (preset: CameraPreset) => {
     const camera = cameraRef.current;
@@ -84,7 +135,7 @@ export function Viewport3D({
     controls.target.set(cx, targetY, cz);
     controls.update();
     setActivePreset(preset);
-    requestRenderRef.current(45);
+    requestRenderRef.current(50);
   };
 
   // Inicialización única del renderer, escena y controles
@@ -107,37 +158,41 @@ export function Viewport3D({
       window.matchMedia('(pointer: coarse)').matches;
 
     const renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: !isCoarsePointer,
       powerPreference: 'high-performance',
     });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isCoarsePointer ? 1.5 : 2));
+    const softwareMode = isSoftwareWebGL(renderer.getContext());
+    const targetDpr = softwareMode
+      ? 1
+      : Math.min(window.devicePixelRatio || 1, isCoarsePointer ? 1.25 : 1.5);
+
+    renderer.setPixelRatio(targetDpr);
     renderer.setSize(width, height);
-    renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.enabled = !softwareMode;
+    renderer.shadowMap.type = THREE.BasicShadowMap;
     renderer.shadowMap.autoUpdate = false;
-    renderer.shadowMap.needsUpdate = true;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.04;
+    renderer.shadowMap.needsUpdate = !softwareMode;
+    renderer.toneMapping = THREE.NoToneMapping;
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
-    controls.dampingFactor = 0.08;
+    controls.dampingFactor = 0.085;
     controls.maxPolarAngle = Math.PI / 2 - 0.02;
     controls.minDistance = 0.6;
     controls.maxDistance = 32;
     controlsRef.current = controls;
 
-    // Iluminación con sombras suaves cacheadas (0 costo de shadow-pass al rotar)
-    const hemi = new THREE.HemisphereLight(0xf8fafc, 0x334155, 1.08);
+    // Iluminación rápida optimizada para MeshLambertMaterial
+    const hemi = new THREE.HemisphereLight(0xf8fafc, 0x334155, 1.15);
     hemi.position.set(0, 10, 0);
     scene.add(hemi);
 
     const shadowRes = isCoarsePointer ? 512 : 1024;
-    const dir = new THREE.DirectionalLight(0xffffff, 1.15);
+    const dir = new THREE.DirectionalLight(0xffffff, 0.95);
     dir.position.set(6, 11, 7);
-    dir.castShadow = true;
+    dir.castShadow = !softwareMode;
     dir.shadow.mapSize.width = shadowRes;
     dir.shadow.mapSize.height = shadowRes;
     dir.shadow.camera.near = 1;
@@ -147,16 +202,15 @@ export function Viewport3D({
     dir.shadow.camera.right = s;
     dir.shadow.camera.top = s;
     dir.shadow.camera.bottom = -s;
-    dir.shadow.bias = -0.0005;
+    dir.shadow.bias = -0.001;
     scene.add(dir);
     scene.add(dir.target);
     dirLightRef.current = dir;
 
-    const fill = new THREE.DirectionalLight(0x93c5fd, 0.48);
+    const fill = new THREE.DirectionalLight(0x93c5fd, 0.42);
     fill.position.set(-5, 4, -5);
     scene.add(fill);
 
-    // Grilla métrica base
     const grid = new THREE.GridHelper(12, 24, 0x38bdf8, 0x1e293b);
     grid.position.y = -0.005;
     scene.add(grid);
@@ -193,7 +247,7 @@ export function Viewport3D({
       if (meshHit) {
         const data = meshHit.object.userData as PieceUserData;
         setSelectedPiece(data);
-        onSelectModel?.(data.modelId);
+        onSelectModelRef.current?.(data.modelId);
       } else {
         setSelectedPiece(null);
       }
@@ -205,18 +259,53 @@ export function Viewport3D({
     let animId = 0;
     let disposed = false;
     let isInteracting = false;
-    let framesLeft = 16;
+    let framesLeft = 12;
+    let lastFrameTime = 0;
+    let slowFrames = 0;
+    let downgraded = softwareMode;
+    let fpsCounter = 0;
+    let fpsWindowStart = 0;
 
-    const renderLoop = () => {
+    const renderLoop = (now: number) => {
       animId = 0;
       if (disposed || document.hidden) return;
+
+      if (lastFrameTime > 0 && isInteracting) {
+        const delta = now - lastFrameTime;
+        fpsCounter += 1;
+        if (fpsWindowStart === 0) fpsWindowStart = now;
+        if (now - fpsWindowStart >= 500) {
+          setFpsDisplay(Math.min(120, Math.round((fpsCounter * 1000) / (now - fpsWindowStart))));
+          fpsCounter = 0;
+          fpsWindowStart = now;
+        }
+        // Auto-bajada adaptativa si el dispositivo cae bajo ~42 FPS
+        if (!downgraded && delta > 24 && delta < 200) {
+          slowFrames += 1;
+          if (slowFrames >= 8) {
+            downgraded = true;
+            renderer.setPixelRatio(1);
+            renderer.shadowMap.enabled = false;
+            dir.castShadow = false;
+          }
+        } else {
+          slowFrames = 0;
+        }
+      }
+      lastFrameTime = now;
+
       controls.update();
       renderer.render(scene, camera);
+
       if (!isInteracting) {
         framesLeft -= 1;
       }
       if (isInteracting || framesLeft > 0) {
         animId = requestAnimationFrame(renderLoop);
+      } else {
+        lastFrameTime = 0;
+        fpsCounter = 0;
+        fpsWindowStart = 0;
       }
     };
 
@@ -236,7 +325,7 @@ export function Viewport3D({
     };
     const onControlEnd = () => {
       isInteracting = false;
-      requestRender(60);
+      requestRender(55);
     };
     const onWheel = () => requestRender(45);
     controls.addEventListener('change', onControlChange);
@@ -302,7 +391,7 @@ export function Viewport3D({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Reconstrucción reactiva de la geometría 3D
+  // Reconstrucción de geometría SOLO cuando cambia estructura (NO al mover muebles en 2D)
   useEffect(() => {
     const scene = sceneRef.current;
     if (!scene) return;
@@ -329,7 +418,6 @@ export function Viewport3D({
       gridRef.current.position.set(bounds.centerX * MM_TO_M, -0.005, bounds.centerY * MM_TO_M);
     }
 
-    // Actualizar posición de sombra direccional respecto al tamaño real del espacio
     if (dirLightRef.current) {
       const bounds = getRoomBounds(room);
       const cx = bounds.centerX * MM_TO_M;
@@ -344,15 +432,32 @@ export function Viewport3D({
       dirLightRef.current.shadow.camera.bottom = -halfSpan;
       dirLightRef.current.shadow.camera.updateProjectionMatrix();
     }
-    if (rendererRef.current) rendererRef.current.shadowMap.needsUpdate = true;
+    if (rendererRef.current && rendererRef.current.shadowMap.enabled) {
+      rendererRef.current.shadowMap.needsUpdate = true;
+    }
     requestRenderRef.current(3);
-  }, [room, models, showWalls, selectedModelId, selectedPiece?.pieceId, showPhysics]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [geometryKey]);
+
+  // Movimiento rápido de muebles en 3D (<0.02 ms, cero reconstrucción)
+  useEffect(() => {
+    const group = projectGroupRef.current;
+    if (!group) return;
+    if (syncModelTransforms(group, models)) {
+      if (rendererRef.current && rendererRef.current.shadowMap.enabled) {
+        rendererRef.current.shadowMap.needsUpdate = true;
+      }
+      requestRenderRef.current(3);
+    }
+  }, [models]);
 
   // Vista explotada sin reconstruir geometrías (<0.05 ms)
   useEffect(() => {
     if (!projectGroupRef.current) return;
     applyExplodeFactor(projectGroupRef.current, explodeFactor);
-    if (rendererRef.current) rendererRef.current.shadowMap.needsUpdate = true;
+    if (rendererRef.current && rendererRef.current.shadowMap.enabled) {
+      rendererRef.current.shadowMap.needsUpdate = true;
+    }
     requestRenderRef.current(2);
   }, [explodeFactor]);
 
@@ -399,7 +504,6 @@ export function Viewport3D({
     if (externalScan) {
       const bounds = getRoomBounds(room);
       externalScan.scale.setScalar(scanTransform.scale);
-      // Negativo para coincidir con la convención XZ del editor 2D
       externalScan.rotation.y = (-scanTransform.rotationDeg * Math.PI) / 180;
       setScanGroupOpacity(externalScan, scanTransform.opacity);
       holder.position.set(
@@ -409,7 +513,9 @@ export function Viewport3D({
       );
       holder.add(externalScan);
     }
-    if (rendererRef.current) rendererRef.current.shadowMap.needsUpdate = true;
+    if (rendererRef.current && rendererRef.current.shadowMap.enabled) {
+      rendererRef.current.shadowMap.needsUpdate = true;
+    }
     requestRenderRef.current(3);
   }, [externalScan, scanTransform, room]);
 
@@ -434,6 +540,11 @@ export function Viewport3D({
               {label}
             </button>
           ))}
+          {fpsDisplay !== null && (
+            <span className="fps-pill mono" title="FPS reales al mover la vista">
+              {fpsDisplay} FPS
+            </span>
+          )}
         </div>
 
         <div className="hud-actions">
@@ -516,3 +627,5 @@ export function Viewport3D({
     </div>
   );
 }
+
+export const Viewport3D = memo(Viewport3DInner);

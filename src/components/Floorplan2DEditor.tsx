@@ -1,4 +1,4 @@
-import { useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { getRoomBounds } from '../core/sceneBuilder';
 import { computeFloorAreaM2, computeWallLengthsMm, snapToGridMm } from '../core/webxr';
 import type { CustomModel, Point2D, RoomConfig, ScanTransform } from '../core/types';
@@ -16,6 +16,16 @@ interface Floorplan2DEditorProps {
   onSelectModel?: (id: string | null) => void;
   onMoveModel?: (id: string, posXMm: number, posZMm: number) => void;
   onRotateModel90?: (id: string) => void;
+}
+
+interface ViewBoxMetrics {
+  vbX: number;
+  vbY: number;
+  vbW: number;
+  vbH: number;
+  handleRadius: number;
+  labelSize: number;
+  maxSpan: number;
 }
 
 function getFootprintCorners(model: CustomModel): Point2D[] {
@@ -70,20 +80,41 @@ export function Floorplan2DEditor({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [draggingVertexIdx, setDraggingVertexIdx] = useState<number | null>(null);
   const [draggingModelId, setDraggingModelId] = useState<string | null>(null);
-  const [dragOffset, setDragOffset] = useState<Point2D>({ x: 0, y: 0 });
+  const dragOffsetRef = useRef<Point2D>({ x: 0, y: 0 });
+  const lockedViewBoxRef = useRef<ViewBoxMetrics | null>(null);
+  const pendingMoveRef = useRef<{ clientX: number; clientY: number } | null>(null);
+  const rafRef = useRef<number | null>(null);
 
-  const bounds = getRoomBounds(room);
-  const wallLengths = computeWallLengthsMm(room.vertices);
-  const areaM2 = computeFloorAreaM2(room.vertices);
+  const bounds = useMemo(() => getRoomBounds(room), [room]);
+  const wallLengths = useMemo(() => computeWallLengthsMm(room.vertices), [room.vertices]);
+  const areaM2 = useMemo(() => computeFloorAreaM2(room.vertices), [room.vertices]);
 
-  const maxSpan = Math.max(bounds.widthMm, bounds.depthMm, 1200);
-  const pad = Math.max(600, Math.round(maxSpan * 0.18));
-  const vbX = bounds.minX - pad;
-  const vbY = bounds.minY - pad;
-  const vbW = bounds.widthMm + pad * 2;
-  const vbH = bounds.depthMm + pad * 2;
-  const handleRadius = Math.max(95, Math.min(185, maxSpan * 0.032));
-  const labelSize = Math.max(115, Math.min(220, maxSpan * 0.042));
+  const liveMetrics = useMemo<ViewBoxMetrics>(() => {
+    const maxSpan = Math.max(bounds.widthMm, bounds.depthMm, 1200);
+    const pad = Math.max(600, Math.round(maxSpan * 0.18));
+    return {
+      vbX: bounds.minX - pad,
+      vbY: bounds.minY - pad,
+      vbW: bounds.widthMm + pad * 2,
+      vbH: bounds.depthMm + pad * 2,
+      handleRadius: Math.max(95, Math.min(185, maxSpan * 0.032)),
+      labelSize: Math.max(115, Math.min(220, maxSpan * 0.042)),
+      maxSpan,
+    };
+  }, [bounds]);
+
+  // Congelar viewBox mientras se arrastra un vértice para evitar oscilación cursor ↔ escala
+  const metrics = draggingVertexIdx !== null && lockedViewBoxRef.current ? lockedViewBoxRef.current : liveMetrics;
+  const { vbX, vbY, vbW, vbH, handleRadius, labelSize, maxSpan } = metrics;
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, []);
 
   const clientToWorld = (clientX: number, clientY: number): Point2D | null => {
     const svg = svgRef.current;
@@ -101,6 +132,7 @@ export function Floorplan2DEditor({
     if (mode !== 'room' || !onChangeRoom) return;
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
+    lockedViewBoxRef.current = liveMetrics;
     setDraggingVertexIdx(index);
   };
 
@@ -112,32 +144,55 @@ export function Floorplan2DEditor({
     if (!pt) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     setDraggingModelId(model.id);
-    setDragOffset({ x: model.posXMm - pt.x, y: model.posZMm - pt.y });
+    dragOffsetRef.current = { x: model.posXMm - pt.x, y: model.posZMm - pt.y };
   };
 
-  const handleSvgPointerMove = (e: ReactPointerEvent<SVGSVGElement>) => {
+  const flushPointerMove = () => {
+    rafRef.current = null;
+    const move = pendingMoveRef.current;
+    pendingMoveRef.current = null;
+    if (!move) return;
+
     if (draggingVertexIdx !== null && onChangeRoom) {
-      const pt = clientToWorld(e.clientX, e.clientY);
+      const pt = clientToWorld(move.clientX, move.clientY);
       if (!pt) return;
       const snapped = {
         x: snapToGridMm(pt.x, snapStepMm),
         y: snapToGridMm(pt.y, snapStepMm),
       };
+      const prev = room.vertices[draggingVertexIdx];
+      if (prev && prev.x === snapped.x && prev.y === snapped.y) return;
       const next = room.vertices.map((v, i) => (i === draggingVertexIdx ? snapped : v));
       onChangeRoom({ ...room, vertices: next });
       return;
     }
 
     if (draggingModelId && onMoveModel) {
-      const pt = clientToWorld(e.clientX, e.clientY);
+      const pt = clientToWorld(move.clientX, move.clientY);
       if (!pt) return;
-      const nextX = snapToGridMm(pt.x + dragOffset.x, snapStepMm);
-      const nextZ = snapToGridMm(pt.y + dragOffset.y, snapStepMm);
+      const nextX = snapToGridMm(pt.x + dragOffsetRef.current.x, snapStepMm);
+      const nextZ = snapToGridMm(pt.y + dragOffsetRef.current.y, snapStepMm);
+      const current = models.find((m) => m.id === draggingModelId);
+      if (current && current.posXMm === nextX && current.posZMm === nextZ) return;
       onMoveModel(draggingModelId, nextX, nextZ);
     }
   };
 
+  const handleSvgPointerMove = (e: ReactPointerEvent<SVGSVGElement>) => {
+    if (draggingVertexIdx === null && draggingModelId === null) return;
+    pendingMoveRef.current = { clientX: e.clientX, clientY: e.clientY };
+    if (rafRef.current === null) {
+      rafRef.current = requestAnimationFrame(flushPointerMove);
+    }
+  };
+
   const handleSvgPointerUp = () => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    pendingMoveRef.current = null;
+    lockedViewBoxRef.current = null;
     setDraggingVertexIdx(null);
     setDraggingModelId(null);
   };
@@ -156,22 +211,27 @@ export function Floorplan2DEditor({
     onChangeRoom({ ...room, vertices: next });
   };
 
-  // Grilla métrica de fondo (cada 500 mm)
-  const gridLines: Array<{ x1: number; y1: number; x2: number; y2: number; major: boolean }> = [];
-  const step = maxSpan > 8000 ? 1000 : 500;
-  const startX = Math.floor(vbX / step) * step;
-  const startY = Math.floor(vbY / step) * step;
-  for (let x = startX; x <= vbX + vbW; x += step) {
-    gridLines.push({ x1: x, y1: vbY, x2: x, y2: vbY + vbH, major: x % 1000 === 0 });
-  }
-  for (let y = startY; y <= vbY + vbH; y += step) {
-    gridLines.push({ x1: vbX, y1: y, x2: vbX + vbW, y2: y, major: y % 1000 === 0 });
-  }
+  const gridLines = useMemo(() => {
+    const out: Array<{ x1: number; y1: number; x2: number; y2: number; major: boolean }> = [];
+    const step = maxSpan > 8000 ? 1000 : 500;
+    const startX = Math.floor(vbX / step) * step;
+    const startY = Math.floor(vbY / step) * step;
+    for (let x = startX; x <= vbX + vbW; x += step) {
+      out.push({ x1: x, y1: vbY, x2: x, y2: vbY + vbH, major: x % 1000 === 0 });
+    }
+    for (let y = startY; y <= vbY + vbH; y += step) {
+      out.push({ x1: vbX, y1: y, x2: vbX + vbW, y2: y, major: y % 1000 === 0 });
+    }
+    return out;
+  }, [vbX, vbY, vbW, vbH, maxSpan]);
 
-  const transformedScan =
-    scanFootprint2D.length >= 3
-      ? scanFootprint2D.map((p) => transformScanPoint(p, bounds.centerX, bounds.centerY, scanTransform))
-      : [];
+  const transformedScan = useMemo(
+    () =>
+      scanFootprint2D.length >= 3
+        ? scanFootprint2D.map((p) => transformScanPoint(p, bounds.centerX, bounds.centerY, scanTransform))
+        : [],
+    [scanFootprint2D, bounds.centerX, bounds.centerY, scanTransform]
+  );
 
   return (
     <div className="floorplan-wrap">
@@ -193,7 +253,6 @@ export function Floorplan2DEditor({
         onPointerCancel={handleSvgPointerUp}
         onPointerLeave={handleSvgPointerUp}
       >
-        {/* Grilla métrica */}
         {gridLines.map((gl, idx) => (
           <line
             key={`g-${idx}`}
@@ -207,7 +266,6 @@ export function Floorplan2DEditor({
           />
         ))}
 
-        {/* Huella 2D del escaneo externo */}
         {transformedScan.length >= 3 && (
           <polygon
             points={transformedScan.map((p) => `${Math.round(p.x)},${Math.round(p.y)}`).join(' ')}
@@ -220,7 +278,6 @@ export function Floorplan2DEditor({
           />
         )}
 
-        {/* Polígono habitación */}
         <polygon
           points={room.vertices.map((v) => `${v.x},${v.y}`).join(' ')}
           fill="#1e293b"
@@ -230,7 +287,6 @@ export function Floorplan2DEditor({
           strokeLinejoin="round"
         />
 
-        {/* Puertas y ventanas */}
         {(room.openings ?? []).map((op) => {
           const a = room.vertices[op.wallIndex];
           const b = room.vertices[(op.wallIndex + 1) % room.vertices.length];
@@ -287,7 +343,6 @@ export function Floorplan2DEditor({
           );
         })}
 
-        {/* Muebles en planta */}
         {models.map((m) => {
           const corners = getFootprintCorners(m);
           const isSelected = selectedModelId === m.id;
@@ -331,7 +386,6 @@ export function Floorplan2DEditor({
           );
         })}
 
-        {/* Cotas de muros */}
         {room.vertices.map((a, i) => {
           const b = room.vertices[(i + 1) % room.vertices.length];
           const mx = (a.x + b.x) / 2;
@@ -351,10 +405,7 @@ export function Floorplan2DEditor({
                 {(wallLengths[i] / 1000).toFixed(2)}m
               </text>
               {mode === 'room' && onChangeRoom && wallLengths[i] >= 900 && (
-                <g
-                  className="insert-vertex-btn"
-                  onPointerDown={(e) => handleInsertVertex(i, e)}
-                >
+                <g className="insert-vertex-btn" onPointerDown={(e) => handleInsertVertex(i, e)}>
                   <circle
                     cx={mx}
                     cy={my + labelSize * 1.15}
@@ -381,7 +432,6 @@ export function Floorplan2DEditor({
           );
         })}
 
-        {/* Vértices arrastrables en modo habitación */}
         {mode === 'room' &&
           room.vertices.map((v, i) => (
             <g key={`pt-${i}`}>

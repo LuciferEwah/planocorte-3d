@@ -22,6 +22,7 @@ import {
   applyExplodeFactor,
   buildProjectGroup,
   disposeObject3D,
+  syncModelTransforms,
 } from '../sceneBuilder';
 import {
   compareStandardSheets,
@@ -577,5 +578,19 @@ describe('physicsEngine (peso, centro de gravedad y anclajes)', () => {
     shelf.extraLoadKg = 80;
     const report = analyzeModelPhysics(shelf);
     expect(report.shelfSagWarning).not.toBeNull();
+  });
+
+  it('syncs model transforms in place without rebuilding geometries', () => {
+    const m = createModelPreset('estanteria', 'sync');
+    const group = buildProjectGroup(ROOM_PRESETS.rectangular.room, [m], 0, false);
+    const moved = { ...m, posXMm: 2200, posZMm: 1400, elevationMm: 250, rotationDeg: 90 };
+    expect(syncModelTransforms(group, [moved])).toBe(true);
+    const modelsObj = group.getObjectByName('Modelos');
+    const mGroup = modelsObj?.children[0];
+    expect(mGroup?.position.x).toBeCloseTo(2.2, 4);
+    expect(mGroup?.position.y).toBeCloseTo(0.25, 4);
+    expect(mGroup?.position.z).toBeCloseTo(1.4, 4);
+    expect(mGroup?.rotation.y).toBeCloseTo(Math.PI / 2, 4);
+    disposeObject3D(group);
   });
 });

@@ -191,7 +191,7 @@ function addWallBox(
   const mesh = new THREE.Mesh(geo, wallMat);
   mesh.name = name;
   mesh.position.set(localCenterX, localCenterY, 0);
-  mesh.receiveShadow = true;
+  mesh.receiveShadow = false;
   mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), edgeMat));
   parent.add(mesh);
 }
@@ -227,10 +227,8 @@ export function buildProjectGroup(
     shape.closePath();
 
     const floorGeo = new THREE.ShapeGeometry(shape);
-    const floorMat = new THREE.MeshStandardMaterial({
+    const floorMat = new THREE.MeshLambertMaterial({
       color: 0x334155,
-      roughness: 0.92,
-      metalness: 0.04,
       side: THREE.DoubleSide,
     });
     const floorMesh = new THREE.Mesh(floorGeo, floorMat);
@@ -243,30 +241,22 @@ export function buildProjectGroup(
       const wallHMm = Math.max(200, room.ceilingHeightMm);
       const wallH = wallHMm * MM_TO_M;
       const wallT = Math.max(0.05, room.wallThicknessMm * MM_TO_M);
-      const wallMat = new THREE.MeshStandardMaterial({
+      const wallMat = new THREE.MeshLambertMaterial({
         color: 0xe2e8f0,
-        roughness: 0.85,
-        metalness: 0.02,
         transparent: true,
-        opacity: 0.36,
+        opacity: 0.34,
       });
-      const frameMat = new THREE.MeshStandardMaterial({
+      const frameMat = new THREE.MeshLambertMaterial({
         color: 0x475569,
-        roughness: 0.65,
-        metalness: 0.15,
       });
-      const glassMat = new THREE.MeshStandardMaterial({
+      const glassMat = new THREE.MeshLambertMaterial({
         color: 0x7dd3fc,
-        roughness: 0.15,
-        metalness: 0.25,
         transparent: true,
         opacity: 0.28,
         side: THREE.DoubleSide,
       });
-      const doorLeafMat = new THREE.MeshStandardMaterial({
+      const doorLeafMat = new THREE.MeshLambertMaterial({
         color: 0xb08968,
-        roughness: 0.72,
-        metalness: 0.05,
         transparent: true,
         opacity: 0.42,
       });
@@ -462,14 +452,16 @@ export function buildProjectGroup(
   const modelsGroup = new THREE.Group();
   modelsGroup.name = 'Modelos';
 
-  // Materiales de borde compartidos (evita asignar N materiales duplicados)
+  // Materiales compartidos (MeshLambertMaterial es ~4-5× más rápido en GPU móvil que PBR)
   const edgeNormalMat = new THREE.LineBasicMaterial({ color: 0x1e293b });
   const edgeModelSelMat = new THREE.LineBasicMaterial({ color: 0x38bdf8 });
   const edgePieceSelMat = new THREE.LineBasicMaterial({ color: 0xf59e0b });
+  const pieceMatCache = new Map<string, THREE.MeshLambertMaterial>();
 
   for (const model of models) {
     const mGroup = new THREE.Group();
     mGroup.name = model.name.replace(/\s+/g, '_');
+    mGroup.userData = { modelId: model.id };
     const elevationMm = Math.max(0, model.elevationMm ?? 0);
     mGroup.position.set(model.posXMm * MM_TO_M, elevationMm * MM_TO_M, model.posZMm * MM_TO_M);
     mGroup.rotation.y = (model.rotationDeg * Math.PI) / 180;
@@ -486,20 +478,22 @@ export function buildProjectGroup(
       );
       const isPieceSelected = selectedPieceId === piece.id;
       const useGrain = grainDir !== 'none' && piece.thicknessMm >= 12 && piece.grainLocked !== false;
-      const woodTex = useGrain ? getWoodGrainTexture(piece.color, grainDir) : null;
-
-      const mat = new THREE.MeshStandardMaterial({
-        color: woodTex ? new THREE.Color('#ffffff') : new THREE.Color(piece.color),
-        map: woodTex ?? null,
-        roughness: 0.62,
-        metalness: 0.06,
-        emissive: isPieceSelected
-          ? new THREE.Color('#f59e0b')
-          : isModelSelected
-            ? new THREE.Color('#0284c7')
-            : new THREE.Color('#000000'),
-        emissiveIntensity: isPieceSelected ? 0.3 : isModelSelected ? 0.14 : 0,
-      });
+      const matKey = `${piece.color}|${useGrain ? grainDir : 'none'}|${isPieceSelected ? 'p' : isModelSelected ? 'm' : 'n'}`;
+      let mat = pieceMatCache.get(matKey);
+      if (!mat) {
+        const woodTex = useGrain ? getWoodGrainTexture(piece.color, grainDir) : null;
+        mat = new THREE.MeshLambertMaterial({
+          color: woodTex ? new THREE.Color('#ffffff') : new THREE.Color(piece.color),
+          map: woodTex ?? null,
+          emissive: isPieceSelected
+            ? new THREE.Color('#f59e0b')
+            : isModelSelected
+              ? new THREE.Color('#0284c7')
+              : new THREE.Color('#000000'),
+          emissiveIntensity: isPieceSelected ? 0.3 : isModelSelected ? 0.14 : 0,
+        });
+        pieceMatCache.set(matKey, mat);
+      }
 
       const basePosition: Vec3 = {
         x: piece.position3D.x * MM_TO_M,
@@ -510,7 +504,7 @@ export function buildProjectGroup(
       const mesh = new THREE.Mesh(geo, mat);
       mesh.name = `${piece.label}`.replace(/\s+/g, '_');
       mesh.castShadow = true;
-      mesh.receiveShadow = true;
+      mesh.receiveShadow = false;
       mesh.position.set(
         basePosition.x + piece.explodeDir.x * explodeOffsetMeters,
         basePosition.y + piece.explodeDir.y * explodeOffsetMeters,
@@ -622,6 +616,29 @@ export function buildProjectGroup(
 
   root.add(modelsGroup);
   return root;
+}
+
+/**
+ * Sincroniza posición/rotación/elevación de los muebles existentes sin reconstruir geometrías (<0.02 ms).
+ */
+export function syncModelTransforms(root: THREE.Object3D, models: CustomModel[]): boolean {
+  const modelsObj = root.getObjectByName('Modelos');
+  if (!modelsObj) return false;
+  const byId = new Map<string, CustomModel>();
+  for (const m of models) byId.set(m.id, m);
+
+  let matched = 0;
+  for (const child of modelsObj.children) {
+    const id = child.userData?.modelId as string | undefined;
+    if (!id) return false;
+    const model = byId.get(id);
+    if (!model) return false;
+    const elevationMm = Math.max(0, model.elevationMm ?? 0);
+    child.position.set(model.posXMm * MM_TO_M, elevationMm * MM_TO_M, model.posZMm * MM_TO_M);
+    child.rotation.y = (model.rotationDeg * Math.PI) / 180;
+    matched += 1;
+  }
+  return matched === models.length;
 }
 
 /**

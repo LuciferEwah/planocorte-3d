@@ -369,6 +369,9 @@ export function App() {
     setShowWalls(true);
   };
 
+  const handleToggleWalls = useCallback(() => setShowWalls((v) => !v), []);
+  const handleTogglePhysics = useCallback(() => setShowPhysics((v) => !v), []);
+
   return (
     <div className="app-shell">
       <header className="app-header no-print">
@@ -376,7 +379,7 @@ export function App() {
           <img src="./icon.svg" alt="PlanoCorte 3D" className="brand-icon" />
           <div>
             <h1>PlanoCorte 3D</h1>
-            <span className="brand-sub">{project.room.name} · v0.2.1</span>
+            <span className="brand-sub">{project.room.name} · v0.2.2</span>
           </div>
         </div>
         <div className="hud-actions">
@@ -469,13 +472,11 @@ export function App() {
             explodeFactor={explodeFactor}
             onExplodeChange={setExplodeFactor}
             showWalls={showWalls}
-            onToggleWalls={() => setShowWalls((v) => !v)}
+            onToggleWalls={handleToggleWalls}
             showPhysics={showPhysics}
-            onTogglePhysics={() => setShowPhysics((v) => !v)}
+            onTogglePhysics={handleTogglePhysics}
             selectedModelId={selectedModelId}
-            onSelectModel={(id) => {
-              setSelectedModelId(id);
-            }}
+            onSelectModel={setSelectedModelId}
             externalScan={externalScan}
             scanTransform={scanTransform}
           />
