@@ -36,12 +36,18 @@ import {
 } from '../visualTracker';
 import { analyzeModelPhysics } from '../physicsEngine';
 import {
+  applyBatchedExplodeFactor,
   applyExplodeFactor,
+  buildBatchedViewportGroup,
   buildProjectGroup,
   disposeObject3D,
+  pickBatchedPieceByRay,
   syncModelTransforms,
+  updateAutoCutawayWalls,
 } from '../sceneBuilder';
+import * as THREE from 'three';
 import {
+  buildBoxesBatchWasm,
   compareStandardSheets,
   computePolygonAreaWasm,
   convexHull2DWasm,
@@ -759,5 +765,119 @@ describe('visualTracker (Measure-3D projection, CV features & 360° progress)', 
     const complete = analyzeScanProgress(fullYaws, [c1, c2, c3], { x: 0, y: 2500 }, true);
     expect(complete.coveragePct).toBe(100);
     expect(complete.missingHint).toContain('completo');
+  });
+});
+
+describe('v0.4.1 batched WASM 3D engine (low draw calls, cutaway & ray-AABB pick)', () => {
+  it('compiles oriented 3D box batches natively in Rust/WASM with exact buffer lengths and explode offset', () => {
+    const boxes = [
+      { cx: 0, cy: 0.5, cz: 0, sx: 1, sy: 1, sz: 0.4, rotY: 0, r: 0.8, g: 0.6, b: 0.4, ex: 0.25, ey: 0, ez: 0 },
+      { cx: 1.2, cy: 0.5, cz: 0, sx: 0.6, sy: 1, sz: 0.4, rotY: Math.PI / 4, r: 0.5, g: 0.5, b: 0.5, ex: 0, ey: 0.3, ez: 0 },
+    ];
+    const rest = buildBoxesBatchWasm(boxes, 0);
+    expect(rest.engine).toBe('rust-wasm');
+    expect(rest.positions.length).toBe(boxes.length * 72);
+    expect(rest.normals.length).toBe(boxes.length * 72);
+    expect(rest.colors.length).toBe(boxes.length * 72);
+    expect(rest.indices.length).toBe(boxes.length * 36);
+    expect(rest.edgePositions.length).toBe(boxes.length * 72);
+    for (let i = 0; i < rest.positions.length; i++) {
+      expect(Number.isFinite(rest.positions[i])).toBe(true);
+      expect(Number.isFinite(rest.normals[i])).toBe(true);
+      expect(rest.colors[i]).toBeGreaterThanOrEqual(0);
+      expect(rest.colors[i]).toBeLessThanOrEqual(1);
+    }
+
+    const exploded = buildBoxesBatchWasm(boxes, 1);
+    expect(exploded.positions[0] - rest.positions[0]).toBeCloseTo(0.25, 4);
+    expect(exploded.positions[72 + 1] - rest.positions[72 + 1]).toBeCloseTo(0.3, 4);
+  });
+
+  it('batches a room + closet_corredero + estanteria into <= 16 total mesh/line objects', () => {
+    const closet = createModelPreset('closet_corredero', 'b1');
+    const shelf = createModelPreset('estanteria', 'b2');
+    const group = buildBatchedViewportGroup(
+      ROOM_PRESETS.rectangular.room,
+      [closet, shelf],
+      0,
+      true,
+      shelf.id,
+      null,
+      false
+    );
+
+    let drawObjects = 0;
+    group.traverse((obj) => {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments || obj instanceof THREE.Line) {
+        drawObjects += 1;
+      }
+    });
+    // 1 floor + 4 walls (mesh+edge) + 1 glass + 2 models (mesh+edge) = 14 (vs 100+ unbatched)
+    expect(drawObjects).toBeLessThanOrEqual(16);
+
+    applyBatchedExplodeFactor(group, 1);
+    disposeObject3D(group);
+  });
+
+  it('auto-hides front-facing walls in cutaway mode and keeps back walls visible', () => {
+    const group = buildBatchedViewportGroup(
+      ROOM_PRESETS.rectangular.room,
+      [],
+      0,
+      true,
+      null,
+      null,
+      false
+    );
+    // Camera sitting outside front-right corner (+X, +Z) of 4x3.2m room
+    updateAutoCutawayWalls(group, new THREE.Vector3(7, 4, 6), 'cutaway');
+    const roomObj = group.getObjectByName('Habitacion')!;
+    const w1 = roomObj.getObjectByName('Muro_1')!; // z=0 (back)
+    const w2 = roomObj.getObjectByName('Muro_2')!; // x=4 (right/front)
+    const w3 = roomObj.getObjectByName('Muro_3')!; // z=3.2 (front)
+    const w4 = roomObj.getObjectByName('Muro_4')!; // x=0 (left/back)
+    expect(w1.visible).toBe(true);
+    expect(w4.visible).toBe(true);
+    expect(w2.visible).toBe(false);
+    expect(w3.visible).toBe(false);
+
+    updateAutoCutawayWalls(group, new THREE.Vector3(7, 4, 6), 'all');
+    expect(w2.visible).toBe(true);
+    expect(w3.visible).toBe(true);
+
+    updateAutoCutawayWalls(group, new THREE.Vector3(7, 4, 6), 'hidden');
+    expect(w1.visible).toBe(false);
+    disposeObject3D(group);
+  });
+
+  it('picks a batched piece accurately using local ray-vs-AABB intersection', () => {
+    const shelf = createModelPreset('estanteria', 'pick');
+    shelf.posXMm = 2000;
+    shelf.posZMm = 1500;
+    shelf.rotationDeg = 0;
+    const group = buildBatchedViewportGroup(
+      ROOM_PRESETS.rectangular.room,
+      [shelf],
+      0,
+      false,
+      shelf.id,
+      null,
+      false
+    );
+    // Ray aimed straight at center of shelf at y=0.95m
+    const ray = new THREE.Ray(
+      new THREE.Vector3(2.0, 0.95, 5.0),
+      new THREE.Vector3(0, 0, -1)
+    );
+    const hit = pickBatchedPieceByRay(group, ray, 0);
+    expect(hit).not.toBeNull();
+    expect(hit?.modelId).toBe(shelf.id);
+
+    const missRay = new THREE.Ray(
+      new THREE.Vector3(8.0, 4.0, 8.0),
+      new THREE.Vector3(0, 1, 0)
+    );
+    expect(pickBatchedPieceByRay(group, missRay, 0)).toBeNull();
+    disposeObject3D(group);
   });
 });

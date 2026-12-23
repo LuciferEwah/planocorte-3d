@@ -98,6 +98,27 @@ pub extern "C" fn free_f32(ptr: *mut f32, len: usize) {
     unsafe { dealloc(ptr as *mut u8, layout) };
 }
 
+#[no_mangle]
+pub extern "C" fn alloc_u32(len: usize) -> *mut u32 {
+    if len == 0 {
+        return std::ptr::null_mut();
+    }
+    let layout = match Layout::array::<u32>(len) {
+        Ok(l) => l,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    unsafe { alloc(layout) as *mut u32 }
+}
+
+#[no_mangle]
+pub extern "C" fn free_u32(ptr: *mut u32, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let layout = Layout::array::<u32>(len).unwrap();
+    unsafe { dealloc(ptr as *mut u8, layout) };
+}
+
 #[inline]
 fn rects_overlap_strict(ax: i32, ay: i32, aw: i32, ah: i32, bx: i32, by: i32, bw: i32, bh: i32) -> bool {
     ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
@@ -1288,4 +1309,177 @@ pub extern "C" fn simplify_polygon_2d(
         }
     }
     n
+}
+
+/// Compila un lote de cajas 3D orientadas (Y-up, rotación Y) en buffers planos listos para WebGL2:
+/// Entrada: 13 f32 por caja -> [cx, cy, cz, sx, sy, sz, rot_y_rad, r, g, b, ex, ey, ez]
+/// Salida:
+/// - pos_out:  box_count * 72 f32 (24 vértices × 3)
+/// - norm_out: box_count * 72 f32
+/// - col_out:  box_count * 72 f32 (con sombreado direccional sutil por cara)
+/// - idx_out:  box_count * 36 u32 (12 triángulos × 3)
+/// - edge_out: box_count * 72 f32 (12 aristas × 2 extremos × 3)
+#[no_mangle]
+pub extern "C" fn build_boxes_batch_f32(
+    boxes_ptr: *const f32,
+    box_count: usize,
+    explode_factor: f32,
+    pos_out: *mut f32,
+    norm_out: *mut f32,
+    col_out: *mut f32,
+    idx_out: *mut u32,
+    edge_out: *mut f32,
+) -> usize {
+    if box_count == 0
+        || boxes_ptr.is_null()
+        || pos_out.is_null()
+        || norm_out.is_null()
+        || col_out.is_null()
+        || idx_out.is_null()
+        || edge_out.is_null()
+    {
+        return 0;
+    }
+
+    let in_len = match box_count.checked_mul(13) {
+        Some(v) => v,
+        None => return 0,
+    };
+    let v3_len = match box_count.checked_mul(72) {
+        Some(v) => v,
+        None => return 0,
+    };
+    let idx_len = match box_count.checked_mul(36) {
+        Some(v) => v,
+        None => return 0,
+    };
+
+    let boxes = unsafe { std::slice::from_raw_parts(boxes_ptr, in_len) };
+    let pos = unsafe { std::slice::from_raw_parts_mut(pos_out, v3_len) };
+    let norm = unsafe { std::slice::from_raw_parts_mut(norm_out, v3_len) };
+    let col = unsafe { std::slice::from_raw_parts_mut(col_out, v3_len) };
+    let idx = unsafe { std::slice::from_raw_parts_mut(idx_out, idx_len) };
+    let edge = unsafe { std::slice::from_raw_parts_mut(edge_out, v3_len) };
+
+    // 6 caras CCW salientes: (4 esquinas en signos [x,y,z], normal local [nx,ny,nz], factor luz)
+    const FACES: [([[f32; 3]; 4], [f32; 3], f32); 6] = [
+        // +Z (frente)
+        ([[-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]], [0.0, 0.0, 1.0], 1.00),
+        // -Z (atrás)
+        ([[1.0, -1.0, -1.0], [-1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0]], [0.0, 0.0, -1.0], 1.00),
+        // +X (derecha)
+        ([[1.0, -1.0, 1.0], [1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0]], [1.0, 0.0, 0.0], 0.91),
+        // -X (izquierda)
+        ([[-1.0, -1.0, -1.0], [-1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [-1.0, 1.0, -1.0]], [-1.0, 0.0, 0.0], 0.91),
+        // +Y (superior)
+        ([[-1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, -1.0], [-1.0, 1.0, -1.0]], [0.0, 1.0, 0.0], 1.07),
+        // -Y (inferior)
+        ([[-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, -1.0, 1.0], [-1.0, -1.0, 1.0]], [0.0, -1.0, 0.0], 0.80),
+    ];
+
+    // 12 aristas como pares de índices en los 8 vértices locales
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1), (1, 2), (2, 3), (3, 0), // base
+        (4, 5), (5, 6), (6, 7), (7, 4), // tapa
+        (0, 4), (1, 5), (2, 6), (3, 7), // verticales
+    ];
+    const CORNERS: [[f32; 3]; 8] = [
+        [-1.0, -1.0, -1.0],
+        [ 1.0, -1.0, -1.0],
+        [ 1.0, -1.0,  1.0],
+        [-1.0, -1.0,  1.0],
+        [-1.0,  1.0, -1.0],
+        [ 1.0,  1.0, -1.0],
+        [ 1.0,  1.0,  1.0],
+        [-1.0,  1.0,  1.0],
+    ];
+
+    for b_idx in 0..box_count {
+        let base = b_idx * 13;
+        let ex = boxes[base + 10];
+        let ey = boxes[base + 11];
+        let ez = boxes[base + 12];
+        let cx = boxes[base] + ex * explode_factor;
+        let cy = boxes[base + 1] + ey * explode_factor;
+        let cz = boxes[base + 2] + ez * explode_factor;
+        let hx = boxes[base + 3] * 0.5;
+        let hy = boxes[base + 4] * 0.5;
+        let hz = boxes[base + 5] * 0.5;
+        let rot_y = boxes[base + 6];
+        let cr = boxes[base + 7];
+        let cg = boxes[base + 8];
+        let cb = boxes[base + 9];
+
+        let cos_y = rot_y.cos();
+        let sin_y = rot_y.sin();
+
+        let mut v_cursor = b_idx * 72;
+        let mut i_cursor = b_idx * 36;
+        let base_vert = (b_idx * 24) as u32;
+
+        for (f_idx, (quad, n, shade)) in FACES.iter().enumerate() {
+            let rnx = n[0] * cos_y + n[2] * sin_y;
+            let rny = n[1];
+            let rnz = -n[0] * sin_y + n[2] * cos_y;
+
+            let sr = (cr * shade).clamp(0.0, 1.0);
+            let sg = (cg * shade).clamp(0.0, 1.0);
+            let sb = (cb * shade).clamp(0.0, 1.0);
+
+            for corner in quad {
+                let lx = corner[0] * hx;
+                let ly = corner[1] * hy;
+                let lz = corner[2] * hz;
+                pos[v_cursor] = cx + lx * cos_y + lz * sin_y;
+                pos[v_cursor + 1] = cy + ly;
+                pos[v_cursor + 2] = cz - lx * sin_y + lz * cos_y;
+
+                norm[v_cursor] = rnx;
+                norm[v_cursor + 1] = rny;
+                norm[v_cursor + 2] = rnz;
+
+                col[v_cursor] = sr;
+                col[v_cursor + 1] = sg;
+                col[v_cursor + 2] = sb;
+
+                v_cursor += 3;
+            }
+
+            let fv = base_vert + (f_idx as u32) * 4;
+            idx[i_cursor] = fv;
+            idx[i_cursor + 1] = fv + 1;
+            idx[i_cursor + 2] = fv + 2;
+            idx[i_cursor + 3] = fv;
+            idx[i_cursor + 4] = fv + 2;
+            idx[i_cursor + 5] = fv + 3;
+            i_cursor += 6;
+        }
+
+        let mut world_corners = [[0.0f32; 3]; 8];
+        for (c_idx, c) in CORNERS.iter().enumerate() {
+            let lx = c[0] * hx;
+            let ly = c[1] * hy;
+            let lz = c[2] * hz;
+            world_corners[c_idx] = [
+                cx + lx * cos_y + lz * sin_y,
+                cy + ly,
+                cz - lx * sin_y + lz * cos_y,
+            ];
+        }
+
+        let mut e_cursor = b_idx * 72;
+        for (a, b) in EDGES {
+            let pa = world_corners[a];
+            let pb = world_corners[b];
+            edge[e_cursor] = pa[0];
+            edge[e_cursor + 1] = pa[1];
+            edge[e_cursor + 2] = pa[2];
+            edge[e_cursor + 3] = pb[0];
+            edge[e_cursor + 4] = pb[1];
+            edge[e_cursor + 5] = pb[2];
+            e_cursor += 6;
+        }
+    }
+
+    box_count
 }

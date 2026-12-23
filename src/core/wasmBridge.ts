@@ -16,6 +16,18 @@ interface WasmExports {
   free_i32(ptr: number, len: number): void;
   alloc_f32(len: number): number;
   free_f32(ptr: number, len: number): void;
+  alloc_u32(len: number): number;
+  free_u32(ptr: number, len: number): void;
+  build_boxes_batch_f32(
+    boxesPtr: number,
+    boxCount: number,
+    explodeFactor: number,
+    posOut: number,
+    normOut: number,
+    colOut: number,
+    idxOut: number,
+    edgeOut: number
+  ): number;
   pack_maxrects_deep(
     itemsPtr: number,
     itemCount: number,
@@ -677,5 +689,238 @@ export function pointsInPolygonWasm(polygon: Point2D[], points: Point2D[]): bool
     wasm.free_i32(polyPtr, polyLen);
     wasm.free_i32(ptsPtr, ptsLen);
     wasm.free_i32(outPtr, outLen);
+  }
+}
+
+export interface BoxBatchDescriptor {
+  cx: number;
+  cy: number;
+  cz: number;
+  sx: number;
+  sy: number;
+  sz: number;
+  rotY: number;
+  r: number;
+  g: number;
+  b: number;
+  ex: number;
+  ey: number;
+  ez: number;
+}
+
+export interface BoxBatchBuffers {
+  positions: Float32Array;
+  normals: Float32Array;
+  colors: Float32Array;
+  indices: Uint32Array;
+  edgePositions: Float32Array;
+  engine: 'rust-wasm' | 'js';
+}
+
+const BOX_FACES: ReadonlyArray<readonly [readonly (readonly [number, number, number])[], readonly [number, number, number], number]> = [
+  [[[-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [0, 0, 1], 1.0],
+  [[[1, -1, -1], [-1, -1, -1], [-1, 1, -1], [1, 1, -1]], [0, 0, -1], 1.0],
+  [[[1, -1, 1], [1, -1, -1], [1, 1, -1], [1, 1, 1]], [1, 0, 0], 0.91],
+  [[[-1, -1, -1], [-1, -1, 1], [-1, 1, 1], [-1, 1, -1]], [-1, 0, 0], 0.91],
+  [[[-1, 1, 1], [1, 1, 1], [1, 1, -1], [-1, 1, -1]], [0, 1, 0], 1.07],
+  [[[-1, -1, -1], [1, -1, -1], [1, -1, 1], [-1, -1, 1]], [0, -1, 0], 0.8],
+];
+
+const BOX_EDGES: ReadonlyArray<readonly [number, number]> = [
+  [0, 1], [1, 2], [2, 3], [3, 0],
+  [4, 5], [5, 6], [6, 7], [7, 4],
+  [0, 4], [1, 5], [2, 6], [3, 7],
+];
+
+const BOX_CORNERS: ReadonlyArray<readonly [number, number, number]> = [
+  [-1, -1, -1], [1, -1, -1], [1, -1, 1], [-1, -1, 1],
+  [-1, 1, -1], [1, 1, -1], [1, 1, 1], [-1, 1, 1],
+];
+
+function buildBoxesBatchJS(boxes: BoxBatchDescriptor[], explodeFactor: number): BoxBatchBuffers {
+  const count = boxes.length;
+  const positions = new Float32Array(count * 72);
+  const normals = new Float32Array(count * 72);
+  const colors = new Float32Array(count * 72);
+  const indices = new Uint32Array(count * 36);
+  const edgePositions = new Float32Array(count * 72);
+
+  for (let bIdx = 0; bIdx < count; bIdx++) {
+    const b = boxes[bIdx];
+    const cx = b.cx + b.ex * explodeFactor;
+    const cy = b.cy + b.ey * explodeFactor;
+    const cz = b.cz + b.ez * explodeFactor;
+    const hx = b.sx * 0.5;
+    const hy = b.sy * 0.5;
+    const hz = b.sz * 0.5;
+    const cosY = Math.cos(b.rotY);
+    const sinY = Math.sin(b.rotY);
+
+    let vCursor = bIdx * 72;
+    let iCursor = bIdx * 36;
+    const baseVert = bIdx * 24;
+
+    for (let fIdx = 0; fIdx < 6; fIdx++) {
+      const [quad, n, shade] = BOX_FACES[fIdx];
+      const rnx = n[0] * cosY + n[2] * sinY;
+      const rny = n[1];
+      const rnz = -n[0] * sinY + n[2] * cosY;
+
+      const sr = Math.min(1, Math.max(0, b.r * shade));
+      const sg = Math.min(1, Math.max(0, b.g * shade));
+      const sb = Math.min(1, Math.max(0, b.b * shade));
+
+      for (let q = 0; q < 4; q++) {
+        const corner = quad[q];
+        const lx = corner[0] * hx;
+        const ly = corner[1] * hy;
+        const lz = corner[2] * hz;
+        positions[vCursor] = cx + lx * cosY + lz * sinY;
+        positions[vCursor + 1] = cy + ly;
+        positions[vCursor + 2] = cz - lx * sinY + lz * cosY;
+
+        normals[vCursor] = rnx;
+        normals[vCursor + 1] = rny;
+        normals[vCursor + 2] = rnz;
+
+        colors[vCursor] = sr;
+        colors[vCursor + 1] = sg;
+        colors[vCursor + 2] = sb;
+
+        vCursor += 3;
+      }
+
+      const fv = baseVert + fIdx * 4;
+      indices[iCursor] = fv;
+      indices[iCursor + 1] = fv + 1;
+      indices[iCursor + 2] = fv + 2;
+      indices[iCursor + 3] = fv;
+      indices[iCursor + 4] = fv + 2;
+      indices[iCursor + 5] = fv + 3;
+      iCursor += 6;
+    }
+
+    const wx = new Float32Array(8);
+    const wy = new Float32Array(8);
+    const wz = new Float32Array(8);
+    for (let c = 0; c < 8; c++) {
+      const lx = BOX_CORNERS[c][0] * hx;
+      const ly = BOX_CORNERS[c][1] * hy;
+      const lz = BOX_CORNERS[c][2] * hz;
+      wx[c] = cx + lx * cosY + lz * sinY;
+      wy[c] = cy + ly;
+      wz[c] = cz - lx * sinY + lz * cosY;
+    }
+
+    let eCursor = bIdx * 72;
+    for (let e = 0; e < 12; e++) {
+      const [a, z] = BOX_EDGES[e];
+      edgePositions[eCursor] = wx[a];
+      edgePositions[eCursor + 1] = wy[a];
+      edgePositions[eCursor + 2] = wz[a];
+      edgePositions[eCursor + 3] = wx[z];
+      edgePositions[eCursor + 4] = wy[z];
+      edgePositions[eCursor + 5] = wz[z];
+      eCursor += 6;
+    }
+  }
+
+  return { positions, normals, colors, indices, edgePositions, engine: 'js' };
+}
+
+/**
+ * Compila un lote de cajas 3D orientadas en buffers planos (posiciones, normales, colores,
+ * índices y aristas) usando Rust/WASM nativo (con fallback JS idéntico).
+ */
+export function buildBoxesBatchWasm(
+  boxes: BoxBatchDescriptor[],
+  explodeFactor = 0
+): BoxBatchBuffers {
+  const count = boxes.length;
+  if (count === 0) {
+    return {
+      positions: new Float32Array(0),
+      normals: new Float32Array(0),
+      colors: new Float32Array(0),
+      indices: new Uint32Array(0),
+      edgePositions: new Float32Array(0),
+      engine: wasmExports ? 'rust-wasm' : 'js',
+    };
+  }
+
+  if (!wasmExports) {
+    return buildBoxesBatchJS(boxes, explodeFactor);
+  }
+
+  const wasm = wasmExports;
+  const inLen = count * 13;
+  const v3Len = count * 72;
+  const idxLen = count * 36;
+
+  const inPtr = wasm.alloc_f32(inLen);
+  const posPtr = wasm.alloc_f32(v3Len);
+  const normPtr = wasm.alloc_f32(v3Len);
+  const colPtr = wasm.alloc_f32(v3Len);
+  const idxPtr = wasm.alloc_u32(idxLen);
+  const edgePtr = wasm.alloc_f32(v3Len);
+
+  if (!inPtr || !posPtr || !normPtr || !colPtr || !idxPtr || !edgePtr) {
+    if (inPtr) wasm.free_f32(inPtr, inLen);
+    if (posPtr) wasm.free_f32(posPtr, v3Len);
+    if (normPtr) wasm.free_f32(normPtr, v3Len);
+    if (colPtr) wasm.free_f32(colPtr, v3Len);
+    if (idxPtr) wasm.free_u32(idxPtr, idxLen);
+    if (edgePtr) wasm.free_f32(edgePtr, v3Len);
+    return buildBoxesBatchJS(boxes, explodeFactor);
+  }
+
+  try {
+    const inBuf = new Float32Array(wasm.memory.buffer, inPtr, inLen);
+    for (let i = 0; i < count; i++) {
+      const b = boxes[i];
+      const o = i * 13;
+      inBuf[o] = b.cx;
+      inBuf[o + 1] = b.cy;
+      inBuf[o + 2] = b.cz;
+      inBuf[o + 3] = b.sx;
+      inBuf[o + 4] = b.sy;
+      inBuf[o + 5] = b.sz;
+      inBuf[o + 6] = b.rotY;
+      inBuf[o + 7] = b.r;
+      inBuf[o + 8] = b.g;
+      inBuf[o + 9] = b.b;
+      inBuf[o + 10] = b.ex;
+      inBuf[o + 11] = b.ey;
+      inBuf[o + 12] = b.ez;
+    }
+
+    const written = wasm.build_boxes_batch_f32(
+      inPtr,
+      count,
+      explodeFactor,
+      posPtr,
+      normPtr,
+      colPtr,
+      idxPtr,
+      edgePtr
+    );
+    if (written !== count) {
+      return buildBoxesBatchJS(boxes, explodeFactor);
+    }
+
+    const positions = new Float32Array(wasm.memory.buffer, posPtr, v3Len).slice();
+    const normals = new Float32Array(wasm.memory.buffer, normPtr, v3Len).slice();
+    const colors = new Float32Array(wasm.memory.buffer, colPtr, v3Len).slice();
+    const indices = new Uint32Array(wasm.memory.buffer, idxPtr, idxLen).slice();
+    const edgePositions = new Float32Array(wasm.memory.buffer, edgePtr, v3Len).slice();
+
+    return { positions, normals, colors, indices, edgePositions, engine: 'rust-wasm' };
+  } finally {
+    wasm.free_f32(inPtr, inLen);
+    wasm.free_f32(posPtr, v3Len);
+    wasm.free_f32(normPtr, v3Len);
+    wasm.free_f32(colPtr, v3Len);
+    wasm.free_u32(idxPtr, idxLen);
+    wasm.free_f32(edgePtr, v3Len);
   }
 }

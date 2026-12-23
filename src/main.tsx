@@ -1,7 +1,11 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
+import { initWasmEngine } from './core/wasmBridge';
 import './index.css';
+
+// Precargar motor Rust/WASM al arrancar la app para render 3D y cortes nativos
+initWasmEngine().catch(() => {});
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   const isCapacitor = Boolean((window as unknown as { Capacitor?: unknown }).Capacitor);

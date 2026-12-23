@@ -1,17 +1,20 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { Eye, EyeOff, RotateCcw, Scale, Sun, X } from 'lucide-react';
+import { Eye, EyeOff, Layers, RotateCcw, Scale, Sun, X } from 'lucide-react';
 import { setScanGroupOpacity } from '../core/scanImporter';
 import {
-  applyExplodeFactor,
-  buildProjectGroup,
+  applyBatchedExplodeFactor,
+  buildBatchedViewportGroup,
   disposeObject3D,
   getRoomBounds,
   MM_TO_M,
+  pickBatchedPieceByRay,
   syncModelTransforms,
+  updateAutoCutawayWalls,
   type PieceUserData,
+  type WallDisplayMode,
 } from '../core/sceneBuilder';
+import { initWasmEngine } from '../core/wasmBridge';
 import type { CustomModel, RoomConfig, ScanTransform } from '../core/types';
 
 export type CameraPreset = 'iso' | 'top' | 'front' | 'side';
@@ -30,6 +33,27 @@ interface Viewport3DProps {
   externalScan: THREE.Group | null;
   scanTransform: ScanTransform;
 }
+
+interface OrbitCameraState {
+  theta: number;
+  phi: number;
+  radius: number;
+  tx: number;
+  ty: number;
+  tz: number;
+  goalTheta: number;
+  goalPhi: number;
+  goalRadius: number;
+  goalTx: number;
+  goalTy: number;
+  goalTz: number;
+}
+
+const MIN_PHI = 0.08;
+const MAX_PHI = Math.PI / 2 - 0.03;
+const MIN_RADIUS = 0.6;
+const MAX_RADIUS = 32;
+const SMOOTH_SPEED = 26;
 
 function isSoftwareWebGL(gl: WebGLRenderingContext | WebGL2RenderingContext): boolean {
   try {
@@ -64,6 +88,19 @@ function buildGeometryKey(
   return `${showWalls ? 1 : 0}|${showPhysics ? 1 : 0}|${selectedModelId ?? ''}|${selectedPieceId ?? ''}|${roomPart}|${modelPart}`;
 }
 
+function syncThreeCameraFromOrbit(camera: THREE.PerspectiveCamera, cam: OrbitCameraState): void {
+  const sinPhi = Math.sin(cam.phi);
+  const cosPhi = Math.cos(cam.phi);
+  const sinTheta = Math.sin(cam.theta);
+  const cosTheta = Math.cos(cam.theta);
+  camera.position.set(
+    cam.tx + cam.radius * sinPhi * sinTheta,
+    cam.ty + cam.radius * cosPhi,
+    cam.tz + cam.radius * sinPhi * cosTheta
+  );
+  camera.lookAt(cam.tx, cam.ty, cam.tz);
+}
+
 function Viewport3DInner({
   room,
   models,
@@ -83,67 +120,124 @@ function Viewport3DInner({
   const sceneRef = useRef<THREE.Scene | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
-  const controlsRef = useRef<OrbitControls | null>(null);
   const projectGroupRef = useRef<THREE.Group | null>(null);
   const scanHolderRef = useRef<THREE.Group | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
   const dirLightRef = useRef<THREE.DirectionalLight | null>(null);
-  const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
   const explodeFactorRef = useRef(explodeFactor);
-  const requestRenderRef = useRef<(frames?: number) => void>(() => {});
+  const markDirtyRef = useRef<() => void>(() => {});
   const onSelectModelRef = useRef(onSelectModel);
+
+  const camStateRef = useRef<OrbitCameraState>({
+    theta: 0.72,
+    phi: 0.92,
+    radius: 6.2,
+    tx: 2,
+    ty: 1,
+    tz: 1.6,
+    goalTheta: 0.72,
+    goalPhi: 0.92,
+    goalRadius: 6.2,
+    goalTx: 2,
+    goalTy: 1,
+    goalTz: 1.6,
+  });
 
   const [selectedPiece, setSelectedPiece] = useState<PieceUserData | null>(null);
   const [activePreset, setActivePreset] = useState<CameraPreset>('iso');
-  // Sombras apagadas por defecto para girar a 60-120 FPS instantáneos en cualquier equipo
   const [shadowsEnabled, setShadowsEnabled] = useState(false);
+  const [wallMode, setWallMode] = useState<WallDisplayMode>(() => (showWalls ? 'cutaway' : 'hidden'));
+  const wallModeRef = useRef<WallDisplayMode>(wallMode);
 
   explodeFactorRef.current = explodeFactor;
   onSelectModelRef.current = onSelectModel;
+  wallModeRef.current = wallMode;
+
+  useEffect(() => {
+    if (!showWalls && wallMode !== 'hidden') {
+      setWallMode('hidden');
+    } else if (showWalls && wallMode === 'hidden') {
+      setWallMode('cutaway');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showWalls]);
 
   const geometryKey = useMemo(
     () =>
       buildGeometryKey(
         room,
         models,
-        showWalls,
+        wallMode !== 'hidden',
         selectedModelId,
         selectedPiece?.pieceId ?? null,
         showPhysics
       ),
-    [room, models, showWalls, selectedModelId, selectedPiece?.pieceId, showPhysics]
+    [room, models, wallMode, selectedModelId, selectedPiece?.pieceId, showPhysics]
   );
 
   const applyCameraPreset = (preset: CameraPreset) => {
     const camera = cameraRef.current;
-    const controls = controlsRef.current;
-    if (!camera || !controls) return;
     const bounds = getRoomBounds(room);
     const cx = bounds.centerX * MM_TO_M;
     const cz = bounds.centerY * MM_TO_M;
     const maxDim = Math.max(bounds.widthMm, bounds.depthMm, room.ceilingHeightMm) * MM_TO_M;
-    const dist = Math.max(3.6, maxDim * 1.45);
+    const dist = Math.max(3.8, maxDim * 1.48);
     const targetY = preset === 'top' ? 0 : Math.min(1.2, room.ceilingHeightMm * MM_TO_M * 0.42);
 
-    if (preset === 'iso') {
-      camera.position.set(cx + dist * 0.72, dist * 0.68, cz + dist * 0.85);
-    } else if (preset === 'top') {
-      camera.position.set(cx, dist * 1.35, cz + 0.05);
+    let theta = 0.72;
+    let phi = 0.94;
+    if (preset === 'top') {
+      theta = 0;
+      phi = MIN_PHI + 0.02;
     } else if (preset === 'front') {
-      camera.position.set(cx, targetY + 0.6, cz + dist * 1.05);
-    } else {
-      camera.position.set(cx + dist * 1.05, targetY + 0.6, cz);
+      theta = 0;
+      phi = 1.24;
+    } else if (preset === 'side') {
+      theta = Math.PI / 2;
+      phi = 1.24;
     }
-    controls.target.set(cx, targetY, cz);
-    controls.update();
+
+    const cam = camStateRef.current;
+    cam.goalTheta = theta;
+    cam.goalPhi = phi;
+    cam.goalRadius = preset === 'top' ? dist * 1.22 : dist;
+    cam.goalTx = cx;
+    cam.goalTy = targetY;
+    cam.goalTz = cz;
+
+    if (camera) {
+      // Snap inmediato en presets al inicializar o si aún no hay primer frame
+      cam.theta = cam.goalTheta;
+      cam.phi = cam.goalPhi;
+      cam.radius = cam.goalRadius;
+      cam.tx = cam.goalTx;
+      cam.ty = cam.goalTy;
+      cam.tz = cam.goalTz;
+      syncThreeCameraFromOrbit(camera, cam);
+    }
+
     setActivePreset(preset);
-    requestRenderRef.current(25);
+    markDirtyRef.current();
   };
 
-  // Inicialización única del renderer, escena y controles
+  const handleCycleWallMode = () => {
+    const next: WallDisplayMode =
+      wallMode === 'cutaway' ? 'all' : wallMode === 'all' ? 'hidden' : 'cutaway';
+    setWallMode(next);
+    wallModeRef.current = next;
+    const wantVisible = next !== 'hidden';
+    if (wantVisible !== showWalls) {
+      onToggleWalls();
+    }
+    markDirtyRef.current();
+  };
+
+  // Inicialización única del renderer WebGL2 con GPU-Fence Pacing y controlador de cámara propio
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
+
+    initWasmEngine().catch(() => {});
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#0f172a');
@@ -160,52 +254,55 @@ function Viewport3DInner({
       window.matchMedia('(pointer: coarse)').matches;
 
     const renderer = new THREE.WebGLRenderer({
-      antialias: !isCoarsePointer,
+      antialias: false,
       powerPreference: 'high-performance',
+      stencil: false,
     });
-    const softwareMode = isSoftwareWebGL(renderer.getContext());
-    const targetDpr =
-      softwareMode || isCoarsePointer ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
+    const rawGl = renderer.getContext();
+    const gl2 =
+      typeof WebGL2RenderingContext !== 'undefined' &&
+      rawGl instanceof WebGL2RenderingContext &&
+      typeof rawGl.fenceSync === 'function'
+        ? rawGl
+        : null;
 
-    renderer.setPixelRatio(targetDpr);
+    const softwareMode = isSoftwareWebGL(rawGl);
+    const dprLevels = softwareMode
+      ? [1, 0.75]
+      : isCoarsePointer
+        ? [1, 0.8]
+        : [Math.min(window.devicePixelRatio || 1, 1.25), 1, 0.75];
+    let dprIdx = 0;
+
+    renderer.setPixelRatio(dprLevels[dprIdx]);
     renderer.setSize(width, height);
     renderer.shadowMap.enabled = false;
     renderer.shadowMap.type = THREE.BasicShadowMap;
     renderer.shadowMap.autoUpdate = false;
     renderer.toneMapping = THREE.NoToneMapping;
-    container.appendChild(renderer.domElement);
+
+    const canvas = renderer.domElement;
+    canvas.style.touchAction = 'none';
+    canvas.style.display = 'block';
+    container.appendChild(canvas);
     rendererRef.current = renderer;
 
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    // Damping ágil (0.25) para eliminar la sensación de arrastre/lag al girar de lado
-    controls.dampingFactor = 0.25;
-    controls.rotateSpeed = 1.1;
-    controls.maxPolarAngle = Math.PI / 2 - 0.02;
-    controls.minDistance = 0.6;
-    controls.maxDistance = 32;
-    controlsRef.current = controls;
-
-    // Iluminación rápida optimizada para MeshLambertMaterial
-    const hemi = new THREE.HemisphereLight(0xf8fafc, 0x334155, 1.2);
+    // Iluminación ligera para MeshLambertMaterial con colores de vértice pre-sombreados
+    const hemi = new THREE.HemisphereLight(0xf8fafc, 0x334155, 1.25);
     hemi.position.set(0, 10, 0);
     scene.add(hemi);
 
-    const dir = new THREE.DirectionalLight(0xffffff, 0.95);
+    const dir = new THREE.DirectionalLight(0xffffff, 0.8);
     dir.position.set(6, 11, 7);
     dir.castShadow = false;
-    dir.shadow.mapSize.width = isCoarsePointer ? 512 : 1024;
-    dir.shadow.mapSize.height = isCoarsePointer ? 512 : 1024;
+    dir.shadow.mapSize.width = 512;
+    dir.shadow.mapSize.height = 512;
     dir.shadow.camera.near = 1;
     dir.shadow.camera.far = 30;
     dir.shadow.bias = -0.001;
     scene.add(dir);
     scene.add(dir.target);
     dirLightRef.current = dir;
-
-    const fill = new THREE.DirectionalLight(0x93c5fd, 0.45);
-    fill.position.set(-5, 4, -5);
-    scene.add(fill);
 
     const grid = new THREE.GridHelper(12, 24, 0x38bdf8, 0x1e293b);
     grid.position.y = -0.005;
@@ -219,117 +316,294 @@ function Viewport3DInner({
 
     applyCameraPreset('iso');
 
-    const handlePointerDown = (e: PointerEvent) => {
-      pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
+    // --- Controlador de cámara de cero asignaciones (pointermove solo acumula deltas) ---
+    const activePointers = new Map<number, { x: number; y: number }>();
+    let downPos: { x: number; y: number } | null = null;
+    let isPanButton = false;
+    let prevPinchDist = 0;
+    let prevMidX = 0;
+    let prevMidY = 0;
+    let isInteracting = false;
+
+    const raycaster = new THREE.Raycaster();
+    const ndc = new THREE.Vector2();
+
+    const applyPanDelta = (dxPx: number, dyPx: number) => {
+      const cam = camStateRef.current;
+      const h = Math.max(1, canvas.clientHeight);
+      const scale = (2 * cam.goalRadius * Math.tan((camera.fov * Math.PI) / 360)) / h;
+
+      const cosT = Math.cos(cam.theta);
+      const sinT = Math.sin(cam.theta);
+      const cosP = Math.cos(cam.phi);
+      const sinP = Math.sin(cam.phi);
+
+      // Vectores right y screenUp ortonormales calculados en escalares (0 allocs)
+      const rightX = cosT;
+      const rightZ = -sinT;
+      const upX = -sinT * cosP;
+      const upY = sinP;
+      const upZ = -cosT * cosP;
+
+      cam.goalTx += (-dxPx * rightX + dyPx * upX) * scale;
+      cam.goalTy += dyPx * upY * scale;
+      cam.goalTz += (-dxPx * rightZ + dyPx * upZ) * scale;
     };
-
-    const handlePointerUp = (e: PointerEvent) => {
-      const start = pointerDownPosRef.current;
-      pointerDownPosRef.current = null;
-      if (!start || !projectGroupRef.current) return;
-      if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 6) return;
-
-      const rect = renderer.domElement.getBoundingClientRect();
-      const ndc = new THREE.Vector2(
-        ((e.clientX - rect.left) / rect.width) * 2 - 1,
-        -((e.clientY - rect.top) / rect.height) * 2 + 1
-      );
-      const raycaster = new THREE.Raycaster();
-      raycaster.setFromCamera(ndc, camera);
-      const modelsObj = projectGroupRef.current.getObjectByName('Modelos');
-      if (!modelsObj) return;
-      const hits = raycaster.intersectObjects(modelsObj.children, true);
-      const meshHit = hits.find((h) => h.object instanceof THREE.Mesh && h.object.userData?.pieceId);
-      if (meshHit) {
-        const data = meshHit.object.userData as PieceUserData;
-        setSelectedPiece(data);
-        onSelectModelRef.current?.(data.modelId);
-      } else {
-        setSelectedPiece(null);
-      }
-    };
-
-    renderer.domElement.addEventListener('pointerdown', handlePointerDown);
-    renderer.domElement.addEventListener('pointerup', handlePointerUp);
 
     let animId = 0;
     let disposed = false;
-    let isInteracting = false;
-    let framesLeft = 10;
-    let lastFrameTime = 0;
-    let slowFrames = 0;
-    let downgraded = softwareMode || targetDpr === 1;
-    let fpsCounter = 0;
+    let sceneDirty = true;
+    let lastRafTime = 0;
+    let inFlightSync: WebGLSync | null = null;
+    let inFlightSubmitTime = 0;
+    let slowGpuStreak = 0;
+    let fpsCompleted = 0;
     let fpsWindowStart = 0;
+
+    const recordCompletedFrame = (now: number, gpuMs: number) => {
+      if (isInteracting) {
+        fpsCompleted += 1;
+        if (fpsWindowStart === 0) fpsWindowStart = now;
+        if (now - fpsWindowStart >= 400) {
+          const fps = Math.min(240, Math.round((fpsCompleted * 1000) / (now - fpsWindowStart)));
+          if (fpsBadgeRef.current) {
+            fpsBadgeRef.current.textContent = `${fps} FPS · ${renderer.info.render.calls} DC`;
+            fpsBadgeRef.current.style.display = 'inline-block';
+          }
+          fpsCompleted = 0;
+          fpsWindowStart = now;
+        }
+      }
+
+      if (gpuMs > 20 && gpuMs < 500 && dprIdx < dprLevels.length - 1) {
+        slowGpuStreak += 1;
+        if (slowGpuStreak >= 4) {
+          slowGpuStreak = 0;
+          dprIdx += 1;
+          renderer.setPixelRatio(dprLevels[dprIdx]);
+          sceneDirty = true;
+        }
+      } else {
+        slowGpuStreak = 0;
+      }
+    };
+
+    const scheduleLoop = () => {
+      if (disposed || document.hidden || animId !== 0) return;
+      animId = requestAnimationFrame(renderLoop);
+    };
+
+    const markDirty = () => {
+      sceneDirty = true;
+      scheduleLoop();
+    };
+    markDirtyRef.current = markDirty;
 
     const renderLoop = (now: number) => {
       animId = 0;
       if (disposed || document.hidden) return;
 
-      if (lastFrameTime > 0 && isInteracting) {
-        const delta = now - lastFrameTime;
-        fpsCounter += 1;
-        if (fpsWindowStart === 0) fpsWindowStart = now;
-        if (now - fpsWindowStart >= 450) {
-          // Actualizar DOM directo sin disparar re-renders de React al girar
-          const fps = Math.min(120, Math.round((fpsCounter * 1000) / (now - fpsWindowStart)));
-          if (fpsBadgeRef.current) {
-            fpsBadgeRef.current.textContent = `${fps} FPS`;
-            fpsBadgeRef.current.style.display = 'inline-block';
-          }
-          fpsCounter = 0;
-          fpsWindowStart = now;
-        }
-        if (!downgraded && delta > 22 && delta < 200) {
-          slowFrames += 1;
-          if (slowFrames >= 6) {
-            downgraded = true;
-            renderer.setPixelRatio(1);
-          }
-        } else {
-          slowFrames = 0;
-        }
-      }
-      lastFrameTime = now;
+      const dt = lastRafTime > 0 ? Math.min(0.05, Math.max(0.001, (now - lastRafTime) / 1000)) : 1 / 60;
+      lastRafTime = now;
 
-      controls.update();
+      // 1) Non-blocking WebGL2 GPU Fence Pacing: no encolar otro frame si la GPU sigue ocupada
+      if (gl2 && inFlightSync !== null) {
+        const status = gl2.getSyncParameter(inFlightSync, gl2.SYNC_STATUS);
+        if (status === gl2.UNSIGNALED) {
+          scheduleLoop();
+          return;
+        }
+        gl2.deleteSync(inFlightSync);
+        inFlightSync = null;
+        recordCompletedFrame(now, now - inFlightSubmitTime);
+      }
+
+      // 2) Suavizado exponencial independiente de FPS (idéntico en 60Hz y 120Hz)
+      const cam = camStateRef.current;
+      const k = 1 - Math.exp(-SMOOTH_SPEED * dt);
+      const dTheta = cam.goalTheta - cam.theta;
+      const dPhi = cam.goalPhi - cam.phi;
+      const dRadius = cam.goalRadius - cam.radius;
+      const dTx = cam.goalTx - cam.tx;
+      const dTy = cam.goalTy - cam.ty;
+      const dTz = cam.goalTz - cam.tz;
+
+      let cameraMoving = false;
+      if (
+        Math.abs(dTheta) > 1e-4 ||
+        Math.abs(dPhi) > 1e-4 ||
+        Math.abs(dRadius) > 1e-4 ||
+        Math.abs(dTx) > 1e-4 ||
+        Math.abs(dTy) > 1e-4 ||
+        Math.abs(dTz) > 1e-4
+      ) {
+        cam.theta += dTheta * k;
+        cam.phi += dPhi * k;
+        cam.radius += dRadius * k;
+        cam.tx += dTx * k;
+        cam.ty += dTy * k;
+        cam.tz += dTz * k;
+        cameraMoving = true;
+      } else if (
+        dTheta !== 0 ||
+        dPhi !== 0 ||
+        dRadius !== 0 ||
+        dTx !== 0 ||
+        dTy !== 0 ||
+        dTz !== 0
+      ) {
+        cam.theta = cam.goalTheta;
+        cam.phi = cam.goalPhi;
+        cam.radius = cam.goalRadius;
+        cam.tx = cam.goalTx;
+        cam.ty = cam.goalTy;
+        cam.tz = cam.goalTz;
+        sceneDirty = true;
+      }
+
+      const shouldRender = sceneDirty || cameraMoving;
+      if (!shouldRender) {
+        lastRafTime = 0;
+        if (!isInteracting) {
+          fpsCompleted = 0;
+          fpsWindowStart = 0;
+        }
+        return;
+      }
+
+      sceneDirty = false;
+      syncThreeCameraFromOrbit(camera, cam);
+
+      if (projectGroupRef.current) {
+        updateAutoCutawayWalls(projectGroupRef.current, camera.position, wallModeRef.current);
+      }
+
+      const submitStart = performance.now();
       renderer.render(scene, camera);
 
-      if (!isInteracting) {
-        framesLeft -= 1;
-      }
-      if (isInteracting || framesLeft > 0) {
-        animId = requestAnimationFrame(renderLoop);
+      if (gl2) {
+        inFlightSync = gl2.fenceSync(gl2.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl2.flush();
+        inFlightSubmitTime = now;
+        scheduleLoop();
       } else {
-        lastFrameTime = 0;
-        fpsCounter = 0;
-        fpsWindowStart = 0;
+        recordCompletedFrame(now, performance.now() - submitStart);
+        if (cameraMoving || isInteracting) {
+          scheduleLoop();
+        }
       }
     };
 
-    const requestRender = (frames = 3) => {
-      if (disposed || document.hidden) return;
-      framesLeft = Math.max(framesLeft, frames);
-      if (animId === 0) {
-        animId = requestAnimationFrame(renderLoop);
-      }
-    };
-    requestRenderRef.current = requestRender;
-
-    const onControlChange = () => requestRender(6);
-    const onControlStart = () => {
+    const onPointerDown = (e: PointerEvent) => {
+      canvas.setPointerCapture(e.pointerId);
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       isInteracting = true;
-      requestRender(25);
+
+      if (activePointers.size === 1) {
+        downPos = { x: e.clientX, y: e.clientY };
+        isPanButton = e.button === 2 || e.button === 1 || e.shiftKey;
+      } else if (activePointers.size === 2) {
+        downPos = null;
+        const pts = Array.from(activePointers.values());
+        prevPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        prevMidX = (pts[0].x + pts[1].x) * 0.5;
+        prevMidY = (pts[0].y + pts[1].y) * 0.5;
+      }
     };
-    const onControlEnd = () => {
-      isInteracting = false;
-      requestRender(25);
+
+    const onPointerMove = (e: PointerEvent) => {
+      const prev = activePointers.get(e.pointerId);
+      if (!prev) return;
+      const dx = e.clientX - prev.x;
+      const dy = e.clientY - prev.y;
+      prev.x = e.clientX;
+      prev.y = e.clientY;
+
+      const cam = camStateRef.current;
+      if (activePointers.size === 1) {
+        if (isPanButton) {
+          applyPanDelta(dx, dy);
+        } else {
+          const rotScale = (2 * Math.PI) / Math.max(240, canvas.clientHeight);
+          cam.goalTheta -= dx * rotScale * 0.85;
+          cam.goalPhi = Math.max(MIN_PHI, Math.min(MAX_PHI, cam.goalPhi - dy * rotScale * 0.78));
+        }
+        scheduleLoop();
+      } else if (activePointers.size === 2) {
+        const pts = Array.from(activePointers.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        const midX = (pts[0].x + pts[1].x) * 0.5;
+        const midY = (pts[0].y + pts[1].y) * 0.5;
+        if (prevPinchDist > 10 && dist > 10) {
+          const ratio = prevPinchDist / dist;
+          cam.goalRadius = Math.max(MIN_RADIUS, Math.min(MAX_RADIUS, cam.goalRadius * ratio));
+        }
+        applyPanDelta(midX - prevMidX, midY - prevMidY);
+        prevPinchDist = dist;
+        prevMidX = midX;
+        prevMidY = midY;
+        scheduleLoop();
+      }
     };
-    const onWheel = () => requestRender(25);
-    controls.addEventListener('change', onControlChange);
-    controls.addEventListener('start', onControlStart);
-    controls.addEventListener('end', onControlEnd);
-    renderer.domElement.addEventListener('wheel', onWheel, { passive: true });
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (activePointers.size === 1 && downPos && projectGroupRef.current) {
+        const moved = Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y);
+        if (moved < 6) {
+          const rect = canvas.getBoundingClientRect();
+          ndc.set(
+            ((e.clientX - rect.left) / rect.width) * 2 - 1,
+            -((e.clientY - rect.top) / rect.height) * 2 + 1
+          );
+          raycaster.setFromCamera(ndc, camera);
+          const hit = pickBatchedPieceByRay(
+            projectGroupRef.current,
+            raycaster.ray,
+            explodeFactorRef.current
+          );
+          if (hit) {
+            setSelectedPiece(hit);
+            onSelectModelRef.current?.(hit.modelId);
+          } else {
+            setSelectedPiece(null);
+          }
+        }
+      }
+      activePointers.delete(e.pointerId);
+      if (activePointers.size === 0) {
+        isInteracting = false;
+        downPos = null;
+        isPanButton = false;
+        prevPinchDist = 0;
+        scheduleLoop();
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      isInteracting = true;
+      const factor = Math.pow(1.0014, e.deltaY);
+      camStateRef.current.goalRadius = Math.max(
+        MIN_RADIUS,
+        Math.min(MAX_RADIUS, camStateRef.current.goalRadius * factor)
+      );
+      scheduleLoop();
+      // Finalizar bandera de interacción si no hay punteros activos
+      if (activePointers.size === 0) {
+        window.setTimeout(() => {
+          if (activePointers.size === 0) isInteracting = false;
+        }, 250);
+      }
+    };
+
+    const onContextMenu = (e: MouseEvent) => e.preventDefault();
+
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerup', onPointerUp);
+    canvas.addEventListener('pointercancel', onPointerUp);
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    canvas.addEventListener('contextmenu', onContextMenu);
 
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -338,7 +612,7 @@ function Viewport3DInner({
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
         renderer.setSize(w, h);
-        requestRender(3);
+        markDirty();
       }
     });
     resizeObserver.observe(container);
@@ -350,25 +624,28 @@ function Viewport3DInner({
           animId = 0;
         }
       } else {
-        requestRender(4);
+        markDirty();
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
-    requestRender(6);
+    markDirty();
 
     return () => {
       disposed = true;
-      requestRenderRef.current = () => {};
-      controls.removeEventListener('change', onControlChange);
-      controls.removeEventListener('start', onControlStart);
-      controls.removeEventListener('end', onControlEnd);
-      renderer.domElement.removeEventListener('wheel', onWheel);
+      markDirtyRef.current = () => {};
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (animId !== 0) cancelAnimationFrame(animId);
-      renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
-      renderer.domElement.removeEventListener('pointerup', handlePointerUp);
+      if (gl2 && inFlightSync !== null) {
+        gl2.deleteSync(inFlightSync);
+        inFlightSync = null;
+      }
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointercancel', onPointerUp);
+      canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('contextmenu', onContextMenu);
       resizeObserver.disconnect();
-      controls.dispose();
       rendererRef.current = null;
       if (projectGroupRef.current) {
         disposeObject3D(projectGroupRef.current);
@@ -382,8 +659,8 @@ function Viewport3DInner({
         grid.material.dispose();
       }
       renderer.dispose();
-      if (renderer.domElement.parentNode === container) {
-        container.removeChild(renderer.domElement);
+      if (canvas.parentNode === container) {
+        container.removeChild(canvas);
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -399,10 +676,10 @@ function Viewport3DInner({
     if (shadowsEnabled) {
       renderer.shadowMap.needsUpdate = true;
     }
-    requestRenderRef.current(2);
+    markDirtyRef.current();
   }, [shadowsEnabled]);
 
-  // Reconstrucción de geometría SOLO cuando cambia estructura
+  // Reconstrucción por lotes Rust/WASM SOLO cuando cambia estructura
   useEffect(() => {
     const scene = sceneRef.current;
     if (!scene) return;
@@ -412,11 +689,11 @@ function Viewport3DInner({
       scene.remove(projectGroupRef.current);
     }
 
-    const group = buildProjectGroup(
+    const group = buildBatchedViewportGroup(
       room,
       models,
       explodeFactorRef.current,
-      showWalls,
+      wallMode !== 'hidden',
       selectedModelId,
       selectedPiece?.pieceId ?? null,
       showPhysics
@@ -446,11 +723,11 @@ function Viewport3DInner({
     if (rendererRef.current?.shadowMap.enabled) {
       rendererRef.current.shadowMap.needsUpdate = true;
     }
-    requestRenderRef.current(3);
+    markDirtyRef.current();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [geometryKey]);
 
-  // Movimiento rápido de muebles en 3D (<0.02 ms)
+  // Movimiento instantáneo de muebles sin reconstruir geometrías (<0.01 ms)
   useEffect(() => {
     const group = projectGroupRef.current;
     if (!group) return;
@@ -458,21 +735,21 @@ function Viewport3DInner({
       if (rendererRef.current?.shadowMap.enabled) {
         rendererRef.current.shadowMap.needsUpdate = true;
       }
-      requestRenderRef.current(3);
+      markDirtyRef.current();
     }
   }, [models]);
 
-  // Vista explotada sin reconstruir geometrías (<0.05 ms)
+  // Vista explotada in-place vía Rust/WASM (<0.1 ms, cero nuevos draw calls)
   useEffect(() => {
     if (!projectGroupRef.current) return;
-    applyExplodeFactor(projectGroupRef.current, explodeFactor);
+    applyBatchedExplodeFactor(projectGroupRef.current, explodeFactor);
     if (rendererRef.current?.shadowMap.enabled) {
       rendererRef.current.shadowMap.needsUpdate = true;
     }
-    requestRenderRef.current(2);
+    markDirtyRef.current();
   }, [explodeFactor]);
 
-  // Re-sincronizar inspector de pieza
+  // Re-sincronizar inspector de pieza si cambia un modelo
   useEffect(() => {
     if (!selectedPiece) return;
     const owner = models.find((m) => m.id === selectedPiece.modelId);
@@ -482,24 +759,29 @@ function Viewport3DInner({
     }
     const group = projectGroupRef.current;
     if (!group) return;
-    let refreshedData: PieceUserData | null = null;
-    group.traverse((child) => {
-      if (child instanceof THREE.Mesh && child.userData?.pieceId === selectedPiece.pieceId) {
-        refreshedData = child.userData as PieceUserData;
+    const modelsObj = group.getObjectByName('Modelos');
+    if (!modelsObj) return;
+    let refreshed: PieceUserData | null = null;
+    for (const child of modelsObj.children) {
+      const hitBoxes = child.userData?.hitBoxes as Array<{ data: PieceUserData }> | undefined;
+      if (!hitBoxes) continue;
+      const found = hitBoxes.find((hb) => hb.data.pieceId === selectedPiece.pieceId);
+      if (found) {
+        refreshed = found.data;
+        break;
       }
-    });
-    const nextPiece = refreshedData as PieceUserData | null;
-    if (!nextPiece) {
+    }
+    if (!refreshed) {
       setSelectedPiece(null);
     } else if (
-      nextPiece.lengthMm !== selectedPiece.lengthMm ||
-      nextPiece.widthMm !== selectedPiece.widthMm ||
-      nextPiece.thicknessMm !== selectedPiece.thicknessMm ||
-      nextPiece.material !== selectedPiece.material ||
-      nextPiece.modelName !== selectedPiece.modelName ||
-      nextPiece.edgeBanding !== selectedPiece.edgeBanding
+      refreshed.lengthMm !== selectedPiece.lengthMm ||
+      refreshed.widthMm !== selectedPiece.widthMm ||
+      refreshed.thicknessMm !== selectedPiece.thicknessMm ||
+      refreshed.material !== selectedPiece.material ||
+      refreshed.modelName !== selectedPiece.modelName ||
+      refreshed.edgeBanding !== selectedPiece.edgeBanding
     ) {
-      setSelectedPiece(nextPiece);
+      setSelectedPiece(refreshed);
     }
   }, [models, selectedPiece]);
 
@@ -527,8 +809,15 @@ function Viewport3DInner({
     if (rendererRef.current?.shadowMap.enabled) {
       rendererRef.current.shadowMap.needsUpdate = true;
     }
-    requestRenderRef.current(3);
+    markDirtyRef.current();
   }, [externalScan, scanTransform, room]);
+
+  const wallTitle =
+    wallMode === 'cutaway'
+      ? 'Muros: Corte auto (clic: ver todos)'
+      : wallMode === 'all'
+        ? 'Muros: Todos visibles (clic: ocultar)'
+        : 'Muros: Ocultos (clic: corte auto)';
 
   return (
     <div className="viewport-shell">
@@ -555,7 +844,7 @@ function Viewport3DInner({
             ref={fpsBadgeRef}
             className="fps-pill mono"
             style={{ display: 'none' }}
-            title="FPS reales al girar"
+            title="FPS reales completados por GPU · Draw Calls"
           />
         </div>
 
@@ -583,12 +872,18 @@ function Viewport3DInner({
           )}
           <button
             type="button"
-            className="hud-icon-btn"
-            onClick={onToggleWalls}
-            title={showWalls ? 'Ocultar muros' : 'Mostrar muros'}
-            aria-label={showWalls ? 'Ocultar muros' : 'Mostrar muros'}
+            className={`hud-icon-btn ${wallMode === 'cutaway' ? 'active-hud-btn' : ''}`}
+            onClick={handleCycleWallMode}
+            title={wallTitle}
+            aria-label={wallTitle}
           >
-            {showWalls ? <Eye size={15} /> : <EyeOff size={15} />}
+            {wallMode === 'cutaway' ? (
+              <Layers size={15} />
+            ) : wallMode === 'all' ? (
+              <Eye size={15} />
+            ) : (
+              <EyeOff size={15} />
+            )}
           </button>
           <button
             type="button"
