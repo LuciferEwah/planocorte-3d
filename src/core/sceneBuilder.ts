@@ -1,8 +1,90 @@
 import * as THREE from 'three';
 import { generateModelPieces } from './modelGenerator';
-import type { CustomModel, RoomConfig } from './types';
+import { analyzeModelPhysics } from './physicsEngine';
+import type { CustomModel, GrainDirection, RoomConfig, Vec3, WallOpening } from './types';
 
 export const MM_TO_M = 0.001;
+const EXPLODE_MAX_METERS = 0.28;
+
+export interface PieceUserData {
+  modelId: string;
+  modelName: string;
+  pieceId: string;
+  pieceLabel: string;
+  material: string;
+  lengthMm: number;
+  widthMm: number;
+  thicknessMm: number;
+  edgeBanding?: string;
+  basePosition: Vec3;
+  explodeDir: Vec3;
+}
+
+const woodTextureCache = new Map<string, THREE.CanvasTexture>();
+
+function getWoodGrainTexture(baseHex: string, direction: GrainDirection): THREE.CanvasTexture | null {
+  if (direction === 'none' || typeof document === 'undefined') return null;
+  const key = `${baseHex}__${direction}`;
+  const cached = woodTextureCache.get(key);
+  if (cached) return cached;
+
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.fillStyle = baseHex;
+  ctx.fillRect(0, 0, size, size);
+
+  const baseColor = new THREE.Color(baseHex);
+  const dark = baseColor.clone().multiplyScalar(0.84).getStyle();
+  const darker = baseColor.clone().multiplyScalar(0.74).getStyle();
+  const light = baseColor.clone().lerp(new THREE.Color('#ffffff'), 0.1).getStyle();
+
+  // Semilla determinista para que la textura sea estable entre renders
+  let seed = 0;
+  for (let i = 0; i < baseHex.length; i++) seed = (seed * 31 + baseHex.charCodeAt(i)) >>> 0;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  ctx.save();
+  if (direction === 'width') {
+    ctx.translate(size / 2, size / 2);
+    ctx.rotate(Math.PI / 2);
+    ctx.translate(-size / 2, -size / 2);
+  }
+
+  for (let i = 0; i < 42; i++) {
+    const y = rand() * size;
+    const h = 1 + rand() * 3.5;
+    ctx.fillStyle = i % 5 === 0 ? light : i % 3 === 0 ? darker : dark;
+    ctx.globalAlpha = 0.08 + rand() * 0.14;
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    const amp = 1.5 + rand() * 4;
+    const freq = (1 + Math.floor(rand() * 2)) * ((Math.PI * 2) / size);
+    const phase = rand() * Math.PI * 2;
+    for (let x = 0; x <= size; x += 16) {
+      ctx.lineTo(x, y + Math.sin(x * freq + phase) * amp);
+    }
+    ctx.lineTo(size, y + h);
+    ctx.lineTo(0, y + h);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.wrapS = THREE.RepeatWrapping;
+  texture.wrapT = THREE.RepeatWrapping;
+  texture.colorSpace = THREE.SRGBColorSpace;
+  woodTextureCache.set(key, texture);
+  return texture;
+}
 
 export function getRoomBounds(room: RoomConfig): {
   minX: number;
@@ -48,6 +130,72 @@ export function getRoomBounds(room: RoomConfig): {
   };
 }
 
+interface ClampedOpening {
+  opening: WallOpening;
+  startMm: number;
+  endMm: number;
+  sillMm: number;
+  topMm: number;
+}
+
+function clampOpeningsForWall(
+  openings: WallOpening[],
+  wallLenMm: number,
+  wallHeightMm: number
+): ClampedOpening[] {
+  const result: ClampedOpening[] = [];
+  for (const op of openings) {
+    const rawW = Math.max(250, op.widthMm);
+    if (wallLenMm < 350) continue;
+    const width = Math.min(rawW, wallLenMm - 60);
+    const startMm = Math.max(30, Math.min(op.offsetMm, wallLenMm - width - 30));
+    const endMm = startMm + width;
+    const sillMm = op.kind === 'door' ? 0 : Math.max(100, Math.min(op.sillHeightMm, wallHeightMm - 400));
+    const maxH = wallHeightMm - sillMm - 60;
+    if (maxH < 250) continue;
+    const height = Math.max(250, Math.min(op.heightMm, maxH));
+    result.push({
+      opening: op,
+      startMm,
+      endMm,
+      sillMm,
+      topMm: sillMm + height,
+    });
+  }
+  result.sort((a, b) => a.startMm - b.startMm);
+
+  // Evitar traslapes entre aberturas del mismo muro
+  const nonOverlapping: ClampedOpening[] = [];
+  for (const item of result) {
+    const prev = nonOverlapping[nonOverlapping.length - 1];
+    if (!prev || item.startMm >= prev.endMm + 20) {
+      nonOverlapping.push(item);
+    }
+  }
+  return nonOverlapping;
+}
+
+function addWallBox(
+  parent: THREE.Group,
+  name: string,
+  lenM: number,
+  hM: number,
+  tM: number,
+  localCenterX: number,
+  localCenterY: number,
+  wallMat: THREE.Material,
+  edgeMat: THREE.LineBasicMaterial
+): void {
+  if (lenM < 0.01 || hM < 0.01 || tM < 0.01) return;
+  const geo = new THREE.BoxGeometry(lenM, hM, tM);
+  const mesh = new THREE.Mesh(geo, wallMat);
+  mesh.name = name;
+  mesh.position.set(localCenterX, localCenterY, 0);
+  mesh.receiveShadow = true;
+  mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), edgeMat));
+  parent.add(mesh);
+}
+
 /**
  * Construye el grupo 3D completo en escala 1:1 metros (ideal para Blender/FreeCAD).
  */
@@ -56,7 +204,9 @@ export function buildProjectGroup(
   models: CustomModel[],
   explodeFactor = 0,
   showWalls = true,
-  selectedModelId?: string | null
+  selectedModelId?: string | null,
+  selectedPieceId?: string | null,
+  showPhysicsOverlay = false
 ): THREE.Group {
   const root = new THREE.Group();
   root.name = 'PlanoCorte3D_Proyecto';
@@ -64,12 +214,11 @@ export function buildProjectGroup(
   const clampedExplode = Math.max(0, Math.min(1, explodeFactor));
   const explodeOffsetMeters = 0.28 * clampedExplode;
 
-  // --- Habitación (Piso + Muros) ---
+  // --- Habitación (Piso + Muros + Aberturas) ---
   if (room.vertices.length >= 3) {
     const roomGroup = new THREE.Group();
     roomGroup.name = 'Habitacion';
 
-    // Piso con ShapeGeometry en plano XZ
     const shape = new THREE.Shape();
     shape.moveTo(room.vertices[0].x * MM_TO_M, -room.vertices[0].y * MM_TO_M);
     for (let i = 1; i < room.vertices.length; i++) {
@@ -80,8 +229,8 @@ export function buildProjectGroup(
     const floorGeo = new THREE.ShapeGeometry(shape);
     const floorMat = new THREE.MeshStandardMaterial({
       color: 0x334155,
-      roughness: 0.9,
-      metalness: 0.05,
+      roughness: 0.92,
+      metalness: 0.04,
       side: THREE.DoubleSide,
     });
     const floorMesh = new THREE.Mesh(floorGeo, floorMat);
@@ -91,40 +240,218 @@ export function buildProjectGroup(
     roomGroup.add(floorMesh);
 
     if (showWalls) {
-      const wallH = Math.max(0.2, room.ceilingHeightMm * MM_TO_M);
+      const wallHMm = Math.max(200, room.ceilingHeightMm);
+      const wallH = wallHMm * MM_TO_M;
       const wallT = Math.max(0.05, room.wallThicknessMm * MM_TO_M);
       const wallMat = new THREE.MeshStandardMaterial({
         color: 0xe2e8f0,
         roughness: 0.85,
         metalness: 0.02,
         transparent: true,
+        opacity: 0.36,
+      });
+      const frameMat = new THREE.MeshStandardMaterial({
+        color: 0x475569,
+        roughness: 0.65,
+        metalness: 0.15,
+      });
+      const glassMat = new THREE.MeshStandardMaterial({
+        color: 0x7dd3fc,
+        roughness: 0.15,
+        metalness: 0.25,
+        transparent: true,
+        opacity: 0.28,
+        side: THREE.DoubleSide,
+      });
+      const doorLeafMat = new THREE.MeshStandardMaterial({
+        color: 0xb08968,
+        roughness: 0.72,
+        metalness: 0.05,
+        transparent: true,
         opacity: 0.42,
       });
-
       const edgeLineMat = new THREE.LineBasicMaterial({ color: 0x94a3b8 });
+      const openings = room.openings ?? [];
 
       for (let i = 0; i < room.vertices.length; i++) {
         const a = room.vertices[i];
         const b = room.vertices[(i + 1) % room.vertices.length];
         const dx = (b.x - a.x) * MM_TO_M;
         const dz = (b.y - a.y) * MM_TO_M;
-        const len = Math.hypot(dx, dz);
-        if (len < 0.01) continue;
+        const lenM = Math.hypot(dx, dz);
+        const lenMm = lenM / MM_TO_M;
+        if (lenM < 0.05) continue;
 
-        const wallGeo = new THREE.BoxGeometry(len, wallH, wallT);
-        const wallMesh = new THREE.Mesh(wallGeo, wallMat);
-        wallMesh.name = `Muro_${i + 1}`;
-        wallMesh.position.set(
+        const wallGroup = new THREE.Group();
+        wallGroup.name = `Muro_${i + 1}`;
+        wallGroup.position.set(
           ((a.x + b.x) / 2) * MM_TO_M,
-          wallH / 2,
+          0,
           ((a.y + b.y) / 2) * MM_TO_M
         );
-        wallMesh.rotation.y = -Math.atan2(dz, dx);
+        wallGroup.rotation.y = -Math.atan2(dz, dx);
 
-        const edges = new THREE.EdgesGeometry(wallGeo);
-        wallMesh.add(new THREE.LineSegments(edges, edgeLineMat));
+        const wallOpenings = clampOpeningsForWall(
+          openings.filter((o) => o.wallIndex === i),
+          lenMm,
+          wallHMm
+        );
 
-        roomGroup.add(wallMesh);
+        if (wallOpenings.length === 0) {
+          addWallBox(wallGroup, `Muro_${i + 1}_Solido`, lenM, wallH, wallT, 0, wallH / 2, wallMat, edgeLineMat);
+        } else {
+          let cursorMm = 0;
+          wallOpenings.forEach((opItem, opIdx) => {
+            const { opening, startMm, endMm, sillMm, topMm } = opItem;
+            // Tramo sólido izquierdo
+            if (startMm > cursorMm + 10) {
+              const segLenM = (startMm - cursorMm) * MM_TO_M;
+              const segCenterX = ((cursorMm + startMm) / 2 - lenMm / 2) * MM_TO_M;
+              addWallBox(
+                wallGroup,
+                `Muro_${i + 1}_Seg_${opIdx}`,
+                segLenM,
+                wallH,
+                wallT,
+                segCenterX,
+                wallH / 2,
+                wallMat,
+                edgeLineMat
+              );
+            }
+
+            const opWM = (endMm - startMm) * MM_TO_M;
+            const opHM = (topMm - sillMm) * MM_TO_M;
+            const opCenterX = ((startMm + endMm) / 2 - lenMm / 2) * MM_TO_M;
+
+            // Antepecho (para ventanas)
+            if (sillMm > 20) {
+              const sillHM = sillMm * MM_TO_M;
+              addWallBox(
+                wallGroup,
+                `Muro_${i + 1}_Antepecho_${opIdx}`,
+                opWM,
+                sillHM,
+                wallT,
+                opCenterX,
+                sillHM / 2,
+                wallMat,
+                edgeLineMat
+              );
+            }
+
+            // Dintel superior
+            if (wallHMm - topMm > 20) {
+              const lintelHM = (wallHMm - topMm) * MM_TO_M;
+              addWallBox(
+                wallGroup,
+                `Muro_${i + 1}_Dintel_${opIdx}`,
+                opWM,
+                lintelHM,
+                wallT,
+                opCenterX,
+                (topMm + (wallHMm - topMm) / 2) * MM_TO_M,
+                wallMat,
+                edgeLineMat
+              );
+            }
+
+            // Marco + vidrio/hoja de puerta
+            const frameT = Math.min(0.04, opWM * 0.08);
+            const frameDepth = wallT * 1.06;
+            const opMidY = ((sillMm + topMm) / 2) * MM_TO_M;
+
+            // Jambas izq/der y cabezal
+            addWallBox(
+              wallGroup,
+              `${opening.kind === 'door' ? 'Puerta' : 'Ventana'}_MarcoIzq_${opIdx}`,
+              frameT,
+              opHM,
+              frameDepth,
+              opCenterX - opWM / 2 + frameT / 2,
+              opMidY,
+              frameMat,
+              edgeLineMat
+            );
+            addWallBox(
+              wallGroup,
+              `${opening.kind === 'door' ? 'Puerta' : 'Ventana'}_MarcoDer_${opIdx}`,
+              frameT,
+              opHM,
+              frameDepth,
+              opCenterX + opWM / 2 - frameT / 2,
+              opMidY,
+              frameMat,
+              edgeLineMat
+            );
+            addWallBox(
+              wallGroup,
+              `${opening.kind === 'door' ? 'Puerta' : 'Ventana'}_MarcoSup_${opIdx}`,
+              opWM,
+              frameT,
+              frameDepth,
+              opCenterX,
+              topMm * MM_TO_M - frameT / 2,
+              frameMat,
+              edgeLineMat
+            );
+
+            if (opening.kind === 'window') {
+              addWallBox(
+                wallGroup,
+                `Ventana_MarcoInf_${opIdx}`,
+                opWM,
+                frameT,
+                frameDepth,
+                opCenterX,
+                sillMm * MM_TO_M + frameT / 2,
+                frameMat,
+                edgeLineMat
+              );
+              const glassGeo = new THREE.BoxGeometry(
+                Math.max(0.05, opWM - frameT * 2),
+                Math.max(0.05, opHM - frameT * 2),
+                0.015
+              );
+              const glassMesh = new THREE.Mesh(glassGeo, glassMat);
+              glassMesh.name = `Ventana_Vidrio_${opIdx}`;
+              glassMesh.position.set(opCenterX, opMidY, 0);
+              wallGroup.add(glassMesh);
+            } else {
+              const leafGeo = new THREE.BoxGeometry(
+                Math.max(0.05, opWM - frameT * 2),
+                Math.max(0.05, opHM - frameT),
+                0.036
+              );
+              const leafMesh = new THREE.Mesh(leafGeo, doorLeafMat);
+              leafMesh.name = `Puerta_Hoja_${opIdx}`;
+              leafMesh.position.set(opCenterX, (opHM - frameT) / 2, 0);
+              leafMesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(leafGeo), edgeLineMat));
+              wallGroup.add(leafMesh);
+            }
+
+            cursorMm = endMm;
+          });
+
+          // Tramo sólido derecho final
+          if (lenMm > cursorMm + 10) {
+            const segLenM = (lenMm - cursorMm) * MM_TO_M;
+            const segCenterX = ((cursorMm + lenMm) / 2 - lenMm / 2) * MM_TO_M;
+            addWallBox(
+              wallGroup,
+              `Muro_${i + 1}_Seg_End`,
+              segLenM,
+              wallH,
+              wallT,
+              segCenterX,
+              wallH / 2,
+              wallMat,
+              edgeLineMat
+            );
+          }
+        }
+
+        roomGroup.add(wallGroup);
       }
     }
 
@@ -135,14 +462,21 @@ export function buildProjectGroup(
   const modelsGroup = new THREE.Group();
   modelsGroup.name = 'Modelos';
 
+  // Materiales de borde compartidos (evita asignar N materiales duplicados)
+  const edgeNormalMat = new THREE.LineBasicMaterial({ color: 0x1e293b });
+  const edgeModelSelMat = new THREE.LineBasicMaterial({ color: 0x38bdf8 });
+  const edgePieceSelMat = new THREE.LineBasicMaterial({ color: 0xf59e0b });
+
   for (const model of models) {
     const mGroup = new THREE.Group();
     mGroup.name = model.name.replace(/\s+/g, '_');
-    mGroup.position.set(model.posXMm * MM_TO_M, 0, model.posZMm * MM_TO_M);
+    const elevationMm = Math.max(0, model.elevationMm ?? 0);
+    mGroup.position.set(model.posXMm * MM_TO_M, elevationMm * MM_TO_M, model.posZMm * MM_TO_M);
     mGroup.rotation.y = (model.rotationDeg * Math.PI) / 180;
 
     const pieces = generateModelPieces(model);
-    const isSelected = selectedModelId === model.id;
+    const isModelSelected = selectedModelId === model.id;
+    const grainDir: GrainDirection = model.grainDirection ?? 'none';
 
     for (const piece of pieces) {
       const geo = new THREE.BoxGeometry(
@@ -150,27 +484,137 @@ export function buildProjectGroup(
         piece.size3D.y * MM_TO_M,
         piece.size3D.z * MM_TO_M
       );
+      const isPieceSelected = selectedPieceId === piece.id;
+      const useGrain = grainDir !== 'none' && piece.thicknessMm >= 12 && piece.grainLocked !== false;
+      const woodTex = useGrain ? getWoodGrainTexture(piece.color, grainDir) : null;
+
       const mat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(piece.color),
-        roughness: 0.65,
-        metalness: 0.05,
-        emissive: isSelected ? new THREE.Color('#0284c7') : new THREE.Color('#000000'),
-        emissiveIntensity: isSelected ? 0.16 : 0,
+        color: woodTex ? new THREE.Color('#ffffff') : new THREE.Color(piece.color),
+        map: woodTex ?? null,
+        roughness: 0.62,
+        metalness: 0.06,
+        emissive: isPieceSelected
+          ? new THREE.Color('#f59e0b')
+          : isModelSelected
+            ? new THREE.Color('#0284c7')
+            : new THREE.Color('#000000'),
+        emissiveIntensity: isPieceSelected ? 0.3 : isModelSelected ? 0.14 : 0,
       });
+
+      const basePosition: Vec3 = {
+        x: piece.position3D.x * MM_TO_M,
+        y: piece.position3D.y * MM_TO_M,
+        z: piece.position3D.z * MM_TO_M,
+      };
 
       const mesh = new THREE.Mesh(geo, mat);
       mesh.name = `${piece.label}`.replace(/\s+/g, '_');
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
       mesh.position.set(
-        piece.position3D.x * MM_TO_M + piece.explodeDir.x * explodeOffsetMeters,
-        piece.position3D.y * MM_TO_M + piece.explodeDir.y * explodeOffsetMeters,
-        piece.position3D.z * MM_TO_M + piece.explodeDir.z * explodeOffsetMeters
+        basePosition.x + piece.explodeDir.x * explodeOffsetMeters,
+        basePosition.y + piece.explodeDir.y * explodeOffsetMeters,
+        basePosition.z + piece.explodeDir.z * explodeOffsetMeters
       );
 
-      const lineColor = isSelected ? 0x38bdf8 : 0x1e293b;
-      const edges = new THREE.EdgesGeometry(geo);
-      mesh.add(new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: lineColor })));
+      const userData: PieceUserData = {
+        modelId: model.id,
+        modelName: model.name,
+        pieceId: piece.id,
+        pieceLabel: piece.label,
+        material: piece.material,
+        lengthMm: piece.lengthMm,
+        widthMm: piece.widthMm,
+        thicknessMm: piece.thicknessMm,
+        edgeBanding: piece.edgeBanding,
+        basePosition,
+        explodeDir: { ...piece.explodeDir },
+      };
+      mesh.userData = userData;
+
+      const edgeMat = isPieceSelected
+        ? edgePieceSelMat
+        : isModelSelected
+          ? edgeModelSelMat
+          : edgeNormalMat;
+      mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), edgeMat));
 
       mGroup.add(mesh);
+    }
+
+    // Superposición 3D de Centro de Gravedad, línea de plomada y puntos de anclaje
+    if (showPhysicsOverlay && isModelSelected && model.type !== 'tabique') {
+      const physics = analyzeModelPhysics(model);
+      const physGroup = new THREE.Group();
+      physGroup.name = 'Fisica_CG';
+
+      const isWallDanger = physics.selectedWallResult.status === 'overloaded';
+      const isCaution =
+        physics.stabilityStatus === 'anchor_recommended' ||
+        physics.selectedWallResult.status === 'caution';
+      const indicatorColor =
+        isWallDanger || physics.stabilityStatus === 'requires_wall_mount' && physics.mountMode !== 'wall_hung'
+          ? 0xf87171
+          : isCaution
+            ? 0xf59e0b
+            : 0x22c55e;
+
+      const cgX = physics.centerOfMassMm.x * MM_TO_M;
+      const cgY = physics.centerOfMassMm.y * MM_TO_M;
+      const cgZ = physics.centerOfMassMm.z * MM_TO_M;
+      const floorLocalY = -elevationMm * MM_TO_M + 0.008;
+
+      const sphereGeo = new THREE.SphereGeometry(0.048, 16, 12);
+      const sphereMat = new THREE.MeshBasicMaterial({
+        color: indicatorColor,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.92,
+      });
+      const sphere = new THREE.Mesh(sphereGeo, sphereMat);
+      sphere.position.set(cgX, cgY, cgZ);
+      sphere.renderOrder = 20;
+      physGroup.add(sphere);
+
+      const lineGeo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(cgX, cgY, cgZ),
+        new THREE.Vector3(cgX, floorLocalY, cgZ),
+      ]);
+      const lineMat = new THREE.LineBasicMaterial({ color: indicatorColor });
+      physGroup.add(new THREE.Line(lineGeo, lineMat));
+
+      const ringGeo = new THREE.RingGeometry(0.055, 0.085, 24);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: indicatorColor,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.85,
+      });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.set(cgX, floorLocalY, cgZ);
+      physGroup.add(ring);
+
+      // Marcadores de anclaje en el muro trasero
+      if (physics.mountMode !== 'floor') {
+        const anchorCount = physics.anchorCount;
+        const anchorColor = isWallDanger ? 0xf87171 : 0x38bdf8;
+        const anchorGeo = new THREE.CylinderGeometry(0.022, 0.022, 0.03, 12);
+        const anchorMat = new THREE.MeshBasicMaterial({ color: anchorColor });
+        const railY = model.heightMm * 0.85 * MM_TO_M;
+        const railZ = (-model.depthMm / 2 - 12) * MM_TO_M;
+        const spanW = Math.max(0.15, (model.widthMm - 180) * MM_TO_M);
+        for (let i = 0; i < anchorCount; i++) {
+          const ax =
+            anchorCount === 1 ? 0 : -spanW / 2 + (spanW / (anchorCount - 1)) * i;
+          const marker = new THREE.Mesh(anchorGeo, anchorMat);
+          marker.rotation.x = Math.PI / 2;
+          marker.position.set(ax, railY, railZ);
+          physGroup.add(marker);
+        }
+      }
+
+      mGroup.add(physGroup);
     }
 
     modelsGroup.add(mGroup);
@@ -180,15 +624,64 @@ export function buildProjectGroup(
   return root;
 }
 
+/**
+ * Actualiza el desplazamiento de vista explotada en el sitio sin reconstruir geometrías.
+ */
+export function applyExplodeFactor(object: THREE.Object3D, explodeFactor: number): void {
+  const clamped = Math.max(0, Math.min(1, explodeFactor));
+  const offset = EXPLODE_MAX_METERS * clamped;
+  const modelsObj = object.getObjectByName('Modelos') ?? object;
+  modelsObj.traverse((child) => {
+    if (child instanceof THREE.Mesh && child.userData?.basePosition && child.userData?.explodeDir) {
+      const data = child.userData as PieceUserData;
+      child.position.set(
+        data.basePosition.x + data.explodeDir.x * offset,
+        data.basePosition.y + data.explodeDir.y * offset,
+        data.basePosition.z + data.explodeDir.z * offset
+      );
+    }
+  });
+}
+
 export function disposeObject3D(object: THREE.Object3D): void {
+  const cachedTextures = new Set<THREE.Texture>(woodTextureCache.values());
+  const disposedGeometries = new Set<THREE.BufferGeometry>();
+  const disposedMaterials = new Set<THREE.Material>();
+  const disposedTextures = new Set<THREE.Texture>();
+  const textureKeys = [
+    'map',
+    'normalMap',
+    'roughnessMap',
+    'metalnessMap',
+    'emissiveMap',
+    'aoMap',
+  ] as const;
+
+  const disposeMaterial = (mat: THREE.Material) => {
+    if (disposedMaterials.has(mat)) return;
+    disposedMaterials.add(mat);
+    const rec = mat as unknown as Record<string, unknown>;
+    for (const key of textureKeys) {
+      const val = rec[key];
+      if (val instanceof THREE.Texture && !cachedTextures.has(val) && !disposedTextures.has(val)) {
+        val.dispose();
+        disposedTextures.add(val);
+      }
+    }
+    mat.dispose();
+  };
+
   object.traverse((child) => {
-    if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments) {
-      child.geometry.dispose();
+    if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments || child instanceof THREE.Line) {
+      if (!disposedGeometries.has(child.geometry)) {
+        disposedGeometries.add(child.geometry);
+        child.geometry.dispose();
+      }
       const mat = child.material;
       if (Array.isArray(mat)) {
-        mat.forEach((m) => m.dispose());
+        mat.forEach(disposeMaterial);
       } else {
-        mat.dispose();
+        disposeMaterial(mat);
       }
     }
   });

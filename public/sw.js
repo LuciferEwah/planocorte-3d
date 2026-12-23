@@ -1,5 +1,11 @@
-const CACHE_NAME = 'planocorte-3d-v1';
-const PRECACHE_URLS = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
+const CACHE_NAME = 'planocorte-3d-v2';
+const PRECACHE_URLS = [
+  './',
+  './index.html',
+  './manifest.webmanifest',
+  './icon.svg',
+  './wasm/planocorte_wasm.wasm',
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -25,7 +31,6 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Navegación HTML: network-first con respaldo offline
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
@@ -39,7 +44,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Assets estáticos: cache-first con actualización en segundo plano
   event.respondWith(
     caches.match(request).then((cached) => {
       const fetchPromise = fetch(request)

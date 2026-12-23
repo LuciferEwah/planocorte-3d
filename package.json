@@ -1,14 +1,15 @@
 {
   "name": "planocorte-3d",
   "private": false,
-  "version": "0.1.0",
-  "description": "App web móvil open-source para medir espacios en 3D, exportar planos gratuitos (OBJ/GLB/DXF/SVG), diseñar modelos a medida y generar inventario de cortes.",
+  "version": "0.2.0",
+  "description": "App web móvil open-source con motor Rust/WASM para medir espacios en 3D, exportar planos gratuitos (OBJ/GLB/DXF/SVG), diseñar muebles paramétricos y optimizar cortes.",
   "type": "module",
   "license": "MIT",
   "packageManager": "bun@1.5.0",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:wasm": "cargo build --manifest-path crates/planocorte-wasm/Cargo.toml --target wasm32-unknown-unknown --release && mkdir -p public/wasm && cp crates/planocorte-wasm/target/wasm32-unknown-unknown/release/planocorte_wasm.wasm public/wasm/planocorte_wasm.wasm",
     "preview": "vite preview",
     "test": "bun test",
     "cap:sync": "bun run build && bunx cap sync android"

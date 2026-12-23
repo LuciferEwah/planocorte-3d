@@ -1,11 +1,19 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { Camera, Plus, Trash2, Upload, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Camera, DoorOpen, Plus, Ruler, Sparkles, Trash2, Upload, X } from 'lucide-react';
+import { Floorplan2DEditor } from './Floorplan2DEditor';
 import { getRoomBounds } from '../core/sceneBuilder';
-import { ROOM_PRESETS, type Point2D, type RoomConfig } from '../core/types';
 import {
+  DEFAULT_SCAN_TRANSFORM,
+  ROOM_PRESETS,
+  type OpeningKind,
+  type Point2D,
+  type RoomConfig,
+  type ScanTransform,
+  type WallOpening,
+} from '../core/types';
+import {
+  buildVerticesFromWallSegments,
   checkWebXRStatus,
-  computeFloorAreaM2,
-  computeWallLengthsMm,
   snapToGridMm,
   startInteractiveARCapture,
   type WebXRSessionStatus,
@@ -15,9 +23,11 @@ interface CapturePanelProps {
   room: RoomConfig;
   onChangeRoom: (room: RoomConfig) => void;
   externalScanName: string | null;
-  scanScale: number;
+  externalScanMeta: { boundsMm: { widthMm: number; heightMm: number; depthMm: number }; triangleCount: number } | null;
+  scanFootprint2D: Point2D[];
+  scanTransform: ScanTransform;
   onLoadExternalScan: (file: File) => Promise<void>;
-  onChangeScanScale: (scale: number) => void;
+  onChangeScanTransform: (next: ScanTransform) => void;
   onClearExternalScan: () => void;
 }
 
@@ -25,17 +35,27 @@ export function CapturePanel({
   room,
   onChangeRoom,
   externalScanName,
-  scanScale,
+  externalScanMeta,
+  scanFootprint2D,
+  scanTransform,
   onLoadExternalScan,
-  onChangeScanScale,
+  onChangeScanTransform,
   onClearExternalScan,
 }: CapturePanelProps) {
   const [xrStatus, setXrStatus] = useState<WebXRSessionStatus | null>(null);
   const [arFeedback, setArFeedback] = useState<string | null>(null);
+  const [arActive, setArActive] = useState(false);
   const [scanFeedback, setScanFeedback] = useState<string | null>(null);
-  const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
-  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [wallSegments, setWallSegments] = useState<Array<{ lengthMm: number; turnDeg: number }>>([
+    { lengthMm: 4000, turnDeg: 90 },
+    { lengthMm: 3200, turnDeg: 90 },
+    { lengthMm: 4000, turnDeg: 90 },
+  ]);
+  const [snapStepMm, setSnapStepMm] = useState(50);
+
   const scanInputRef = useRef<HTMLInputElement | null>(null);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  const arCtrlRef = useRef<{ undoLast: () => void; finish: () => void } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -49,18 +69,29 @@ export function CapturePanel({
 
   const handleARClick = async () => {
     setArFeedback('Iniciando sesión WebXR AR...');
-    const res = await startInteractiveARCapture({
-      onCornerCaptured: (_pt, total) => {
-        setArFeedback(`Esquinas capturadas: ${total}. Toca más esquinas o cierra AR para finalizar.`);
-      },
-      onStatus: (msg) => setArFeedback(msg),
-    });
-    setArFeedback(res.message);
-    if (res.ok && res.points.length >= 3) {
-      onChangeRoom({
-        ...room,
-        vertices: res.points,
+    setArActive(true);
+    try {
+      const res = await startInteractiveARCapture({
+        domOverlayRoot: overlayRef.current ?? undefined,
+        onControllerReady: (ctrl) => {
+          arCtrlRef.current = ctrl;
+        },
+        onCornerCaptured: (_pt, total) => {
+          setArFeedback(`Esquinas capturadas: ${total}. Toca más esquinas o pulsa Finalizar.`);
+        },
+        onStatus: (msg) => setArFeedback(msg),
       });
+      setArFeedback(res.message);
+      if (res.ok && res.points.length >= 3) {
+        onChangeRoom({
+          ...room,
+          vertices: res.points,
+          openings: [],
+        });
+      }
+    } finally {
+      arCtrlRef.current = null;
+      setArActive(false);
     }
   };
 
@@ -77,9 +108,44 @@ export function CapturePanel({
     }
   };
 
+  const handleTraceScanToRoom = () => {
+    if (scanFootprint2D.length < 3) {
+      setScanFeedback('El escaneo no tiene suficientes puntos para calcar el contorno.');
+      return;
+    }
+    const scale = scanTransform.scale;
+    const rotRad = (scanTransform.rotationDeg * Math.PI) / 180;
+    const cos = Math.cos(rotRad);
+    const sin = Math.sin(rotRad);
+    const raw = scanFootprint2D.map((p) => {
+      const sx = p.x * scale;
+      const sy = p.y * scale;
+      return {
+        x: sx * cos - sy * sin,
+        y: sx * sin + sy * cos,
+      };
+    });
+    const minX = Math.min(...raw.map((p) => p.x));
+    const minY = Math.min(...raw.map((p) => p.y));
+    const normalized = raw.map((p) => ({
+      x: snapToGridMm(p.x - minX, 50),
+      y: snapToGridMm(p.y - minY, 50),
+    }));
+    const ceilingHeightMm = externalScanMeta
+      ? Math.max(2000, Math.min(4500, snapToGridMm(externalScanMeta.boundsMm.heightMm * scale, 50)))
+      : room.ceilingHeightMm;
+    onChangeRoom({
+      ...room,
+      vertices: normalized,
+      ceilingHeightMm,
+      openings: [],
+    });
+    setScanFeedback(`Contorno calcado al plano (${normalized.length} esquinas, cielo ${(ceilingHeightMm / 1000).toFixed(2)} m).`);
+  };
+
   const bounds = getRoomBounds(room);
-  const wallLengths = computeWallLengthsMm(room.vertices);
-  const areaM2 = computeFloorAreaM2(room.vertices);
+  const isSimpleRect = room.vertices.length === 4;
+  const openings = room.openings ?? [];
 
   const updateVertex = (index: number, axis: 'x' | 'y', valCm: number) => {
     const valMm = Math.round((Number.isFinite(valCm) ? valCm : 0) * 10);
@@ -98,6 +164,7 @@ export function CapturePanel({
     onChangeRoom({
       ...room,
       vertices: room.vertices.filter((_, i) => i !== index),
+      openings: openings.filter((o) => o.wallIndex < room.vertices.length - 1),
     });
   };
 
@@ -115,53 +182,47 @@ export function CapturePanel({
     });
   };
 
-  const clientToSvgPoint = (clientX: number, clientY: number): Point2D | null => {
-    const svg = svgRef.current;
-    if (!svg) return null;
-    const ctm = svg.getScreenCTM();
-    if (!ctm) return null;
-    const pt = svg.createSVGPoint();
-    pt.x = clientX;
-    pt.y = clientY;
-    const transformed = pt.matrixTransform(ctm.inverse());
-    return {
-      x: snapToGridMm(transformed.x, 50),
-      y: snapToGridMm(transformed.y, 50),
+  const addOpening = (kind: OpeningKind) => {
+    const nextOpening: WallOpening = {
+      id: `${kind}-${Date.now()}`,
+      wallIndex: 0,
+      kind,
+      offsetMm: 600,
+      widthMm: kind === 'door' ? 800 : 1200,
+      heightMm: kind === 'door' ? 2050 : 1200,
+      sillHeightMm: kind === 'door' ? 0 : 900,
     };
+    onChangeRoom({ ...room, openings: [...openings, nextOpening] });
   };
 
-  const handleVertexPointerDown = (index: number, e: ReactPointerEvent<SVGCircleElement>) => {
-    e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setDraggingIdx(index);
+  const updateOpening = (id: string, patch: Partial<WallOpening>) => {
+    onChangeRoom({
+      ...room,
+      openings: openings.map((o) => (o.id === id ? { ...o, ...patch } : o)),
+    });
   };
 
-  const handleSvgPointerMove = (e: ReactPointerEvent<SVGSVGElement>) => {
-    if (draggingIdx === null) return;
-    const pt = clientToSvgPoint(e.clientX, e.clientY);
-    if (!pt) return;
-    const next = room.vertices.map((v, i) => (i === draggingIdx ? pt : v));
-    onChangeRoom({ ...room, vertices: next });
+  const removeOpening = (id: string) => {
+    onChangeRoom({
+      ...room,
+      openings: openings.filter((o) => o.id !== id),
+    });
   };
 
-  const handleSvgPointerUp = () => {
-    setDraggingIdx(null);
+  const applyWallSegments = () => {
+    const pts = buildVerticesFromWallSegments(wallSegments);
+    if (pts.length >= 3) {
+      onChangeRoom({ ...room, vertices: pts, openings: [] });
+      setArFeedback(`Plano generado desde ${wallSegments.length} muros (${pts.length} esquinas).`);
+    }
   };
-
-  const isSimpleRect = room.vertices.length === 4;
-  const pad = Math.max(600, Math.round(Math.max(bounds.widthMm, bounds.depthMm) * 0.16));
-  const vb = `${bounds.minX - pad} ${bounds.minY - pad} ${bounds.widthMm + pad * 2} ${
-    bounds.depthMm + pad * 2
-  }`;
-  const handleRadius = Math.max(95, Math.min(180, Math.max(bounds.widthMm, bounds.depthMm) * 0.032));
-  const labelSize = Math.max(120, Math.min(220, Math.max(bounds.widthMm, bounds.depthMm) * 0.044));
 
   return (
     <div className="panel-section">
       <h2 className="panel-title">1. Capturar Espacio 3D</h2>
       <p className="panel-desc">
-        Escanea con AR, importa un escaneo LiDAR (`.obj`/`.glb`) o arrastra las esquinas del plano
-        2D con el dedo. Todo se refleja al instante en 3D.
+        Escanea con AR, importa un escaneo LiDAR (<code>.obj/.glb/.usdz/.stl</code>), ingresa muros
+        con huincha/láser o arrastra las esquinas del plano 2D.
       </p>
 
       <div className="card">
@@ -186,11 +247,36 @@ export function CapturePanel({
             : 'AR no disponible en este navegador'}
         </button>
         {arFeedback && <p className="info-note">{arFeedback}</p>}
+
+        {/* Contenedor DOM Overlay para sesiones ARCore en Android */}
+        <div ref={overlayRef} className={arActive ? 'ar-overlay active' : 'ar-overlay'}>
+          {arActive && (
+            <div className="ar-overlay-bar">
+              <span>{arFeedback ?? 'Apunta al piso y toca cada esquina'}</span>
+              <div className="row-actions">
+                <button
+                  type="button"
+                  className="chip-btn"
+                  onClick={() => arCtrlRef.current?.undoLast()}
+                >
+                  Deshacer
+                </button>
+                <button
+                  type="button"
+                  className="banner-btn primary"
+                  onClick={() => arCtrlRef.current?.finish()}
+                >
+                  Finalizar
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       <div className="card">
         <div className="card-header between">
-          <strong>Importar escaneo 3D (.OBJ / .GLB)</strong>
+          <strong>Importar escaneo 3D (.OBJ / .GLB / .USDZ / .STL)</strong>
           {externalScanName && (
             <button
               type="button"
@@ -206,112 +292,153 @@ export function CapturePanel({
           )}
         </div>
         <p className="muted-text">
-          ¿Escaneaste tu casa con una app LiDAR (OpenPlan3D, RoomPlan, Polycam)? Cárgala como guía
-          translúcida para calcar tus muros y ubicar muebles.
+          Compatible con Apple RoomPlan (<code>.usdz</code>), OpenPlan3D, Polycam y Scaniverse.
         </p>
         <button
           type="button"
           className="btn-secondary full-width"
           onClick={() => scanInputRef.current?.click()}
         >
-          <Upload size={16} /> {externalScanName ? `Cambiar: ${externalScanName}` : 'Subir archivo .OBJ / .GLB'}
+          <Upload size={16} />{' '}
+          {externalScanName ? `Cambiar: ${externalScanName}` : 'Subir archivo 3D'}
         </button>
         <input
           ref={scanInputRef}
           type="file"
-          accept=".obj,.glb,.gltf"
+          accept=".obj,.glb,.gltf,.usdz,.stl"
           hidden
           onChange={(e) => handleScanFileChange(e.target.files?.[0] ?? null)}
         />
         {externalScanName && (
-          <div className="preset-row">
-            {[
-              { label: 'Escala 1× (m)', value: 1 },
-              { label: '0.01× (cm→m)', value: 0.01 },
-              { label: '0.001× (mm→m)', value: 0.001 },
-            ].map((opt) => (
+          <>
+            {externalScanMeta && (
+              <div className="muted-text mono">
+                {externalScanMeta.boundsMm.widthMm}×{externalScanMeta.boundsMm.depthMm}×
+                {externalScanMeta.boundsMm.heightMm} mm ·{' '}
+                {externalScanMeta.triangleCount.toLocaleString()} triángulos
+              </div>
+            )}
+            <div className="preset-row">
+              {[
+                { label: '1× (m)', value: 1 },
+                { label: '0.01× (cm→m)', value: 0.01 },
+                { label: '0.001× (mm→m)', value: 0.001 },
+              ].map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`chip-btn ${scanTransform.scale === opt.value ? 'active-chip' : ''}`}
+                  onClick={() => onChangeScanTransform({ ...scanTransform, scale: opt.value })}
+                >
+                  {opt.label}
+                </button>
+              ))}
               <button
-                key={opt.value}
                 type="button"
-                className={`chip-btn ${scanScale === opt.value ? 'active-chip' : ''}`}
-                onClick={() => onChangeScanScale(opt.value)}
+                className="chip-btn"
+                onClick={() => onChangeScanTransform({ ...DEFAULT_SCAN_TRANSFORM })}
               >
-                {opt.label}
+                Reset
               </button>
-            ))}
-          </div>
+            </div>
+            <div className="grid-3">
+              <label className="field">
+                <span>Despl. X (mm)</span>
+                <input
+                  type="number"
+                  step={50}
+                  value={scanTransform.offsetXMm}
+                  onChange={(e) =>
+                    onChangeScanTransform({
+                      ...scanTransform,
+                      offsetXMm: Number(e.target.value) || 0,
+                    })
+                  }
+                />
+              </label>
+              <label className="field">
+                <span>Despl. Z (mm)</span>
+                <input
+                  type="number"
+                  step={50}
+                  value={scanTransform.offsetZMm}
+                  onChange={(e) =>
+                    onChangeScanTransform({
+                      ...scanTransform,
+                      offsetZMm: Number(e.target.value) || 0,
+                    })
+                  }
+                />
+              </label>
+              <label className="field">
+                <span>Giro (°)</span>
+                <input
+                  type="number"
+                  step={15}
+                  value={scanTransform.rotationDeg}
+                  onChange={(e) =>
+                    onChangeScanTransform({
+                      ...scanTransform,
+                      rotationDeg: Number(e.target.value) || 0,
+                    })
+                  }
+                />
+              </label>
+            </div>
+            <label className="field">
+              <span>Opacidad guía ({Math.round(scanTransform.opacity * 100)}%)</span>
+              <input
+                type="range"
+                min={0.1}
+                max={1}
+                step={0.05}
+                value={scanTransform.opacity}
+                onChange={(e) =>
+                  onChangeScanTransform({
+                    ...scanTransform,
+                    opacity: parseFloat(e.target.value),
+                  })
+                }
+              />
+            </label>
+            {scanFootprint2D.length >= 3 && (
+              <button
+                type="button"
+                className="btn-primary full-width"
+                onClick={handleTraceScanToRoom}
+              >
+                <Sparkles size={16} /> Calcar contorno al plano
+              </button>
+            )}
+          </>
         )}
         {scanFeedback && <p className="info-note">{scanFeedback}</p>}
       </div>
 
       <div className="card">
         <div className="card-header between">
-          <strong>Plano 2D táctil (arrastra los puntos)</strong>
-          <span className="pill">{areaM2} m²</span>
+          <strong>Plano 2D táctil</strong>
+          <div className="row-actions">
+            {[50, 10].map((step) => (
+              <button
+                key={step}
+                type="button"
+                className={`chip-btn ${snapStepMm === step ? 'active-chip' : ''}`}
+                onClick={() => setSnapStepMm(step)}
+              >
+                {step}mm
+              </button>
+            ))}
+          </div>
         </div>
-        <p className="muted-text">Mueve P1..P{room.vertices.length} con el dedo (ajuste cada 5 cm).</p>
-        <svg
-          ref={svgRef}
-          viewBox={vb}
-          className="mini-floorplan interactive-plan"
-          onPointerMove={handleSvgPointerMove}
-          onPointerUp={handleSvgPointerUp}
-          onPointerCancel={handleSvgPointerUp}
-          onPointerLeave={handleSvgPointerUp}
-        >
-          <polygon
-            points={room.vertices.map((v) => `${v.x},${v.y}`).join(' ')}
-            fill="#1e293b"
-            stroke="#38bdf8"
-            strokeWidth={Math.max(40, room.wallThicknessMm * 0.7)}
-            strokeLinejoin="round"
-          />
-          {room.vertices.map((a, i) => {
-            const b = room.vertices[(i + 1) % room.vertices.length];
-            const mx = (a.x + b.x) / 2;
-            const my = (a.y + b.y) / 2;
-            return (
-              <text
-                key={`lbl-${i}`}
-                x={mx}
-                y={my}
-                fill="#f8fafc"
-                fontSize={labelSize}
-                textAnchor="middle"
-                dominantBaseline="central"
-                fontWeight="600"
-                pointerEvents="none"
-              >
-                {(wallLengths[i] / 1000).toFixed(2)}m
-              </text>
-            );
-          })}
-          {room.vertices.map((v, i) => (
-            <g key={`pt-${i}`}>
-              <circle
-                cx={v.x}
-                cy={v.y}
-                r={handleRadius}
-                fill={draggingIdx === i ? '#f59e0b' : '#38bdf8'}
-                stroke="#0f172a"
-                strokeWidth={Math.max(20, handleRadius * 0.2)}
-                className="drag-vertex"
-                onPointerDown={(e) => handleVertexPointerDown(i, e)}
-              />
-              <text
-                x={v.x}
-                y={v.y - handleRadius * 1.4}
-                fill="#38bdf8"
-                fontSize={Math.round(labelSize * 0.85)}
-                textAnchor="middle"
-                fontWeight="700"
-                pointerEvents="none"
-              >
-                P{i + 1}
-              </text>
-            </g>
-          ))}
-        </svg>
+        <Floorplan2DEditor
+          mode="room"
+          room={room}
+          snapStepMm={snapStepMm}
+          scanFootprint2D={scanFootprint2D}
+          scanTransform={scanTransform}
+          onChangeRoom={onChangeRoom}
+        />
       </div>
 
       <div className="card">
@@ -398,6 +525,180 @@ export function CapturePanel({
             </label>
           </div>
         )}
+      </div>
+
+      {/* Puertas y Ventanas */}
+      <div className="card">
+        <div className="card-header between">
+          <div className="card-header">
+            <DoorOpen size={17} className="accent-amber" />
+            <strong>Puertas y Ventanas ({openings.length})</strong>
+          </div>
+          <div className="row-actions">
+            <button type="button" className="chip-btn" onClick={() => addOpening('door')}>
+              + Puerta
+            </button>
+            <button type="button" className="chip-btn" onClick={() => addOpening('window')}>
+              + Ventana
+            </button>
+          </div>
+        </div>
+        {openings.length === 0 ? (
+          <p className="muted-text">Agrega puertas o ventanas para ver el espacio real en 2D y 3D.</p>
+        ) : (
+          <div className="vertex-list">
+            {openings.map((op) => (
+              <div key={op.id} className="opening-card">
+                <div className="card-header between">
+                  <strong>{op.kind === 'door' ? 'Puerta' : 'Ventana'}</strong>
+                  <button
+                    type="button"
+                    className="icon-danger-btn"
+                    onClick={() => removeOpening(op.id)}
+                    title="Eliminar abertura"
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+                <div className="grid-3">
+                  <label className="field">
+                    <span>Muro</span>
+                    <select
+                      value={op.wallIndex}
+                      onChange={(e) => updateOpening(op.id, { wallIndex: Number(e.target.value) })}
+                    >
+                      {room.vertices.map((_, idx) => (
+                        <option key={idx} value={idx}>
+                          Muro {idx + 1}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field">
+                    <span>Inicio (mm)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={50}
+                      value={op.offsetMm}
+                      onChange={(e) =>
+                        updateOpening(op.id, { offsetMm: Math.max(0, Number(e.target.value) || 0) })
+                      }
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Ancho (mm)</span>
+                    <input
+                      type="number"
+                      min={300}
+                      step={50}
+                      value={op.widthMm}
+                      onChange={(e) =>
+                        updateOpening(op.id, { widthMm: Math.max(300, Number(e.target.value) || 800) })
+                      }
+                    />
+                  </label>
+                </div>
+                <div className="grid-2">
+                  <label className="field">
+                    <span>Alto (mm)</span>
+                    <input
+                      type="number"
+                      min={300}
+                      step={50}
+                      value={op.heightMm}
+                      onChange={(e) =>
+                        updateOpening(op.id, { heightMm: Math.max(300, Number(e.target.value) || 1200) })
+                      }
+                    />
+                  </label>
+                  {op.kind === 'window' && (
+                    <label className="field">
+                      <span>Antepecho (mm)</span>
+                      <input
+                        type="number"
+                        min={100}
+                        step={50}
+                        value={op.sillHeightMm}
+                        onChange={(e) =>
+                          updateOpening(op.id, {
+                            sillHeightMm: Math.max(100, Number(e.target.value) || 900),
+                          })
+                        }
+                      />
+                    </label>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Medir muro por muro (cinta / medidor láser) */}
+      <div className="card">
+        <div className="card-header between">
+          <div className="card-header">
+            <Ruler size={17} className="accent-sky" />
+            <strong>Medir muro por muro (huincha / láser)</strong>
+          </div>
+          <button
+            type="button"
+            className="chip-btn"
+            onClick={() => setWallSegments((s) => [...s, { lengthMm: 2000, turnDeg: 90 }])}
+          >
+            <Plus size={14} /> Tramo
+          </button>
+        </div>
+        <div className="vertex-list">
+          {wallSegments.map((seg, i) => (
+            <div key={i} className="vertex-row">
+              <span className="vertex-idx">M{i + 1}</span>
+              <label className="inline-field">
+                <span>mm</span>
+                <input
+                  type="number"
+                  step={50}
+                  value={seg.lengthMm}
+                  onChange={(e) =>
+                    setWallSegments((prev) =>
+                      prev.map((x, idx) =>
+                        idx === i ? { ...x, lengthMm: Number(e.target.value) || 0 } : x
+                      )
+                    )
+                  }
+                />
+              </label>
+              <label className="inline-field">
+                <span>°</span>
+                <input
+                  type="number"
+                  step={15}
+                  value={seg.turnDeg}
+                  onChange={(e) =>
+                    setWallSegments((prev) =>
+                      prev.map((x, idx) =>
+                        idx === i ? { ...x, turnDeg: Number(e.target.value) || 0 } : x
+                      )
+                    )
+                  }
+                />
+              </label>
+              <button
+                type="button"
+                className="icon-danger-btn"
+                disabled={wallSegments.length <= 2}
+                onClick={() => setWallSegments((prev) => prev.filter((_, idx) => idx !== i))}
+                title="Quitar tramo"
+              >
+                <Trash2 size={14} />
+              </button>
+            </div>
+          ))}
+        </div>
+        <button type="button" className="btn-secondary full-width" onClick={applyWallSegments}>
+          Generar plano desde tramos
+        </button>
       </div>
 
       <div className="card">

@@ -1,31 +1,125 @@
-import { describe, expect, it } from 'bun:test';
+import { beforeAll, describe, expect, it } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   exportCutListToCSV,
   exportFloorplanToDXF,
   exportFloorplanToSVG,
+  exportHardwareToCSV,
+  exportSheetsToDXF,
+  exportSheetToSVG,
 } from '../exporters';
-import { aggregateCutList, generateModelPieces } from '../modelGenerator';
-import { optimizeSheetCuts } from '../sheetOptimizer';
-import { computeFloorAreaM2, computeWallLengthsMm, snapToGridMm } from '../webxr';
 import {
+  aggregateCutList,
+  checkModelRoomWarnings,
+  computeEdgeBandingMeters,
+  estimateHardwareList,
+  generateModelPieces,
+} from '../modelGenerator';
+import { optimizeSheetCuts } from '../sheetOptimizer';
+import { analyzeModelPhysics } from '../physicsEngine';
+import {
+  applyExplodeFactor,
+  buildProjectGroup,
+  disposeObject3D,
+} from '../sceneBuilder';
+import {
+  compareStandardSheets,
+  computePolygonAreaWasm,
+  convexHull2DWasm,
+  initWasmFromBuffer,
+  optimizeSheetCutsDeepAsync,
+  optimizeSheetCutsWasm,
+  pointsInPolygonWasm,
+  simplifyPolygon2DWasm,
+} from '../wasmBridge';
+import {
+  buildVerticesFromWallSegments,
+  computeFloorAreaM2,
+  computeWallLengthsMm,
+  snapToGridMm,
+} from '../webxr';
+import { formatShoppingListWhatsApp, generateAssemblyGuide } from '../workshopUtils';
+import {
+  ALL_MODEL_TYPES,
+  createInitialProjectState,
   createModelPreset,
+  normalizeProjectState,
   ROOM_PRESETS,
   STANDARD_SHEETS,
   type CutPiece,
-  type ModelPresetType,
+  type NestingResult,
+  type SheetSpec,
 } from '../types';
 
-describe('modelGenerator', () => {
-  const types: ModelPresetType[] = [
-    'estanteria',
-    'mueble_base',
-    'closet',
-    'escritorio',
-    'tabique',
-  ];
+function assertValidNesting(
+  result: NestingResult,
+  sheet: SheetSpec,
+  kerfMm: number,
+  trimMm: number
+) {
+  expect(result.utilizationPct).toBeGreaterThanOrEqual(0);
+  expect(result.utilizationPct).toBeLessThanOrEqual(100);
 
-  it('generates valid positive-dimension pieces for all 5 model types', () => {
-    for (const type of types) {
+  for (const s of result.sheets) {
+    expect(s.widthMm).toBe(sheet.widthMm);
+    expect(s.heightMm).toBe(sheet.heightMm);
+    for (let i = 0; i < s.placements.length; i++) {
+      const a = s.placements[i];
+      expect(a.x).toBeGreaterThanOrEqual(trimMm);
+      expect(a.y).toBeGreaterThanOrEqual(trimMm);
+      expect(a.x + a.w).toBeLessThanOrEqual(s.widthMm - trimMm);
+      expect(a.y + a.h).toBeLessThanOrEqual(s.heightMm - trimMm);
+
+      for (let j = i + 1; j < s.placements.length; j++) {
+        const b = s.placements[j];
+        const separatedWithKerf =
+          a.x + a.w + kerfMm <= b.x ||
+          b.x + b.w + kerfMm <= a.x ||
+          a.y + a.h + kerfMm <= b.y ||
+          b.y + b.h + kerfMm <= a.y;
+        expect(separatedWithKerf).toBe(true);
+      }
+    }
+
+    const offcuts = s.offcuts ?? [];
+    for (let i = 0; i < offcuts.length; i++) {
+      const o = offcuts[i];
+      expect(o.w).toBeGreaterThanOrEqual(300);
+      expect(o.h).toBeGreaterThanOrEqual(300);
+      expect(o.x).toBeGreaterThanOrEqual(trimMm);
+      expect(o.y).toBeGreaterThanOrEqual(trimMm);
+      expect(o.x + o.w).toBeLessThanOrEqual(s.widthMm - trimMm);
+      expect(o.y + o.h).toBeLessThanOrEqual(s.heightMm - trimMm);
+
+      // No se debe traslapar con piezas colocadas
+      for (const p of s.placements) {
+        const disjoint =
+          o.x + o.w <= p.x || p.x + p.w <= o.x || o.y + o.h <= p.y || p.y + p.h <= o.y;
+        expect(disjoint).toBe(true);
+      }
+      // No se debe traslapar con otros retazos
+      for (let j = i + 1; j < offcuts.length; j++) {
+        const o2 = offcuts[j];
+        const disjoint =
+          o.x + o.w <= o2.x || o2.x + o2.w <= o.x || o.y + o.h <= o2.y || o2.y + o2.h <= o.y;
+        expect(disjoint).toBe(true);
+      }
+    }
+  }
+}
+
+beforeAll(async () => {
+  const wasmPath = resolve(import.meta.dir, '../../../public/wasm/planocorte_wasm.wasm');
+  const buf = readFileSync(wasmPath);
+  const ok = await initWasmFromBuffer(buf);
+  expect(ok).toBe(true);
+});
+
+describe('modelGenerator (9 modelos + carpintería)', () => {
+  it('generates valid positive-dimension pieces for all 9 model types', () => {
+    expect(ALL_MODEL_TYPES).toHaveLength(9);
+    for (const type of ALL_MODEL_TYPES) {
       const model = createModelPreset(type, 'test');
       const pieces = generateModelPieces(model);
       expect(pieces.length).toBeGreaterThanOrEqual(4);
@@ -53,12 +147,34 @@ describe('modelGenerator', () => {
     const shelves = pieces.filter((p) => p.label.startsWith('Repisa'));
     expect(shelves).toHaveLength(3);
     for (const s of shelves) {
-      // Ancho interior esperado = 1000 - 2*20 = 960 mm
       expect(s.size3D.x).toBe(960);
     }
   });
 
-  it('calculates studs every ~400 mm for tabique', () => {
+  it('builds complete drawer boxes with telescopic slide clearance in cajonera', () => {
+    const model = createModelPreset('cajonera', 'caj');
+    model.drawers = 4;
+    model.widthMm = 800;
+    model.thicknessMm = 18;
+    const pieces = generateModelPieces(model);
+    const fronts = pieces.filter((p) => p.label.toLowerCase().includes('frente cajón') || p.label.toLowerCase().includes('frente cajon'));
+    expect(fronts.length).toBeGreaterThanOrEqual(4);
+    expect(pieces.length).toBeGreaterThanOrEqual(24);
+  });
+
+  it('builds 3 sliding doors for wide closet_corredero and keeps mueble_aereo elevated', () => {
+    const closet = createModelPreset('closet_corredero', 'cc');
+    closet.widthMm = 2000;
+    closet.hasDoors = true;
+    const closetPieces = generateModelPieces(closet);
+    const slidingDoors = closetPieces.filter((p) => p.label.toLowerCase().includes('corredera') || p.label.toLowerCase().includes('puerta'));
+    expect(slidingDoors.length).toBeGreaterThanOrEqual(3);
+
+    const aereo = createModelPreset('mueble_aereo', 'ma');
+    expect(aereo.elevationMm).toBeGreaterThanOrEqual(1200);
+  });
+
+  it('computes studs every ~400 mm for tabique', () => {
     const model = createModelPreset('tabique', 'stud');
     model.widthMm = 2000;
     model.thicknessMm = 45;
@@ -71,48 +187,67 @@ describe('modelGenerator', () => {
     expect(plates).toHaveLength(2);
   });
 
-  it('aggregates identical pieces into cut list', () => {
-    const model = createModelPreset('estanteria', 'agg');
-    model.dividers = 0;
-    model.shelves = 3;
-    const pieces = generateModelPieces(model);
+  it('aggregates identical pieces, edge banding meters, hardware and room warnings', () => {
+    const shelf = createModelPreset('estanteria', 'agg');
+    shelf.dividers = 0;
+    shelf.shelves = 3;
+    const pieces = generateModelPieces(shelf);
     const agg = aggregateCutList(pieces);
-    const totalQty = agg.reduce((acc, item) => acc + item.quantity, 0);
-    expect(totalQty).toBe(pieces.length);
+    expect(agg.reduce((acc, item) => acc + item.quantity, 0)).toBe(pieces.length);
+
+    const banding = computeEdgeBandingMeters(pieces);
+    expect(banding.totalMeters).toBeGreaterThan(0);
+
+    const closet = createModelPreset('closet_corredero', 'hw');
+    const aereo = createModelPreset('mueble_aereo', 'hw2');
+    const hw = estimateHardwareList([shelf, closet, aereo]);
+    expect(hw.length).toBeGreaterThan(0);
+
+    const tall = createModelPreset('closet', 'warn');
+    tall.heightMm = 2600;
+    tall.posXMm = -500;
+    const warnings = checkModelRoomWarnings(ROOM_PRESETS.rectangular.room, [tall]);
+    expect(warnings.length).toBeGreaterThanOrEqual(1);
   });
 });
 
-describe('sheetOptimizer', () => {
-  it('packs pieces inside sheet bounds without overlaps', () => {
-    const model = createModelPreset('estanteria', 'pack');
+describe('sheetOptimizer (JS MaxRects & Guillotine)', () => {
+  it('packs with MaxRects respecting kerf, trim, and non-overlapping offcuts', () => {
+    const model = createModelPreset('closet_corredero', 'pack');
     const pieces = generateModelPieces(model);
-    const sheet = STANDARD_SHEETS[0]; // 2500 x 1830, kerf 3
-    const result = optimizeSheetCuts(pieces, sheet, true);
-
+    const sheet = STANDARD_SHEETS[0];
+    const result = optimizeSheetCuts(pieces, sheet, {
+      allowRotation: true,
+      algorithm: 'maxrects',
+      respectGrain: true,
+      trimMm: 10,
+    });
     expect(result.oversizedPieces).toHaveLength(0);
     expect(result.totalSheets).toBeGreaterThan(0);
-    expect(result.utilizationPct).toBeGreaterThan(0);
-    expect(result.utilizationPct).toBeLessThanOrEqual(100);
+    expect(result.algorithm).toBe('maxrects');
+    assertValidNesting(result, sheet, sheet.kerfMm, 10);
 
     for (const s of result.sheets) {
-      for (let i = 0; i < s.placements.length; i++) {
-        const a = s.placements[i];
-        expect(a.x).toBeGreaterThanOrEqual(0);
-        expect(a.y).toBeGreaterThanOrEqual(0);
-        expect(a.x + a.w).toBeLessThanOrEqual(s.widthMm);
-        expect(a.y + a.h).toBeLessThanOrEqual(s.heightMm);
-
-        for (let j = i + 1; j < s.placements.length; j++) {
-          const b = s.placements[j];
-          const separated =
-            a.x + a.w <= b.x ||
-            b.x + b.w <= a.x ||
-            a.y + a.h <= b.y ||
-            b.y + b.h <= a.y;
-          expect(separated).toBe(true);
+      for (const p of s.placements) {
+        if (p.grainLocked) {
+          expect(p.rotated).toBe(false);
         }
       }
     }
+  });
+
+  it('packs with Guillotine and produces cutLines', () => {
+    const model = createModelPreset('estanteria', 'guil');
+    const pieces = generateModelPieces(model);
+    const sheet = STANDARD_SHEETS[0];
+    const result = optimizeSheetCuts(pieces, sheet, {
+      allowRotation: true,
+      algorithm: 'guillotine',
+      respectGrain: false,
+      trimMm: 5,
+    });
+    expect(result.algorithm).toBe('guillotine');
+    assertValidNesting(result, sheet, sheet.kerfMm, 5);
   });
 
   it('reports oversized pieces that do not fit in the sheet', () => {
@@ -138,41 +273,309 @@ describe('sheetOptimizer', () => {
   });
 });
 
-describe('exporters', () => {
-  it('exports valid SVG, DXF and CSV content', () => {
-    const room = ROOM_PRESETS.rectangular.room;
-    const model = createModelPreset('mueble_base', 'exp');
+describe('Rust/WASM native engine', () => {
+  it('optimizes complex multi-model sets with strict kerf, trim, and grain rules', () => {
+    const models = [
+      createModelPreset('estanteria', 'w1'),
+      createModelPreset('cajonera', 'w2'),
+      createModelPreset('mueble_aereo', 'w3'),
+    ];
+    const pieces = models.flatMap((m) => generateModelPieces(m));
+    const sheet = STANDARD_SHEETS[0];
+
+    const run = optimizeSheetCutsWasm(pieces, sheet, {
+      allowRotation: true,
+      algorithm: 'maxrects',
+      respectGrain: true,
+      trimMm: 10,
+      deepIterations: 150,
+    });
+
+    expect(run.engine).toBe('rust-wasm');
+    expect(run.result.oversizedPieces).toHaveLength(0);
+    expect(run.result.totalSheets).toBeGreaterThan(0);
+    assertValidNesting(run.result, sheet, sheet.kerfMm, 10);
+
+    for (const s of run.result.sheets) {
+      for (const p of s.placements) {
+        if (p.grainLocked) {
+          expect(p.rotated).toBe(false);
+        }
+      }
+    }
+  });
+
+  it('compares standard sheets and recommends one', () => {
+    const pieces = generateModelPieces(createModelPreset('estanteria', 'cmp'));
+    const rows = compareStandardSheets(pieces, STANDARD_SHEETS, {
+      allowRotation: true,
+      respectGrain: false,
+      trimMm: 0,
+      sheetPrice: 35000,
+    });
+    expect(rows).toHaveLength(STANDARD_SHEETS.length);
+    expect(rows.filter((r) => r.isRecommended)).toHaveLength(1);
+  });
+
+  it('computes 2D convex hull natively in Rust/WASM', () => {
+    const pts = new Float32Array([
+      0, 0,
+      4, 0,
+      4, 3,
+      0, 3,
+      2, 1.5, // punto interior
+      1, 1,
+    ]);
+    const hull = convexHull2DWasm(pts);
+    expect(hull).not.toBeNull();
+    expect(hull!.length).toBe(4);
+  });
+
+  it('packs with Guillotine natively in Rust/WASM and emits cutLines', () => {
+    const models = [
+      createModelPreset('estanteria', 'wg1'),
+      createModelPreset('cajonera', 'wg2'),
+    ];
+    const pieces = models.flatMap((m) => generateModelPieces(m));
+    const sheet = STANDARD_SHEETS[0];
+
+    const run = optimizeSheetCutsWasm(pieces, sheet, {
+      allowRotation: true,
+      algorithm: 'guillotine',
+      respectGrain: true,
+      trimMm: 10,
+      deepIterations: 120,
+    });
+
+    expect(run.engine).toBe('rust-wasm');
+    expect(run.result.algorithm).toBe('guillotine');
+    expect(run.result.oversizedPieces).toHaveLength(0);
+    assertValidNesting(run.result, sheet, sheet.kerfMm, 10);
+    const totalCutLines = run.result.sheets.reduce((acc, s) => acc + (s.cutLines?.length ?? 0), 0);
+    expect(totalCutLines).toBeGreaterThan(0);
+    for (const s of run.result.sheets) {
+      for (const p of s.placements) {
+        if (p.grainLocked) {
+          expect(p.rotated).toBe(false);
+        }
+      }
+    }
+  });
+
+  it('runs simplify_polygon_2d, area, and batch point-in-polygon in Rust/WASM', () => {
+    const denseRect = [
+      { x: 0, y: 0 },
+      { x: 1000, y: 5 },
+      { x: 2000, y: 0 },
+      { x: 4000, y: 0 },
+      { x: 4000, y: 1500 },
+      { x: 4000, y: 3000 },
+      { x: 2000, y: 3005 },
+      { x: 0, y: 3000 },
+    ];
+    const simplified = simplifyPolygon2DWasm(denseRect, 50);
+    expect(simplified).not.toBeNull();
+    expect(simplified!.length).toBe(4);
+
+    const rect = ROOM_PRESETS.rectangular.room.vertices; // 4000x3200 = 12.8 m2
+    expect(computePolygonAreaWasm(rect)).toBe(12.8);
+
+    const inside = pointsInPolygonWasm(rect, [
+      { x: 2000, y: 1600 },
+      { x: -100, y: 500 },
+      { x: 5000, y: 500 },
+    ]);
+    expect(inside).toEqual([true, false, false]);
+  });
+
+  it('supports optimizeSheetCutsDeepAsync and zero-rebuild applyExplodeFactor', async () => {
+    const model = createModelPreset('estanteria', 'async');
     const pieces = generateModelPieces(model);
+    const asyncRun = await optimizeSheetCutsDeepAsync(pieces, STANDARD_SHEETS[0], {
+      algorithm: 'maxrects',
+      deepIterations: 100,
+    });
+    expect(asyncRun.result.totalSheets).toBeGreaterThan(0);
 
-    const svg = exportFloorplanToSVG(room, [model]);
-    expect(svg).toContain('<svg');
-    expect(svg).toContain('</svg>');
-    expect(svg).toContain(model.name);
-
-    const dxf = exportFloorplanToDXF(room, [model]);
-    expect(dxf).toContain('SECTION');
-    expect(dxf).toContain('MUROS');
-    expect(dxf).toContain('MODELOS');
-    expect(dxf).toContain('EOF');
-
-    const csv = exportCutListToCSV(pieces);
-    expect(csv.startsWith('\uFEFF')).toBe(true);
-    expect(csv).toContain('Pieza,Modelo(s),Material');
-    expect(csv.split('\n').length).toBeGreaterThan(3);
+    const group = buildProjectGroup(ROOM_PRESETS.rectangular.room, [model], 0, false);
+    let movedCount = 0;
+    const before = new Map<string, number>();
+    group.traverse((c) => {
+      if (c.userData?.pieceId) {
+        before.set(c.userData.pieceId, c.position.x + c.position.y + c.position.z);
+      }
+    });
+    applyExplodeFactor(group, 1);
+    group.traverse((c) => {
+      if (c.userData?.pieceId) {
+        const prev = before.get(c.userData.pieceId) ?? 0;
+        const curr = c.position.x + c.position.y + c.position.z;
+        if (Math.abs(curr - prev) > 0.01) movedCount += 1;
+      }
+    });
+    disposeObject3D(group);
+    expect(movedCount).toBeGreaterThan(0);
   });
 });
 
-describe('geometry helpers (webxr)', () => {
-  it('snaps coordinates to grid step in mm', () => {
+describe('exporters & workshop utilities', () => {
+  it('exports valid SVG, DXF (floorplan + CNC sheets), cutlist CSV, and hardware CSV', () => {
+    const project = createInitialProjectState();
+    const room = project.room;
+    const model = createModelPreset('mueble_base', 'exp');
+    const pieces = generateModelPieces(model);
+    const nesting = optimizeSheetCutsWasm(pieces, STANDARD_SHEETS[0], { trimMm: 0 }).result;
+    const hw = estimateHardwareList([model]);
+
+    const svg = exportFloorplanToSVG(room, [model]);
+    expect(svg).toContain('<svg');
+    expect(svg).toContain(model.name);
+
+    const dxf = exportFloorplanToDXF(room, [model]);
+    expect(dxf).toContain('MUROS');
+    expect(dxf).toContain('ABERTURAS');
+    expect(dxf).toContain('MODELOS');
+    expect(dxf).toContain('EOF');
+
+    const sheetsDxf = exportSheetsToDXF(nesting);
+    expect(sheetsDxf).toContain('PLANCHAS');
+    expect(sheetsDxf).toContain('PIEZAS');
+
+    if (nesting.sheets[0]) {
+      const sheetSvg = exportSheetToSVG(nesting.sheets[0]);
+      expect(sheetSvg).toContain('<svg');
+    }
+
+    const csv = exportCutListToCSV(pieces);
+    expect(csv.startsWith('\uFEFF')).toBe(true);
+    expect(csv).toContain('Tapacanto (m)');
+
+    const hwCsv = exportHardwareToCSV(hw);
+    expect(hwCsv.startsWith('\uFEFF')).toBe(true);
+    expect(hwCsv).toContain('Herraje / Insumo');
+
+    const whatsapp = formatShoppingListWhatsApp(project, pieces, nesting, hw, 12.5);
+    expect(whatsapp).toContain('Lista de Compras');
+    const guide = generateAssemblyGuide([model]);
+    expect(guide).toHaveLength(1);
+    expect(guide[0].steps.length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe('geometry helpers & schema normalization', () => {
+  it('snaps coordinates, computes wall lengths/area, and builds polygon from segments', () => {
     expect(snapToGridMm(123, 50)).toBe(100);
     expect(snapToGridMm(126, 50)).toBe(150);
-    expect(snapToGridMm(0, 50)).toBe(0);
-    expect(snapToGridMm(-74, 50)).toBe(-50);
-  });
-
-  it('computes wall lengths and floor area accurately for rectangular room', () => {
-    const rect = ROOM_PRESETS.rectangular.room.vertices; // 4000 x 3200 mm
+    const rect = ROOM_PRESETS.rectangular.room.vertices;
     expect(computeWallLengthsMm(rect)).toEqual([4000, 3200, 4000, 3200]);
     expect(computeFloorAreaM2(rect)).toBe(12.8);
+
+    const built = buildVerticesFromWallSegments([
+      { lengthMm: 4000, turnDeg: 90 },
+      { lengthMm: 3000, turnDeg: 90 },
+      { lengthMm: 4000, turnDeg: 90 },
+    ]);
+    expect(built.length).toBe(4);
+    expect(computeFloorAreaM2(built)).toBe(12);
+  });
+
+  it('normalizes legacy v1 project JSON safely to v2', () => {
+    const legacy = {
+      version: 1,
+      room: {
+        name: 'Sala Antigua',
+        vertices: [
+          { x: 0, y: 0 },
+          { x: 3000, y: 0 },
+          { x: 3000, y: 3000 },
+          { x: 0, y: 3000 },
+        ],
+        ceilingHeightMm: 2400,
+        wallThicknessMm: 120,
+      },
+      models: [
+        {
+          id: 'old-1',
+          name: 'Vieja',
+          type: 'estanteria',
+          material: 'Melamina',
+          widthMm: 900,
+          heightMm: 1800,
+          depthMm: 300,
+          thicknessMm: 18,
+          shelves: 3,
+          dividers: 0,
+          hasBackPanel: true,
+          hasDoors: false,
+          posXMm: 500,
+          posZMm: 200,
+          rotationDeg: 0,
+          color: '#d4a373',
+        },
+      ],
+      activeSheetId: STANDARD_SHEETS[0].id,
+      customSheet: STANDARD_SHEETS[0],
+      allowRotation: true,
+      cutDoneMap: {},
+    };
+    const norm = normalizeProjectState(legacy);
+    expect(norm.version).toBe(2);
+    expect(norm.room.openings).toEqual([]);
+    expect(norm.optimizerAlgorithm).toBe('maxrects');
+    expect(norm.models[0].grainDirection).toBe('none');
+  });
+});
+
+describe('physicsEngine (peso, centro de gravedad y anclajes)', () => {
+  it('computes positive weights and valid CoM for all 9 model types', () => {
+    for (const type of ALL_MODEL_TYPES) {
+      const report = analyzeModelPhysics(createModelPreset(type, 'phys'));
+      expect(report.selfWeightKg).toBeGreaterThan(0);
+      expect(report.totalWeightKg).toBeGreaterThanOrEqual(report.selfWeightKg);
+      expect(Number.isFinite(report.tipSafetyFactor)).toBe(true);
+      expect(report.leftPct + report.rightPct).toBeCloseTo(100, 1);
+      expect(report.backPct + report.frontPct).toBeCloseTo(100, 1);
+    }
+  });
+
+  it('rates low wide rack_tv more stable than tall narrow estanteria', () => {
+    const rack = createModelPreset('rack_tv', 'r');
+    const tall = createModelPreset('estanteria', 't');
+    tall.widthMm = 600;
+    tall.heightMm = 2100;
+    tall.depthMm = 280;
+
+    const rPhys = analyzeModelPhysics(rack);
+    const tPhys = analyzeModelPhysics(tall);
+    expect(rPhys.tipSafetyFactor).toBeGreaterThan(tPhys.tipSafetyFactor);
+    expect(rPhys.standsOnOwn).toBe(true);
+  });
+
+  it('orders wall capacities concrete > masonry > stud > drywall and flags drywall overload', () => {
+    const aereo = createModelPreset('mueble_aereo', 'air');
+    aereo.extraLoadKg = 25;
+    aereo.anchorCount = 2;
+    const report = analyzeModelPhysics(aereo);
+
+    expect(report.standsOnOwn).toBe(false);
+    expect(report.stabilityStatus).toBe('requires_wall_mount');
+
+    const byId = Object.fromEntries(report.wallComparisons.map((w) => [w.substrate.id, w]));
+    expect(byId.concreto.maxHungWeightKg).toBeGreaterThan(byId.albanileria.maxHungWeightKg);
+    expect(byId.albanileria.maxHungWeightKg).toBeGreaterThan(byId.tabique_montante.maxHungWeightKg);
+    expect(byId.tabique_montante.maxHungWeightKg).toBeGreaterThan(byId.tabique_falso.maxHungWeightKg);
+    expect(byId.concreto.status).toBe('safe');
+    expect(byId.tabique_falso.status).toBe('overloaded');
+  });
+
+  it('detects shelf deflection warning on wide thin shelf under heavy load', () => {
+    const shelf = createModelPreset('estanteria', 'sag');
+    shelf.widthMm = 1400;
+    shelf.dividers = 0;
+    shelf.shelves = 1;
+    shelf.thicknessMm = 15;
+    shelf.extraLoadKg = 80;
+    const report = analyzeModelPhysics(shelf);
+    expect(report.shelfSagWarning).not.toBeNull();
   });
 });

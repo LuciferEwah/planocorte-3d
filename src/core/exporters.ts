@@ -1,9 +1,14 @@
 import type * as THREE from 'three';
-import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js';
-import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { aggregateCutList } from './modelGenerator';
 import { getRoomBounds } from './sceneBuilder';
-import type { CustomModel, CutPiece, RoomConfig } from './types';
+import type {
+  CustomModel,
+  CutPiece,
+  HardwareItem,
+  NestingResult,
+  PackedSheet,
+  RoomConfig,
+} from './types';
 
 function escapeXml(value: string): string {
   return value
@@ -32,12 +37,40 @@ function getModelFootprintCorners(model: CustomModel): Array<{ x: number; y: num
   }));
 }
 
-export function exportSceneToOBJ(object: THREE.Object3D): string {
+function getOpeningEndpoints(room: RoomConfig, wallIndex: number, offsetMm: number, widthMm: number) {
+  const a = room.vertices[wallIndex];
+  const b = room.vertices[(wallIndex + 1) % room.vertices.length];
+  if (!a || !b) return null;
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 100) return null;
+  const ux = dx / len;
+  const uy = dy / len;
+  const clampedW = Math.min(widthMm, len - 40);
+  const startDist = Math.max(20, Math.min(offsetMm, len - clampedW - 20));
+  const endDist = startDist + clampedW;
+  return {
+    x1: a.x + ux * startDist,
+    y1: a.y + uy * startDist,
+    x2: a.x + ux * endDist,
+    y2: a.y + uy * endDist,
+    ux,
+    uy,
+    nx: -uy,
+    ny: ux,
+    widthMm: clampedW,
+  };
+}
+
+export async function exportSceneToOBJ(object: THREE.Object3D): Promise<string> {
+  const { OBJExporter } = await import('three/examples/jsm/exporters/OBJExporter.js');
   const exporter = new OBJExporter();
   return exporter.parse(object);
 }
 
-export function exportSceneToGLB(object: THREE.Object3D): Promise<ArrayBuffer> {
+export async function exportSceneToGLB(object: THREE.Object3D): Promise<ArrayBuffer> {
+  const { GLTFExporter } = await import('three/examples/jsm/exporters/GLTFExporter.js');
   const exporter = new GLTFExporter();
   return new Promise((resolve, reject) => {
     exporter.parse(
@@ -58,13 +91,46 @@ export function exportSceneToGLB(object: THREE.Object3D): Promise<ArrayBuffer> {
 
 export function exportFloorplanToSVG(room: RoomConfig, models: CustomModel[]): string {
   const bounds = getRoomBounds(room);
-  const pad = 600;
+  const pad = 650;
   const vbX = bounds.minX - pad;
   const vbY = bounds.minY - pad;
   const vbW = bounds.widthMm + pad * 2;
   const vbH = bounds.depthMm + pad * 2;
 
   const polygonPoints = room.vertices.map((v) => `${Math.round(v.x)},${Math.round(v.y)}`).join(' ');
+
+  const openingsSvg = (room.openings ?? [])
+    .map((op) => {
+      const seg = getOpeningEndpoints(room, op.wallIndex, op.offsetMm, op.widthMm);
+      if (!seg) return '';
+      if (op.kind === 'window') {
+        const w = Math.max(40, room.wallThicknessMm * 0.9);
+        return `<line x1="${Math.round(seg.x1)}" y1="${Math.round(seg.y1)}" x2="${Math.round(
+          seg.x2
+        )}" y2="${Math.round(seg.y2)}" stroke="#38bdf8" stroke-width="${w}" stroke-linecap="butt" />`;
+      }
+      // Puerta con línea de hoja y arco de barrido
+      const tipX = seg.x1 + seg.nx * seg.widthMm;
+      const tipY = seg.y1 + seg.ny * seg.widthMm;
+      return `
+  <g>
+    <line x1="${Math.round(seg.x1)}" y1="${Math.round(seg.y1)}" x2="${Math.round(
+        seg.x2
+      )}" y2="${Math.round(seg.y2)}" stroke="#f8fafc" stroke-width="${Math.max(
+        50,
+        room.wallThicknessMm + 20
+      )}" />
+    <line x1="${Math.round(seg.x1)}" y1="${Math.round(seg.y1)}" x2="${Math.round(
+        tipX
+      )}" y2="${Math.round(tipY)}" stroke="#b45309" stroke-width="26" />
+    <path d="M ${Math.round(seg.x2)} ${Math.round(seg.y2)} A ${Math.round(
+        seg.widthMm
+      )} ${Math.round(seg.widthMm)} 0 0 1 ${Math.round(tipX)} ${Math.round(
+        tipY
+      )}" fill="none" stroke="#b45309" stroke-width="18" stroke-dasharray="45 35" />
+  </g>`;
+    })
+    .join('\n');
 
   const dimensionsSvg = room.vertices
     .map((a, i) => {
@@ -95,6 +161,7 @@ export function exportFloorplanToSVG(room: RoomConfig, models: CustomModel[]): s
   <rect x="${vbX}" y="${vbY}" width="${vbW}" height="${vbH}" fill="#f8fafc" />
   <text x="${bounds.minX}" y="${bounds.minY - 260}" font-size="140" font-family="system-ui, sans-serif" font-weight="700" fill="#0f172a">${escapeXml(room.name)} — Plano 2D (Alto: ${(room.ceilingHeightMm / 1000).toFixed(2)} m)</text>
   <polygon points="${polygonPoints}" fill="#e2e8f0" stroke="#0f172a" stroke-width="${Math.max(40, room.wallThicknessMm)}" stroke-linejoin="round" />
+  ${openingsSvg}
   ${modelsSvg}
   ${dimensionsSvg}
 </svg>`;
@@ -124,7 +191,7 @@ export function exportFloorplanToDXF(room: RoomConfig, models: CustomModel[]): s
     '2',
     'LAYER',
     '70',
-    '2',
+    '3',
     '0',
     'LAYER',
     '2',
@@ -143,6 +210,16 @@ export function exportFloorplanToDXF(room: RoomConfig, models: CustomModel[]): s
     '0',
     '62',
     '30',
+    '6',
+    'CONTINUOUS',
+    '0',
+    'LAYER',
+    '2',
+    'ABERTURAS',
+    '70',
+    '0',
+    '62',
+    '4',
     '6',
     'CONTINUOUS',
     '0',
@@ -182,6 +259,15 @@ export function exportFloorplanToDXF(room: RoomConfig, models: CustomModel[]): s
     pushLine('MUROS', a.x, a.y, b.x, b.y);
   }
 
+  for (const op of room.openings ?? []) {
+    const seg = getOpeningEndpoints(room, op.wallIndex, op.offsetMm, op.widthMm);
+    if (!seg) continue;
+    pushLine('ABERTURAS', seg.x1, seg.y1, seg.x2, seg.y2);
+    if (op.kind === 'door') {
+      pushLine('ABERTURAS', seg.x1, seg.y1, seg.x1 + seg.nx * seg.widthMm, seg.y1 + seg.ny * seg.widthMm);
+    }
+  }
+
   for (const m of models) {
     const corners = getModelFootprintCorners(m);
     for (let i = 0; i < corners.length; i++) {
@@ -195,12 +281,183 @@ export function exportFloorplanToDXF(room: RoomConfig, models: CustomModel[]): s
   return lines.join('\n');
 }
 
+/**
+ * Exporta todas las planchas optimizadas en formato DXF (mm) listas para CNC / LibreCAD.
+ */
+export function exportSheetsToDXF(nesting: NestingResult): string {
+  const lines: string[] = [
+    '0',
+    'SECTION',
+    '2',
+    'HEADER',
+    '9',
+    '$INSUNITS',
+    '70',
+    '4',
+    '0',
+    'ENDSEC',
+    '0',
+    'SECTION',
+    '2',
+    'TABLES',
+    '0',
+    'TABLE',
+    '2',
+    'LAYER',
+    '70',
+    '3',
+    '0',
+    'LAYER',
+    '2',
+    'PLANCHAS',
+    '70',
+    '0',
+    '62',
+    '7',
+    '6',
+    'CONTINUOUS',
+    '0',
+    'LAYER',
+    '2',
+    'PIEZAS',
+    '70',
+    '0',
+    '62',
+    '30',
+    '6',
+    'CONTINUOUS',
+    '0',
+    'LAYER',
+    '2',
+    'RETAZOS',
+    '70',
+    '0',
+    '62',
+    '3',
+    '6',
+    'CONTINUOUS',
+    '0',
+    'ENDTAB',
+    '0',
+    'ENDSEC',
+    '0',
+    'SECTION',
+    '2',
+    'ENTITIES',
+  ];
+
+  const pushRect = (layer: string, x: number, y: number, w: number, h: number) => {
+    const edges = [
+      [x, y, x + w, y],
+      [x + w, y, x + w, y + h],
+      [x + w, y + h, x, y + h],
+      [x, y + h, x, y],
+    ];
+    for (const [x1, y1, x2, y2] of edges) {
+      lines.push(
+        '0',
+        'LINE',
+        '8',
+        layer,
+        '10',
+        x1.toFixed(2),
+        '20',
+        (-y1).toFixed(2),
+        '30',
+        '0.0',
+        '11',
+        x2.toFixed(2),
+        '21',
+        (-y2).toFixed(2),
+        '31',
+        '0.0'
+      );
+    }
+  };
+
+  let offsetX = 0;
+  const gap = 300;
+  for (const sheet of nesting.sheets) {
+    pushRect('PLANCHAS', offsetX, 0, sheet.widthMm, sheet.heightMm);
+    for (const p of sheet.placements) {
+      pushRect('PIEZAS', offsetX + p.x, p.y, p.w, p.h);
+    }
+    for (const o of sheet.offcuts ?? []) {
+      pushRect('RETAZOS', offsetX + o.x, o.y, o.w, o.h);
+    }
+    offsetX += sheet.widthMm + gap;
+  }
+
+  lines.push('0', 'ENDSEC', '0', 'EOF');
+  return lines.join('\n');
+}
+
+/**
+ * Exporta un diagrama SVG vectorial de una plancha optimizada (piezas, cotas, veta y retazos).
+ */
+export function exportSheetToSVG(sheet: PackedSheet): string {
+  const pad = 120;
+  const vbW = sheet.widthMm + pad * 2;
+  const vbH = sheet.heightMm + pad * 2 + 120;
+
+  const offcutsSvg = (sheet.offcuts ?? [])
+    .map(
+      (o) => `
+  <g>
+    <rect x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" fill="#052e16" fill-opacity="0.35" stroke="#22c55e" stroke-width="6" stroke-dasharray="28 18" />
+    <text x="${o.x + o.w / 2}" y="${o.y + o.h / 2}" font-size="44" fill="#86efac" text-anchor="middle" dominant-baseline="central" font-family="system-ui, sans-serif">Retazo ${o.w}×${o.h}</text>
+  </g>`
+    )
+    .join('\n');
+
+  const piecesSvg = sheet.placements
+    .map((p) => {
+      const fontSize = Math.max(30, Math.min(72, Math.min(p.w, p.h) * 0.18));
+      const grainArrow = p.grainLocked
+        ? `<text x="${p.x + 22}" y="${p.y + 48}" font-size="38" fill="#0f172a" font-family="system-ui, sans-serif" font-weight="700">↔</text>`
+        : '';
+      const codeLabel = p.cutCode ? `${p.cutCode} · ` : '';
+      return `
+  <g>
+    <rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" fill="${escapeXml(p.color)}" fill-opacity="0.88" stroke="#0f172a" stroke-width="5" />
+    ${grainArrow}
+    ${
+      p.w > 140 && p.h > 95
+        ? `<text x="${p.x + p.w / 2}" y="${p.y + p.h / 2}" font-size="${fontSize}" fill="#0f172a" text-anchor="middle" dominant-baseline="central" font-family="system-ui, sans-serif" font-weight="700">${escapeXml(codeLabel)}${p.w}×${p.h}</text>`
+        : ''
+    }
+  </g>`;
+    })
+    .join('\n');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="${-pad} ${-pad - 120} ${vbW} ${vbH}" width="1200" height="860">
+  <rect x="${-pad}" y="${-pad - 120}" width="${vbW}" height="${vbH}" fill="#0f172a" />
+  <text x="0" y="${-60}" font-size="76" font-family="system-ui, sans-serif" font-weight="700" fill="#f8fafc">Plancha #${sheet.index} — ${escapeXml(sheet.material)} (${sheet.thicknessMm} mm) · ${sheet.utilizationPct}% aprovechamiento</text>
+  <rect x="0" y="0" width="${sheet.widthMm}" height="${sheet.heightMm}" fill="#1e293b" stroke="#64748b" stroke-width="10" />
+  ${offcutsSvg}
+  ${piecesSvg}
+</svg>`;
+}
+
 function csvCell(value: string | number): string {
   const s = String(value);
   if (s.includes(',') || s.includes('"') || s.includes('\n')) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
+}
+
+function estimateSinglePieceEdgeMeters(lengthMm: number, widthMm: number, code?: string): number {
+  if (!code) return 0;
+  const norm = code.trim().toUpperCase();
+  if (norm === '1L') return lengthMm / 1000;
+  if (norm === '2L') return (2 * lengthMm) / 1000;
+  if (norm === '4L' || norm === '2L+2A') return (2 * (lengthMm + widthMm)) / 1000;
+  if (norm === '1L+1A') return (lengthMm + widthMm) / 1000;
+  if (norm === '1A') return widthMm / 1000;
+  if (norm === '2A') return (2 * widthMm) / 1000;
+  return 0;
 }
 
 export function exportCutListToCSV(pieces: CutPiece[]): string {
@@ -215,21 +472,35 @@ export function exportCutListToCSV(pieces: CutPiece[]): string {
     'Cantidad',
     'Área Total (m2)',
     'Tapacanto',
+    'Tapacanto (m)',
+    'Veta',
   ];
 
-  const rows = aggregated.map((item) => [
-    csvCell(item.label),
-    csvCell(item.modelNames.join(' / ')),
-    csvCell(item.material),
-    item.thicknessMm,
-    item.lengthMm,
-    item.widthMm,
-    item.quantity,
-    item.areaM2.toFixed(3),
-    csvCell(item.edgeBanding ?? ''),
-  ]);
+  const rows = aggregated.map((item) => {
+    const edgeM =
+      estimateSinglePieceEdgeMeters(item.lengthMm, item.widthMm, item.edgeBanding) * item.quantity;
+    return [
+      csvCell(item.label),
+      csvCell(item.modelNames.join(' / ')),
+      csvCell(item.material),
+      item.thicknessMm,
+      item.lengthMm,
+      item.widthMm,
+      item.quantity,
+      item.areaM2.toFixed(3),
+      csvCell(item.edgeBanding ?? ''),
+      edgeM.toFixed(2),
+      item.grainLocked ? 'Sí' : 'No',
+    ];
+  });
 
   // BOM UTF-8 para que Excel abra acentos correctamente
+  return `\uFEFF${[header.map(csvCell).join(','), ...rows.map((r) => r.join(','))].join('\n')}`;
+}
+
+export function exportHardwareToCSV(hardware: HardwareItem[]): string {
+  const header = ['Herraje / Insumo', 'Cantidad', 'Unidad', 'Notas'];
+  const rows = hardware.map((h) => [csvCell(h.name), h.quantity, csvCell(h.unit), csvCell(h.notes)]);
   return `\uFEFF${[header.map(csvCell).join(','), ...rows.map((r) => r.join(','))].join('\n')}`;
 }
 

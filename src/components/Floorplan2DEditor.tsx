@@ -1,0 +1,414 @@
+import { useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { getRoomBounds } from '../core/sceneBuilder';
+import { computeFloorAreaM2, computeWallLengthsMm, snapToGridMm } from '../core/webxr';
+import type { CustomModel, Point2D, RoomConfig, ScanTransform } from '../core/types';
+
+interface Floorplan2DEditorProps {
+  mode: 'room' | 'models';
+  room: RoomConfig;
+  models?: CustomModel[];
+  selectedModelId?: string | null;
+  warningModelIds?: Set<string>;
+  snapStepMm?: number;
+  scanFootprint2D?: Point2D[];
+  scanTransform?: ScanTransform;
+  onChangeRoom?: (room: RoomConfig) => void;
+  onSelectModel?: (id: string | null) => void;
+  onMoveModel?: (id: string, posXMm: number, posZMm: number) => void;
+  onRotateModel90?: (id: string) => void;
+}
+
+function getFootprintCorners(model: CustomModel): Point2D[] {
+  const hw = model.widthMm / 2;
+  const hd = model.depthMm / 2;
+  const rad = (-model.rotationDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  return [
+    { x: -hw, y: -hd },
+    { x: hw, y: -hd },
+    { x: hw, y: hd },
+    { x: -hw, y: hd },
+  ].map((p) => ({
+    x: model.posXMm + p.x * cos - p.y * sin,
+    y: model.posZMm + p.x * sin + p.y * cos,
+  }));
+}
+
+function transformScanPoint(
+  pt: Point2D,
+  centerX: number,
+  centerY: number,
+  transform?: ScanTransform
+): Point2D {
+  const scale = transform?.scale ?? 1;
+  const rotRad = ((transform?.rotationDeg ?? 0) * Math.PI) / 180;
+  const sx = pt.x * scale;
+  const sy = pt.y * scale;
+  const cos = Math.cos(rotRad);
+  const sin = Math.sin(rotRad);
+  return {
+    x: centerX + sx * cos - sy * sin + (transform?.offsetXMm ?? 0),
+    y: centerY + sx * sin + sy * cos + (transform?.offsetZMm ?? 0),
+  };
+}
+
+export function Floorplan2DEditor({
+  mode,
+  room,
+  models = [],
+  selectedModelId = null,
+  warningModelIds,
+  snapStepMm = 50,
+  scanFootprint2D = [],
+  scanTransform,
+  onChangeRoom,
+  onSelectModel,
+  onMoveModel,
+  onRotateModel90,
+}: Floorplan2DEditorProps) {
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [draggingVertexIdx, setDraggingVertexIdx] = useState<number | null>(null);
+  const [draggingModelId, setDraggingModelId] = useState<string | null>(null);
+  const [dragOffset, setDragOffset] = useState<Point2D>({ x: 0, y: 0 });
+
+  const bounds = getRoomBounds(room);
+  const wallLengths = computeWallLengthsMm(room.vertices);
+  const areaM2 = computeFloorAreaM2(room.vertices);
+
+  const maxSpan = Math.max(bounds.widthMm, bounds.depthMm, 1200);
+  const pad = Math.max(600, Math.round(maxSpan * 0.18));
+  const vbX = bounds.minX - pad;
+  const vbY = bounds.minY - pad;
+  const vbW = bounds.widthMm + pad * 2;
+  const vbH = bounds.depthMm + pad * 2;
+  const handleRadius = Math.max(95, Math.min(185, maxSpan * 0.032));
+  const labelSize = Math.max(115, Math.min(220, maxSpan * 0.042));
+
+  const clientToWorld = (clientX: number, clientY: number): Point2D | null => {
+    const svg = svgRef.current;
+    if (!svg) return null;
+    const ctm = svg.getScreenCTM();
+    if (!ctm) return null;
+    const pt = svg.createSVGPoint();
+    pt.x = clientX;
+    pt.y = clientY;
+    const res = pt.matrixTransform(ctm.inverse());
+    return { x: res.x, y: res.y };
+  };
+
+  const handleVertexPointerDown = (index: number, e: ReactPointerEvent<SVGCircleElement>) => {
+    if (mode !== 'room' || !onChangeRoom) return;
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDraggingVertexIdx(index);
+  };
+
+  const handleModelPointerDown = (model: CustomModel, e: ReactPointerEvent<SVGGElement>) => {
+    if (mode !== 'models') return;
+    e.stopPropagation();
+    onSelectModel?.(model.id);
+    const pt = clientToWorld(e.clientX, e.clientY);
+    if (!pt) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDraggingModelId(model.id);
+    setDragOffset({ x: model.posXMm - pt.x, y: model.posZMm - pt.y });
+  };
+
+  const handleSvgPointerMove = (e: ReactPointerEvent<SVGSVGElement>) => {
+    if (draggingVertexIdx !== null && onChangeRoom) {
+      const pt = clientToWorld(e.clientX, e.clientY);
+      if (!pt) return;
+      const snapped = {
+        x: snapToGridMm(pt.x, snapStepMm),
+        y: snapToGridMm(pt.y, snapStepMm),
+      };
+      const next = room.vertices.map((v, i) => (i === draggingVertexIdx ? snapped : v));
+      onChangeRoom({ ...room, vertices: next });
+      return;
+    }
+
+    if (draggingModelId && onMoveModel) {
+      const pt = clientToWorld(e.clientX, e.clientY);
+      if (!pt) return;
+      const nextX = snapToGridMm(pt.x + dragOffset.x, snapStepMm);
+      const nextZ = snapToGridMm(pt.y + dragOffset.y, snapStepMm);
+      onMoveModel(draggingModelId, nextX, nextZ);
+    }
+  };
+
+  const handleSvgPointerUp = () => {
+    setDraggingVertexIdx(null);
+    setDraggingModelId(null);
+  };
+
+  const handleInsertVertex = (wallIndex: number, e: ReactPointerEvent<SVGGElement>) => {
+    if (!onChangeRoom) return;
+    e.stopPropagation();
+    const a = room.vertices[wallIndex];
+    const b = room.vertices[(wallIndex + 1) % room.vertices.length];
+    const mid = {
+      x: snapToGridMm((a.x + b.x) / 2, snapStepMm),
+      y: snapToGridMm((a.y + b.y) / 2, snapStepMm),
+    };
+    const next = [...room.vertices];
+    next.splice(wallIndex + 1, 0, mid);
+    onChangeRoom({ ...room, vertices: next });
+  };
+
+  // Grilla métrica de fondo (cada 500 mm)
+  const gridLines: Array<{ x1: number; y1: number; x2: number; y2: number; major: boolean }> = [];
+  const step = maxSpan > 8000 ? 1000 : 500;
+  const startX = Math.floor(vbX / step) * step;
+  const startY = Math.floor(vbY / step) * step;
+  for (let x = startX; x <= vbX + vbW; x += step) {
+    gridLines.push({ x1: x, y1: vbY, x2: x, y2: vbY + vbH, major: x % 1000 === 0 });
+  }
+  for (let y = startY; y <= vbY + vbH; y += step) {
+    gridLines.push({ x1: vbX, y1: y, x2: vbX + vbW, y2: y, major: y % 1000 === 0 });
+  }
+
+  const transformedScan =
+    scanFootprint2D.length >= 3
+      ? scanFootprint2D.map((p) => transformScanPoint(p, bounds.centerX, bounds.centerY, scanTransform))
+      : [];
+
+  return (
+    <div className="floorplan-wrap">
+      <div className="floorplan-toolbar">
+        <span className="muted-text">
+          {mode === 'room'
+            ? `Arrastra P1..P${room.vertices.length} o toca + en un muro (${snapStepMm} mm).`
+            : 'Arrastra los muebles para ubicarlos en planta. Doble toque: rotar 90°.'}
+        </span>
+        <span className="pill">{areaM2} m²</span>
+      </div>
+
+      <svg
+        ref={svgRef}
+        viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
+        className="mini-floorplan interactive-plan"
+        onPointerMove={handleSvgPointerMove}
+        onPointerUp={handleSvgPointerUp}
+        onPointerCancel={handleSvgPointerUp}
+        onPointerLeave={handleSvgPointerUp}
+      >
+        {/* Grilla métrica */}
+        {gridLines.map((gl, idx) => (
+          <line
+            key={`g-${idx}`}
+            x1={gl.x1}
+            y1={gl.y1}
+            x2={gl.x2}
+            y2={gl.y2}
+            stroke={gl.major ? '#1e293b' : '#162032'}
+            strokeWidth={gl.major ? 14 : 8}
+            pointerEvents="none"
+          />
+        ))}
+
+        {/* Huella 2D del escaneo externo */}
+        {transformedScan.length >= 3 && (
+          <polygon
+            points={transformedScan.map((p) => `${Math.round(p.x)},${Math.round(p.y)}`).join(' ')}
+            fill="#0284c7"
+            fillOpacity={0.12}
+            stroke="#38bdf8"
+            strokeWidth={24}
+            strokeDasharray="70 50"
+            pointerEvents="none"
+          />
+        )}
+
+        {/* Polígono habitación */}
+        <polygon
+          points={room.vertices.map((v) => `${v.x},${v.y}`).join(' ')}
+          fill="#1e293b"
+          fillOpacity={0.78}
+          stroke="#38bdf8"
+          strokeWidth={Math.max(40, room.wallThicknessMm * 0.72)}
+          strokeLinejoin="round"
+        />
+
+        {/* Puertas y ventanas */}
+        {(room.openings ?? []).map((op) => {
+          const a = room.vertices[op.wallIndex];
+          const b = room.vertices[(op.wallIndex + 1) % room.vertices.length];
+          if (!a || !b) return null;
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const len = Math.hypot(dx, dy);
+          if (len < 150) return null;
+          const ux = dx / len;
+          const uy = dy / len;
+          const nx = -uy;
+          const ny = ux;
+          const w = Math.min(op.widthMm, len - 40);
+          const s = Math.max(20, Math.min(op.offsetMm, len - w - 20));
+          const x1 = a.x + ux * s;
+          const y1 = a.y + uy * s;
+          const x2 = x1 + ux * w;
+          const y2 = y1 + uy * w;
+          if (op.kind === 'window') {
+            return (
+              <line
+                key={op.id}
+                x1={x1}
+                y1={y1}
+                x2={x2}
+                y2={y2}
+                stroke="#7dd3fc"
+                strokeWidth={Math.max(60, room.wallThicknessMm * 0.95)}
+                pointerEvents="none"
+              />
+            );
+          }
+          const tipX = x1 + nx * w;
+          const tipY = y1 + ny * w;
+          return (
+            <g key={op.id} pointerEvents="none">
+              <line
+                x1={x1}
+                y1={y1}
+                x2={x2}
+                y2={y2}
+                stroke="#0f172a"
+                strokeWidth={Math.max(65, room.wallThicknessMm * 1.1)}
+              />
+              <line x1={x1} y1={y1} x2={tipX} y2={tipY} stroke="#f59e0b" strokeWidth={24} />
+              <path
+                d={`M ${x2} ${y2} A ${w} ${w} 0 0 1 ${tipX} ${tipY}`}
+                fill="none"
+                stroke="#f59e0b"
+                strokeWidth={16}
+                strokeDasharray="40 30"
+              />
+            </g>
+          );
+        })}
+
+        {/* Muebles en planta */}
+        {models.map((m) => {
+          const corners = getFootprintCorners(m);
+          const isSelected = selectedModelId === m.id;
+          const hasWarn = warningModelIds?.has(m.id) ?? false;
+          const stroke = hasWarn ? '#f87171' : isSelected ? '#f59e0b' : '#cbd5e1';
+          return (
+            <g
+              key={m.id}
+              className={mode === 'models' ? 'drag-model' : undefined}
+              onPointerDown={(e) => handleModelPointerDown(m, e)}
+              onDoubleClick={(e) => {
+                if (mode === 'models' && onRotateModel90) {
+                  e.stopPropagation();
+                  onRotateModel90(m.id);
+                }
+              }}
+            >
+              <polygon
+                points={corners.map((c) => `${Math.round(c.x)},${Math.round(c.y)}`).join(' ')}
+                fill={m.color}
+                fillOpacity={isSelected ? 0.78 : mode === 'models' ? 0.56 : 0.34}
+                stroke={stroke}
+                strokeWidth={isSelected || hasWarn ? 38 : 22}
+                strokeLinejoin="round"
+              />
+              {mode === 'models' && (
+                <text
+                  x={m.posXMm}
+                  y={m.posZMm}
+                  fill="#0f172a"
+                  fontSize={Math.max(82, Math.round(labelSize * 0.65))}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  fontWeight="700"
+                  pointerEvents="none"
+                >
+                  {m.name.slice(0, 14)}
+                </text>
+              )}
+            </g>
+          );
+        })}
+
+        {/* Cotas de muros */}
+        {room.vertices.map((a, i) => {
+          const b = room.vertices[(i + 1) % room.vertices.length];
+          const mx = (a.x + b.x) / 2;
+          const my = (a.y + b.y) / 2;
+          return (
+            <g key={`lbl-${i}`}>
+              <text
+                x={mx}
+                y={my}
+                fill="#f8fafc"
+                fontSize={labelSize}
+                textAnchor="middle"
+                dominantBaseline="central"
+                fontWeight="600"
+                pointerEvents="none"
+              >
+                {(wallLengths[i] / 1000).toFixed(2)}m
+              </text>
+              {mode === 'room' && onChangeRoom && wallLengths[i] >= 900 && (
+                <g
+                  className="insert-vertex-btn"
+                  onPointerDown={(e) => handleInsertVertex(i, e)}
+                >
+                  <circle
+                    cx={mx}
+                    cy={my + labelSize * 1.15}
+                    r={handleRadius * 0.58}
+                    fill="#0f172a"
+                    stroke="#38bdf8"
+                    strokeWidth={18}
+                  />
+                  <text
+                    x={mx}
+                    y={my + labelSize * 1.15}
+                    fill="#38bdf8"
+                    fontSize={Math.round(labelSize * 0.72)}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fontWeight="700"
+                    pointerEvents="none"
+                  >
+                    +
+                  </text>
+                </g>
+              )}
+            </g>
+          );
+        })}
+
+        {/* Vértices arrastrables en modo habitación */}
+        {mode === 'room' &&
+          room.vertices.map((v, i) => (
+            <g key={`pt-${i}`}>
+              <circle
+                cx={v.x}
+                cy={v.y}
+                r={handleRadius}
+                fill={draggingVertexIdx === i ? '#f59e0b' : '#38bdf8'}
+                stroke="#0f172a"
+                strokeWidth={Math.max(20, handleRadius * 0.2)}
+                className="drag-vertex"
+                onPointerDown={(e) => handleVertexPointerDown(i, e)}
+              />
+              <text
+                x={v.x}
+                y={v.y - handleRadius * 1.4}
+                fill="#38bdf8"
+                fontSize={Math.round(labelSize * 0.85)}
+                textAnchor="middle"
+                fontWeight="700"
+                pointerEvents="none"
+              >
+                P{i + 1}
+              </text>
+            </g>
+          ))}
+      </svg>
+    </div>
+  );
+}
