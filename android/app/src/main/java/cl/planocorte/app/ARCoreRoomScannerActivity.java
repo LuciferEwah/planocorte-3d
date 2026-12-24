@@ -92,6 +92,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
 
     private final AtomicBoolean pendingCapture = new AtomicBoolean(false);
     private final AtomicBoolean pendingUndo = new AtomicBoolean(false);
+    private final AtomicBoolean pendingReset = new AtomicBoolean(false);
     private final AtomicBoolean pendingCeiling = new AtomicBoolean(false);
     private long lastHudUpdateMs = 0L;
 
@@ -206,6 +207,11 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
         undoButton.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             pendingUndo.set(true);
+        });
+        undoButton.setOnLongClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            pendingReset.set(true);
+            return true;
         });
         LinearLayout.LayoutParams smallLp = new LinearLayout.LayoutParams(Math.round(44 * d), Math.round(44 * d));
         smallLp.rightMargin = Math.round(8 * d);
@@ -415,9 +421,23 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 }
             }
 
-            // 1) Fusión nativa Rust de Raw Depth 16-bit (~8 Hz) -> vóxeles 3D en vivo
+            if (pendingReset.getAndSet(false)) {
+                synchronized (lock) {
+                    for (Anchor a : anchors) {
+                        a.detach();
+                    }
+                    anchors.clear();
+                }
+                if (voxelEngine != null) {
+                    voxelEngine.reset();
+                }
+                voxelRenderer.clear();
+                confirmedVoxels = 0;
+            }
+
+            // 1) Fusión nativa Rust de Raw Depth 16-bit (~12 Hz) -> vóxeles 3D continuos en toda la sala
             long nowMs = System.currentTimeMillis();
-            if (depthSupported && voxelEngine != null && voxelEngine.isReady() && nowMs - lastDepthIngestMs >= 120L) {
+            if (depthSupported && voxelEngine != null && voxelEngine.isReady() && nowMs - lastDepthIngestMs >= 85L) {
                 lastDepthIngestMs = nowMs;
                 Image depthImg = null;
                 Image confImg = null;
@@ -455,7 +475,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                         );
 
                         if (showVoxelMesh && confirmedVoxels > 0) {
-                            voxelRenderer.updatePoints(voxelEngine.getPreviewPoints(4500));
+                            voxelRenderer.updatePoints(voxelEngine.getPreviewPoints(16000));
                         }
                     }
                 } catch (NotYetAvailableException ignored) {

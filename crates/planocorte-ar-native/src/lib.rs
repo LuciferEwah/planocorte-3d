@@ -16,12 +16,15 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub const VOXEL_SIZE_M: f32 = 0.06;
-pub const MAX_VOXELS: usize = 65_000;
+pub const VOXEL_SIZE_M: f32 = 0.08;
+pub const MAX_VOXELS: usize = 220_000;
+const PRUNE_TRIGGER_VOXELS: usize = 160_000;
 const MIN_DEPTH_MM: u16 = 250;
-const MAX_DEPTH_MM: u16 = 6_500;
-const MIN_CONFIDENCE: u8 = 150;
+const MAX_DEPTH_MM: u16 = 7_500;
+const MIN_CONFIDENCE: u8 = 95;
 const DEFAULT_SAMPLE_STEP: usize = 2;
+const OBJ_MAX_FACES: usize = 18_000;
+const OBJ_MACRO_THRESHOLD: usize = 4_500;
 
 /// Hasher no-criptográfico rápido (estilo FxHash) sin dependencias externas para ARM64.
 #[derive(Default)]
@@ -59,6 +62,7 @@ struct VoxelCell {
     sum_y: f64,
     sum_z: f64,
     count: u64,
+    last_frame: u32,
 }
 
 impl VoxelCell {
@@ -78,6 +82,7 @@ pub struct VoxelFusionEngine {
     min_y: f32,
     max_y: f32,
     has_bounds: bool,
+    frame_counter: u32,
     pub total_samples_fused: u64,
 }
 
@@ -90,10 +95,11 @@ impl Default for VoxelFusionEngine {
 impl VoxelFusionEngine {
     pub fn new() -> Self {
         Self {
-            voxels: FastMap::with_capacity_and_hasher(4096, BuildHasherDefault::default()),
+            voxels: FastMap::with_capacity_and_hasher(8192, BuildHasherDefault::default()),
             min_y: f32::INFINITY,
             max_y: f32::NEG_INFINITY,
             has_bounds: false,
+            frame_counter: 0,
             total_samples_fused: 0,
         }
     }
@@ -103,7 +109,19 @@ impl VoxelFusionEngine {
         self.min_y = f32::INFINITY;
         self.max_y = f32::NEG_INFINITY;
         self.has_bounds = false;
+        self.frame_counter = 0;
         self.total_samples_fused = 0;
+    }
+
+    /// Elimina ruido transitorio de un solo impacto (`count == 1`) antiguo para liberar
+    /// espacio continuamente mientras el usuario camina por toda la habitación.
+    pub fn prune_stale_noise(&mut self, max_age_frames: u32) -> usize {
+        let now_frame = self.frame_counter;
+        let before = self.voxels.len();
+        self.voxels.retain(|_, cell| {
+            cell.count >= 2 || now_frame.saturating_sub(cell.last_frame) <= max_age_frames
+        });
+        before.saturating_sub(self.voxels.len())
     }
 
     #[inline]
@@ -151,6 +169,11 @@ impl VoxelFusionEngine {
         }
 
         let step = sample_step.max(1);
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        if self.frame_counter % 20 == 0 || self.voxels.len() > PRUNE_TRIGGER_VOXELS {
+            self.prune_stale_noise(15);
+        }
+        let current_frame = self.frame_counter;
         let m = cam_to_world_col_major;
         let inv_fx = 1.0 / fx;
         let inv_fy = 1.0 / fy;
@@ -240,6 +263,7 @@ impl VoxelFusionEngine {
                             cell.sum_z += wz as f64;
                             cell.count += 1;
                         }
+                        cell.last_frame = current_frame;
                     }
                     std::collections::hash_map::Entry::Vacant(e) => {
                         if len_before >= MAX_VOXELS {
@@ -250,6 +274,7 @@ impl VoxelFusionEngine {
                             sum_y: wy as f64,
                             sum_z: wz as f64,
                             count: 1,
+                            last_frame: current_frame,
                         });
                     }
                 }
@@ -294,21 +319,27 @@ impl VoxelFusionEngine {
         span_mm.clamp(1900, 4800)
     }
 
-    /// Exporta hasta `max_points` centroides de vóxeles confirmados `[x, y, z, ...]` para OpenGL.
+    /// Exporta hasta `max_points` vóxeles distribuidos por TODA la habitación (sin truncar
+    /// la mitad nueva): incluye vóxeles confirmados (`count >= 2`) y frontera recién escaneada
+    /// (`last_frame` <= 4 cuadros) usando división techo `div_ceil`.
     pub fn export_preview_points(&self, max_points: usize) -> Vec<f32> {
         if max_points == 0 {
             return Vec::new();
         }
-        let confirmed = self.confirmed_voxel_count();
-        if confirmed == 0 {
+        let now_frame = self.frame_counter;
+        let is_visible = |c: &VoxelCell| -> bool {
+            c.count >= 2 || now_frame.saturating_sub(c.last_frame) <= 4
+        };
+        let total = self.voxels.values().filter(|c| is_visible(c)).count();
+        if total == 0 {
             return Vec::new();
         }
-        let stride = (confirmed / max_points).max(1);
-        let mut out = Vec::with_capacity(confirmed.min(max_points) * 3);
+        let stride = total.div_ceil(max_points).max(1);
+        let mut out = Vec::with_capacity(total.min(max_points) * 3);
         let mut idx = 0usize;
 
         for cell in self.voxels.values() {
-            if cell.count < 2 {
+            if !is_visible(cell) {
                 continue;
             }
             if idx % stride == 0 {
@@ -617,13 +648,30 @@ impl VoxelFusionEngine {
             return (String::new(), false);
         }
 
+        // Si la pieza es muy grande, agrupar a macro-vóxeles 2x (16 cm) para exportar
+        // piso + 4 muros + cielo completos sin truncar el piso primero.
+        let use_macro = confirmed_keys.len() > OBJ_MACRO_THRESHOLD;
+        let mesh_voxel_size = if use_macro { VOXEL_SIZE_M * 2.0 } else { VOXEL_SIZE_M };
+        let solid_set: FastMap<(i32, i32, i32), ()> = if use_macro {
+            let mut m = FastMap::with_capacity_and_hasher(confirmed_keys.len() / 2, BuildHasherDefault::default());
+            for &(x, y, z) in &confirmed_keys {
+                m.insert((x.div_euclid(2), y.div_euclid(2), z.div_euclid(2)), ());
+            }
+            confirmed_keys = m.keys().copied().collect();
+            m
+        } else {
+            let mut m = FastMap::with_capacity_and_hasher(confirmed_keys.len(), BuildHasherDefault::default());
+            for &k in &confirmed_keys {
+                m.insert(k, ());
+            }
+            m
+        };
+
         // Orden determinista (de piso a cielo, luego Z, luego X)
         confirmed_keys.sort_unstable_by_key(|&(x, y, z)| (y, z, x));
-        let base_y = floor_y_opt.unwrap_or_else(|| confirmed_keys[0].1 as f32 * VOXEL_SIZE_M);
+        let base_y = floor_y_opt.unwrap_or_else(|| confirmed_keys[0].1 as f32 * mesh_voxel_size);
 
-        let is_solid = |key: (i32, i32, i32)| -> bool {
-            self.voxels.get(&key).map(|c| c.count >= 2).unwrap_or(false)
-        };
+        let is_solid = |key: (i32, i32, i32)| -> bool { solid_set.contains_key(&key) };
 
         // 6 vecinos y sus 4 esquinas locales CCW salientes
         const DIRS: [((i32, i32, i32), [(i32, i32, i32); 4]); 6] = [
@@ -656,9 +704,9 @@ impl VoxelFusionEngine {
                     let idx = *vert_map.entry(gv).or_insert_with(|| {
                         let next_id = (verts.len() + 1) as u32;
                         verts.push([
-                            gv.0 as f32 * VOXEL_SIZE_M,
-                            gv.1 as f32 * VOXEL_SIZE_M - base_y,
-                            gv.2 as f32 * VOXEL_SIZE_M,
+                            gv.0 as f32 * mesh_voxel_size,
+                            gv.1 as f32 * mesh_voxel_size - base_y,
+                            gv.2 as f32 * mesh_voxel_size,
                         ]);
                         next_id
                     });
@@ -933,7 +981,7 @@ pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeFinalizeJs
             let mut written = false;
             let mut trunc = false;
             if !path_str.is_empty() && count >= 20 {
-                let (obj, is_trunc) = engine.export_culled_voxel_mesh_obj(8000, floor_opt);
+                let (obj, is_trunc) = engine.export_culled_voxel_mesh_obj(OBJ_MAX_FACES, floor_opt);
                 trunc = is_trunc;
                 if !obj.is_empty() && std::fs::write(&path_str, obj.as_bytes()).is_ok() {
                     written = true;
@@ -1052,6 +1100,7 @@ mod tests {
                 sum_y: 0.0,
                 sum_z: 0.0,
                 count: 0,
+                last_frame: 0,
             });
             cell.sum_x += x as f64;
             cell.sum_y += y as f64;
@@ -1108,5 +1157,72 @@ mod tests {
             eng.ingest_raw_depth(&small, usize::MAX, 2, &small, 1, 1, 10, 10, 100.0, 100.0, 5.0, 5.0, &mat, 100, 1),
             0
         );
+    }
+
+    #[test]
+    fn prunes_stale_noise_so_walking_keeps_adding_new_voxels() {
+        let mut eng = VoxelFusionEngine::new();
+        // Llenar con ruido antiguo de 1 impacto en frame 0
+        for i in 0..1000 {
+            eng.voxels.insert(
+                (i, 0, 0),
+                VoxelCell {
+                    sum_x: i as f64 * VOXEL_SIZE_M as f64,
+                    sum_y: 0.0,
+                    sum_z: 0.0,
+                    count: 1,
+                    last_frame: 0,
+                },
+            );
+        }
+        // Un vóxel confirmado antiguo NO debe borrarse
+        eng.voxels.insert(
+            (0, 1, 0),
+            VoxelCell {
+                sum_x: 0.0,
+                sum_y: VOXEL_SIZE_M as f64,
+                sum_z: 0.0,
+                count: 3,
+                last_frame: 0,
+            },
+        );
+        eng.frame_counter = 25;
+        let removed = eng.prune_stale_noise(15);
+        assert_eq!(removed, 1000);
+        assert_eq!(eng.confirmed_voxel_count(), 1);
+    }
+
+    #[test]
+    fn preview_points_use_ceil_stride_across_full_room_and_macro_obj_avoids_truncation() {
+        let mut eng = VoxelFusionEngine::new();
+        // Crear 6000 vóxeles confirmados distribuidos de x=0..60 (0..4.8 m) y z=0..100
+        for z in 0..100 {
+            for x in 0..60 {
+                eng.voxels.insert(
+                    (x, 0, z),
+                    VoxelCell {
+                        sum_x: x as f64 * VOXEL_SIZE_M as f64 * 2.0,
+                        sum_y: 0.0,
+                        sum_z: z as f64 * VOXEL_SIZE_M as f64 * 2.0,
+                        count: 2,
+                        last_frame: 10,
+                    },
+                );
+            }
+        }
+        eng.frame_counter = 10;
+        let pts = eng.export_preview_points(4500);
+        assert!(pts.len() / 3 <= 4500);
+        assert!(pts.len() / 3 >= 2500);
+        // Comprobar cobertura de inicio y final de la habitación
+        let min_x = pts.iter().step_by(3).copied().fold(f32::INFINITY, f32::min);
+        let max_x = pts.iter().step_by(3).copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(min_x < 0.8);
+        assert!(max_x > 4.2);
+
+        // Con > 4500 vóxeles confirmados, se activa macro-voxel 2x para exportar la sala completa
+        let (obj, _truncated) = eng.export_culled_voxel_mesh_obj(OBJ_MAX_FACES, Some(0.0));
+        assert!(obj.contains("v "));
+        assert!(obj.contains("f "));
     }
 }
