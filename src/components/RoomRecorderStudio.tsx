@@ -1,18 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
-  Check,
   CheckCircle2,
-  Download,
-  Film,
-  Pause,
-  Play,
+  Eye,
+  EyeOff,
+  Map as MapIcon,
   Plus,
+  RotateCcw,
+  ScanLine,
   Settings2,
   Trash2,
   Undo2,
-  Upload,
-  Video,
   X,
 } from 'lucide-react';
 import {
@@ -20,28 +18,35 @@ import {
   listRecordedCaptures,
   saveRecordedCapture,
 } from '../core/captureStorage';
-import { downloadBlob } from '../core/exporters';
 import {
-  buildRoomVerticesFromCaptures,
+  analyzeFloorWallProfile,
+  LiveRoomMapper,
+  mappedFurnitureToCustomModels,
+  scaleVerticesByReferenceWall,
+  type LiveMapSnapshot,
+  type WallColumnSample,
+} from '../core/liveRoomMapper';
+import {
   estimateCeilingHeightMm,
   estimateFloorDistanceMm,
-  formatDurationMMSS,
-  pickSupportedVideoMimeType,
   projectCornerPointMm,
   requestOrientationPermissionIfNeeded,
   type CapturedCorner,
   type RecordedSpaceCapture,
 } from '../core/roomRecorder';
 import {
-  analyzeScanProgress,
+  SemanticFurnitureDetector,
+  type DetectedSemanticObject,
+  type DetectorStatus,
+} from '../core/semanticDetector';
+import {
   projectWorldPointToScreen,
   VisualRoomTracker,
   type CameraPose,
-  type ScanProgress,
   type VisualFeature,
 } from '../core/visualTracker';
 import { computeFloorAreaM2 } from '../core/webxr';
-import type { Point2D } from '../core/types';
+import type { CustomModel, Point2D } from '../core/types';
 
 interface RoomRecorderStudioProps {
   currentRoomName: string;
@@ -52,22 +57,62 @@ interface RoomRecorderStudioProps {
     name: string;
     vertices: Point2D[];
     ceilingHeightMm: number;
+    detectedModels?: CustomModel[];
   }) => void;
 }
 
-type StudioMode = 'idle' | 'live' | 'review_upload';
+type StudioMode = 'idle' | 'live' | 'calibrate';
 
-const EMPTY_PROGRESS: ScanProgress = {
+const EMPTY_SNAPSHOT: LiveMapSnapshot = {
   coveragePct: 0,
   coveredSectors: new Array<boolean>(12).fill(false),
-  missingHint: 'Apunta al piso en una esquina y toca +',
-  canCloseLoop: false,
+  mappedBins: 0,
+  totalBins: 72,
+  wallPointsWorld: [],
+  autoPolygonWorld: [],
+  autoPolygonNormalized: [],
+  worldOffsetX: 0,
+  worldOffsetY: 0,
+  areaM2: 0,
+  furniture: [],
+  statusHint: 'Gira despacio mostrando la unión piso-pared',
   isReadyToBuild: false,
 };
 
 function normalizeDeg360(deg: number): number {
   const m = deg % 360;
   return m < 0 ? m + 360 : m;
+}
+
+function drawCornerBrackets(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  color: string
+): void {
+  const len = Math.max(10, Math.min(22, Math.min(w, h) * 0.28));
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  // Superior izquierda
+  ctx.moveTo(x, y + len);
+  ctx.lineTo(x, y);
+  ctx.lineTo(x + len, y);
+  // Superior derecha
+  ctx.moveTo(x + w - len, y);
+  ctx.lineTo(x + w, y);
+  ctx.lineTo(x + w, y + len);
+  // Inferior izquierda
+  ctx.moveTo(x, y + h - len);
+  ctx.lineTo(x, y + h);
+  ctx.lineTo(x + len, y + h);
+  // Inferior derecha
+  ctx.moveTo(x + w - len, y + h);
+  ctx.lineTo(x + w, y + h);
+  ctx.lineTo(x + w, y + h - len);
+  ctx.stroke();
 }
 
 export function RoomRecorderStudio({
@@ -79,87 +124,57 @@ export function RoomRecorderStudio({
 }: RoomRecorderStudioProps) {
   const [mode, setMode] = useState<StudioMode>('idle');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [elapsedSec, setElapsedSec] = useState(0);
   const [spaceName, setSpaceName] = useState(
     currentRoomName && currentRoomName !== 'Espacio sin grabar' ? currentRoomName : 'Mi espacio'
   );
   const [cameraHeightCm, setCameraHeightCm] = useState(150);
-  const [manualDistanceM, setManualDistanceM] = useState(2.5);
-  const [useManualDist, setUseManualDist] = useState(false);
   const [ceilingHeightMm, setCeilingHeightMm] = useState(currentCeilingHeightMm || 2400);
-  const [ceilingCalibrated, setCeilingCalibrated] = useState(false);
   const [showControls, setShowControls] = useState(false);
+  const [showAiLayers, setShowAiLayers] = useState(true);
+  const [includeFurnitureIn3D, setIncludeFurnitureIn3D] = useState(true);
+  const [aiStatus, setAiStatus] = useState<DetectorStatus>('idle');
   const [gyroActive, setGyroActive] = useState(false);
-  const [scanProgress, setScanProgress] = useState<ScanProgress>(EMPTY_PROGRESS);
-  const [hudDistMm, setHudDistMm] = useState(2500);
   const [hudHeadingDeg, setHudHeadingDeg] = useState(0);
+  const [hudSnapshot, setHudSnapshot] = useState<LiveMapSnapshot>(EMPTY_SNAPSHOT);
+  const [manualCount, setManualCount] = useState(0);
 
-  // Estado de reproducción cuando se sube un video
-  const [isPlayingUpload, setIsPlayingUpload] = useState(false);
-  const [uploadCurrentSec, setUploadCurrentSec] = useState(0);
-  const [uploadDurationSec, setUploadDurationSec] = useState(0);
+  // Calibración rápida de 1 muro antes de abrir el 3D
+  const [calibSnapshot, setCalibSnapshot] = useState<LiveMapSnapshot | null>(null);
+  const [calibWall1M, setCalibWall1M] = useState<string>('3.50');
+  const [calibThumb, setCalibThumb] = useState<string | undefined>(undefined);
 
-  const [corners, setCorners] = useState<CapturedCorner[]>([]);
   const [savedCaptures, setSavedCaptures] = useState<RecordedSpaceCapture[]>([]);
   const [activeSavedId, setActiveSavedId] = useState<string | null>(null);
-  const [activeSavedVideoUrl, setActiveSavedVideoUrl] = useState<string | null>(null);
-  const [uploadedVideoUrl, setUploadedVideoUrl] = useState<string | null>(null);
-  const [uploadedFileBlob, setUploadedFileBlob] = useState<Blob | null>(null);
-  const [uploadedMime, setUploadedMime] = useState<string>('video/mp4');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
-  const timerRef = useRef<number | null>(null);
-  const startTimeRef = useRef<number>(0);
 
-  // Refs de alta frecuencia para 60fps sin React setState por cuadro
+  // Refs de alta frecuencia para 60fps sin re-renders de React por frame
   const trackerRef = useRef<VisualRoomTracker | null>(null);
+  const detectorRef = useRef<SemanticFurnitureDetector | null>(null);
+  const mapperRef = useRef<LiveRoomMapper | null>(null);
   const featuresRef = useRef<VisualFeature[]>([]);
+  const columnsRef = useRef<WallColumnSample[]>([]);
+  const detectionsRef = useRef<DetectedSemanticObject[]>([]);
   const lastCvAtRef = useRef<number>(0);
+  const lastAiAtRef = useRef<number>(0);
   const gyroActiveRef = useRef<boolean>(false);
+  const showAiLayersRef = useRef<boolean>(showAiLayers);
+  const cameraHeightCmRef = useRef<number>(cameraHeightCm);
+  const ceilingHeightRef = useRef<number>(ceilingHeightMm);
   const poseRef = useRef<{ yawDeg: number; pitchDownDeg: number; betaDeg: number }>({
     yawDeg: 0,
     pitchDownDeg: 28,
     betaDeg: 62,
   });
-  const visitedYawRef = useRef<number[]>([]);
-  const cornersRef = useRef<CapturedCorner[]>([]);
-  const ceilingHeightRef = useRef<number>(ceilingHeightMm);
-  const cameraHeightCmRef = useRef<number>(cameraHeightCm);
-  const manualDistMRef = useRef<number>(manualDistanceM);
-  const useManualDistRef = useRef<boolean>(useManualDist);
-  const ceilingCalibratedRef = useRef<boolean>(ceilingCalibrated);
   const dragRef = useRef<{ active: boolean; x: number; y: number } | null>(null);
 
-  useEffect(() => {
-    cornersRef.current = corners;
-  }, [corners]);
+  showAiLayersRef.current = showAiLayers;
+  cameraHeightCmRef.current = cameraHeightCm;
+  ceilingHeightRef.current = ceilingHeightMm;
 
-  useEffect(() => {
-    ceilingHeightRef.current = ceilingHeightMm;
-  }, [ceilingHeightMm]);
-
-  useEffect(() => {
-    cameraHeightCmRef.current = cameraHeightCm;
-  }, [cameraHeightCm]);
-
-  useEffect(() => {
-    manualDistMRef.current = manualDistanceM;
-  }, [manualDistanceM]);
-
-  useEffect(() => {
-    useManualDistRef.current = useManualDist;
-  }, [useManualDist]);
-
-  useEffect(() => {
-    ceilingCalibratedRef.current = ceilingCalibrated;
-  }, [ceilingCalibrated]);
-
-  // Cargar espacios grabados desde IndexedDB
+  // Cargar espacios mapeados guardados en IndexedDB
   useEffect(() => {
     let mounted = true;
     listRecordedCaptures().then((rows) => {
@@ -177,22 +192,7 @@ export function RoomRecorderStudio({
     [savedCaptures, activeSavedId]
   );
 
-  // URL del video guardado seleccionado
-  useEffect(() => {
-    if (!activeSaved?.videoBlob) {
-      setActiveSavedVideoUrl(null);
-      return;
-    }
-    const url = URL.createObjectURL(activeSaved.videoBlob);
-    setActiveSavedVideoUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [activeSaved?.id, activeSaved?.videoBlob]);
-
-  const stopMediaResources = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
+  const stopCamera = useCallback(() => {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -202,16 +202,16 @@ export function RoomRecorderStudio({
     }
   }, []);
 
-  // Limpiar cámara y URLs al desmontar
+  // Limpiar cámara y detector IA al desmontar
   useEffect(() => {
     return () => {
-      stopMediaResources();
-      if (uploadedVideoUrl) URL.revokeObjectURL(uploadedVideoUrl);
+      stopCamera();
+      detectorRef.current?.dispose();
+      detectorRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [stopCamera]);
 
-  // Bloquear scroll del body mientras el escáner está en pantalla completa
+  // Bloquear scroll del documento mientras el mapeo o calibración está abierto
   useEffect(() => {
     if (mode === 'idle') return;
     const prevOverflow = document.body.style.overflow;
@@ -221,7 +221,7 @@ export function RoomRecorderStudio({
     };
   }, [mode]);
 
-  // Escuchar giroscopio del dispositivo mientras graba en vivo
+  // Escuchar giroscopio mientras mapeamos en vivo
   useEffect(() => {
     if (mode !== 'live') return;
     let receivedAny = false;
@@ -245,7 +245,6 @@ export function RoomRecorderStudio({
       if (!receivedAny) {
         gyroActiveRef.current = false;
         setGyroActive(false);
-        setUseManualDist(true);
       }
     }, 1200);
     return () => {
@@ -254,29 +253,30 @@ export function RoomRecorderStudio({
     };
   }, [mode]);
 
-  const computeCurrentDistanceMm = useCallback((): number => {
-    if (useManualDistRef.current || !gyroActiveRef.current) {
-      return Math.round(Math.max(500, Math.min(12000, manualDistMRef.current * 1000)));
-    }
-    return estimateFloorDistanceMm(
-      cameraHeightCmRef.current * 10,
-      Math.max(6, Math.min(82, poseRef.current.pitchDownDeg))
-    );
-  }, []);
-
-  // Bucle 60fps: tracker visual de puntos + flujo óptico + wireframe 3D proyectado
+  // Bucle principal 60fps: análisis piso-pared + detección IA + overlay semántico en vivo
   useEffect(() => {
-    if (mode === 'idle') return;
+    if (mode !== 'live') return;
     const canvas = overlayCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    if (!trackerRef.current) {
-      trackerRef.current = new VisualRoomTracker();
-    }
+    if (!trackerRef.current) trackerRef.current = new VisualRoomTracker();
+    if (!mapperRef.current) mapperRef.current = new LiveRoomMapper();
+    if (!detectorRef.current) detectorRef.current = new SemanticFurnitureDetector();
+
     trackerRef.current.reset();
     featuresRef.current = [];
+    columnsRef.current = [];
+    detectionsRef.current = [];
+    lastCvAtRef.current = 0;
+    lastAiAtRef.current = 0;
+
+    // Inicializar Edge AI en segundo plano (dynamic import, nunca bloquea la cámara)
+    setAiStatus('loading');
+    detectorRef.current.init().then((st) => {
+      setAiStatus(st);
+    });
 
     const resizeCanvas = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -299,13 +299,30 @@ export function RoomRecorderStudio({
       const screenW = canvas.width / dpr;
       const screenH = canvas.height / dpr;
 
-      // Procesar visión por computador a ~18 Hz para mantener fluidez total
-      if (video && video.readyState >= 2 && trackerRef.current && now - lastCvAtRef.current >= 55) {
+      // 1) Inferencia IA muebles (EfficientDet-Lite0) ~5-6 Hz
+      if (
+        video &&
+        video.readyState >= 2 &&
+        detectorRef.current &&
+        detectorRef.current.getStatus() === 'ready' &&
+        now - lastAiAtRef.current >= 180
+      ) {
+        lastAiAtRef.current = now;
+        detectionsRef.current = detectorRef.current.detect(video, now);
+      }
+
+      // 2) Flujo óptico + análisis geométrico piso vs pared ~15 Hz
+      if (
+        video &&
+        video.readyState >= 2 &&
+        trackerRef.current &&
+        mapperRef.current &&
+        now - lastCvAtRef.current >= 66
+      ) {
         lastCvAtRef.current = now;
-        const { features, flow } = trackerRef.current.processFrame(video, 58);
+        const { features, flow } = trackerRef.current.processFrame(video, 44);
         featuresRef.current = features;
 
-        // Fusión de sensores: si no hay giroscopio, integrar rotación estimada desde flujo óptico
         if (!gyroActiveRef.current && flow.confidence > 0.08 && !dragRef.current?.active) {
           poseRef.current.yawDeg = normalizeDeg360(poseRef.current.yawDeg + flow.deltaYawDeg);
           poseRef.current.pitchDownDeg = Math.max(
@@ -314,16 +331,25 @@ export function RoomRecorderStudio({
           );
         }
 
-        // Registrar sector recorrido
-        const lastYaw = visitedYawRef.current[visitedYawRef.current.length - 1];
-        if (
-          lastYaw === undefined ||
-          Math.abs(normalizeDeg360(poseRef.current.yawDeg - lastYaw)) >= 6
-        ) {
-          visitedYawRef.current.push(Math.round(poseRef.current.yawDeg));
-          if (visitedYawRef.current.length > 240) {
-            visitedYawRef.current.shift();
-          }
+        const rgba = trackerRef.current.getLastRgba();
+        if (rgba) {
+          const cols = analyzeFloorWallProfile(
+            rgba,
+            trackerRef.current.width,
+            trackerRef.current.height,
+            detectionsRef.current,
+            cameraHeightCmRef.current * 10,
+            { yawDeg: poseRef.current.yawDeg, pitchDownDeg: poseRef.current.pitchDownDeg },
+            24
+          );
+          columnsRef.current = cols;
+          mapperRef.current.ingestFrame(
+            cols,
+            detectionsRef.current,
+            cameraHeightCmRef.current * 10,
+            { yawDeg: poseRef.current.yawDeg, pitchDownDeg: poseRef.current.pitchDownDeg },
+            now
+          );
         }
       }
 
@@ -331,256 +357,203 @@ export function RoomRecorderStudio({
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, screenW, screenH);
 
-      // 1) Puntos característicos estilo Measure 3D
-      const features = featuresRef.current;
-      const pulse = 0.85 + 0.15 * Math.sin(now * 0.006);
-      for (let i = 0; i < features.length; i++) {
-        const f = features[i];
-        const fx = f.nx * screenW;
-        const fy = f.ny * screenH;
-        const r = (1.6 + f.strength * 2.0) * pulse;
+      const layersOn = showAiLayersRef.current;
+      const cols = columnsRef.current;
+      const boxes = detectionsRef.current;
+      const mapper = mapperRef.current;
+
+      // 3) Capa semántica: PISO (esmeralda translúcido) + frontera PISO-PARED
+      if (layersOn && cols.length >= 2) {
         ctx.beginPath();
-        ctx.arc(fx, fy, r + 2.2, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(255, 255, 255, ${(0.08 + f.strength * 0.12).toFixed(3)})`;
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(fx, fy, r, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(255, 255, 255, ${(0.35 + f.strength * 0.45).toFixed(3)})`;
-        ctx.fill();
-      }
-
-      // 2) Pose y punto objetivo en el piso
-      const distMm = computeCurrentDistanceMm();
-      const yawDeg = poseRef.current.yawDeg;
-      const pitchDownDeg = poseRef.current.pitchDownDeg;
-      const aimPointMm = projectCornerPointMm(distMm, yawDeg);
-      const list = cornersRef.current;
-      const ceilingMm = ceilingHeightRef.current;
-      const pose: CameraPose = {
-        camXMm: 0,
-        camYMm: 0,
-        camZMm: cameraHeightCmRef.current * 10,
-        yawDeg,
-        pitchDownDeg,
-      };
-
-      const canCloseLoop =
-        list.length >= 3 &&
-        Math.hypot(aimPointMm.x - list[0].pointMm.x, aimPointMm.y - list[0].pointMm.y) <= 650;
-
-      // 3) Proyección 3D del plano sobre el video en tiempo real
-      const floorProj = list.map((c) =>
-        projectWorldPointToScreen({ x: c.pointMm.x, y: c.pointMm.y, z: 0 }, pose, screenW, screenH)
-      );
-      const ceilProj = list.map((c) =>
-        projectWorldPointToScreen(
-          { x: c.pointMm.x, y: c.pointMm.y, z: ceilingMm },
-          pose,
-          screenW,
-          screenH
-        )
-      );
-      const aimProj = projectWorldPointToScreen(
-        { x: aimPointMm.x, y: aimPointMm.y, z: 0 },
-        pose,
-        screenW,
-        screenH
-      );
-
-      // Relleno tenue del piso si ya hay >= 3 puntos visibles
-      if (list.length >= 3 && floorProj.every((p) => p.visible)) {
-        ctx.beginPath();
-        ctx.moveTo(floorProj[0].x, floorProj[0].y);
-        for (let i = 1; i < floorProj.length; i++) {
-          ctx.lineTo(floorProj[i].x, floorProj[i].y);
+        ctx.moveTo(0, screenH);
+        for (let i = 0; i < cols.length; i++) {
+          const c = cols[i];
+          ctx.lineTo(c.nx * screenW, c.boundaryNy * screenH);
         }
+        ctx.lineTo(screenW, screenH);
         ctx.closePath();
-        ctx.fillStyle = canCloseLoop ? 'rgba(34, 197, 94, 0.14)' : 'rgba(255, 255, 255, 0.08)';
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.14)';
         ctx.fill();
-      }
 
-      // Líneas verticales hasta el cielo
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.42)';
-      ctx.setLineDash([5, 5]);
-      for (let i = 0; i < list.length; i++) {
-        if (floorProj[i].visible && ceilProj[i].visible) {
-          ctx.beginPath();
-          ctx.moveTo(floorProj[i].x, floorProj[i].y);
-          ctx.lineTo(ceilProj[i].x, ceilProj[i].y);
-          ctx.stroke();
-        }
-      }
-      ctx.setLineDash([]);
-
-      // Perímetro del cielo (sutil)
-      ctx.lineWidth = 1.25;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
-      for (let i = 1; i < list.length; i++) {
-        if (ceilProj[i - 1].visible && ceilProj[i].visible) {
-          ctx.beginPath();
-          ctx.moveTo(ceilProj[i - 1].x, ceilProj[i - 1].y);
-          ctx.lineTo(ceilProj[i].x, ceilProj[i].y);
-          ctx.stroke();
-        }
-      }
-
-      // Aristas del piso confirmadas + etiquetas de metros
-      ctx.lineWidth = 2.6;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.94)';
-      ctx.font = '600 12px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-
-      for (let i = 1; i < list.length; i++) {
-        const pA = floorProj[i - 1];
-        const pB = floorProj[i];
-        if (!pA.visible || !pB.visible) continue;
-        ctx.beginPath();
-        ctx.moveTo(pA.x, pA.y);
-        ctx.lineTo(pB.x, pB.y);
-        ctx.stroke();
-
-        const segM =
-          Math.hypot(
-            list[i].pointMm.x - list[i - 1].pointMm.x,
-            list[i].pointMm.y - list[i - 1].pointMm.y
-          ) / 1000;
-        const mx = (pA.x + pB.x) / 2;
-        const my = (pA.y + pB.y) / 2;
-        const label = `${segM.toFixed(2)} m`;
-        const tw = ctx.measureText(label).width + 12;
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
-        ctx.beginPath();
-        ctx.roundRect(mx - tw / 2, my - 10, tw, 20, 10);
-        ctx.fill();
-        ctx.fillStyle = '#f8fafc';
-        ctx.fillText(label, mx, my);
-      }
-
-      // Línea elástica desde la última esquina hasta la mira actual (verde si cierra en P1)
-      if (list.length >= 1) {
-        const lastIdx = list.length - 1;
-        const pLast = floorProj[lastIdx];
-        const targetProj = canCloseLoop ? floorProj[0] : aimProj;
-        const targetPt = canCloseLoop ? list[0].pointMm : aimPointMm;
-        if (pLast.visible && targetProj.visible) {
-          ctx.save();
-          ctx.lineWidth = canCloseLoop ? 3 : 2;
-          ctx.strokeStyle = canCloseLoop ? '#22c55e' : 'rgba(255, 255, 255, 0.72)';
-          ctx.setLineDash([7, 6]);
-          ctx.beginPath();
-          ctx.moveTo(pLast.x, pLast.y);
-          ctx.lineTo(targetProj.x, targetProj.y);
-          ctx.stroke();
-          ctx.restore();
-
-          const liveSegM =
-            Math.hypot(
-              targetPt.x - list[lastIdx].pointMm.x,
-              targetPt.y - list[lastIdx].pointMm.y
-            ) / 1000;
-          const mx = (pLast.x + targetProj.x) / 2;
-          const my = (pLast.y + targetProj.y) / 2;
-          const label = `${liveSegM.toFixed(2)} m`;
-          const tw = ctx.measureText(label).width + 12;
-          ctx.fillStyle = canCloseLoop ? 'rgba(22, 163, 74, 0.92)' : 'rgba(0, 0, 0, 0.72)';
-          ctx.beginPath();
-          ctx.roundRect(mx - tw / 2, my - 10, tw, 20, 10);
-          ctx.fill();
-          ctx.fillStyle = '#ffffff';
-          ctx.fillText(label, mx, my);
-        }
-      }
-
-      // Puntos anclados P1..Pn
-      for (let i = 0; i < list.length; i++) {
-        const p = floorProj[i];
-        if (!p.visible) continue;
-        const isSnapP1 = i === 0 && canCloseLoop;
-        if (isSnapP1) {
-          ctx.beginPath();
-          ctx.arc(p.x, p.y, 16 + Math.sin(now * 0.01) * 3, 0, Math.PI * 2);
-          ctx.strokeStyle = 'rgba(34, 197, 94, 0.85)';
-          ctx.lineWidth = 2.5;
-          ctx.stroke();
-        }
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, isSnapP1 ? 8 : 6, 0, Math.PI * 2);
-        ctx.fillStyle = isSnapP1 ? '#22c55e' : '#ffffff';
-        ctx.fill();
+        // Línea de zócalo / pared detectada + rayos verticales de análisis
         ctx.lineWidth = 2;
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.65)';
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.9)';
+        ctx.beginPath();
+        let started = false;
+        for (let i = 0; i < cols.length; i++) {
+          const c = cols[i];
+          const x = c.nx * screenW;
+          const y = c.boundaryNy * screenH;
+          if (c.kind === 'wall') {
+            if (!started) {
+              ctx.moveTo(x, y);
+              started = true;
+            } else {
+              ctx.lineTo(x, y);
+            }
+          } else {
+            started = false;
+          }
+        }
         ctx.stroke();
 
-        ctx.fillStyle = '#ffffff';
-        ctx.font = '700 11px system-ui, sans-serif';
-        ctx.fillText(list[i].label, p.x, p.y - 16);
+        // Pequeños marcadores verticales cyan en cada columna clasificada como pared
+        ctx.lineWidth = 1.25;
+        for (let i = 0; i < cols.length; i++) {
+          const c = cols[i];
+          const x = c.nx * screenW;
+          const y = c.boundaryNy * screenH;
+          if (c.kind === 'wall') {
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+            ctx.beginPath();
+            ctx.moveTo(x, Math.max(0, y - 34));
+            ctx.lineTo(x, y);
+            ctx.stroke();
+
+            ctx.fillStyle = '#38bdf8';
+            ctx.beginPath();
+            ctx.arc(x, y, 2.5, 0, Math.PI * 2);
+            ctx.fill();
+          } else if (c.kind === 'furniture') {
+            ctx.fillStyle = 'rgba(245, 158, 11, 0.7)';
+            ctx.beginPath();
+            ctx.arc(x, y, 2.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
       }
 
-      // 4) Retícula central estilo Measure 3D
+      // 4) Puntos característicos suaves para feedback de tracking visual
+      if (layersOn) {
+        const feats = featuresRef.current;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+        for (let i = 0; i < feats.length; i++) {
+          const f = feats[i];
+          ctx.beginPath();
+          ctx.arc(f.nx * screenW, f.ny * screenH, 1.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // 5) Wireframe 3D proyectado del polígono de paredes construido automáticamente
+      if (mapper) {
+        const snap = mapper.buildSnapshot(50);
+        const poly = snap.autoPolygonWorld;
+        if (poly.length >= 3) {
+          const pose: CameraPose = {
+            camXMm: 0,
+            camYMm: 0,
+            camZMm: cameraHeightCmRef.current * 10,
+            yawDeg: poseRef.current.yawDeg,
+            pitchDownDeg: poseRef.current.pitchDownDeg,
+          };
+          const ceilMm = ceilingHeightRef.current;
+          const floorProj = poly.map((p) =>
+            projectWorldPointToScreen({ x: p.x, y: p.y, z: 0 }, pose, screenW, screenH)
+          );
+          const ceilProj = poly.map((p) =>
+            projectWorldPointToScreen({ x: p.x, y: p.y, z: ceilMm }, pose, screenW, screenH)
+          );
+
+          ctx.lineWidth = 2.4;
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+          ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+
+          for (let i = 0; i < poly.length; i++) {
+            const j = (i + 1) % poly.length;
+            const pA = floorProj[i];
+            const pB = floorProj[j];
+            if (pA.visible && pB.visible) {
+              ctx.beginPath();
+              ctx.moveTo(pA.x, pA.y);
+              ctx.lineTo(pB.x, pB.y);
+              ctx.stroke();
+
+              const segM =
+                Math.hypot(poly[j].x - poly[i].x, poly[j].y - poly[i].y) / 1000;
+              if (segM >= 0.4) {
+                const mx = (pA.x + pB.x) / 2;
+                const my = (pA.y + pB.y) / 2;
+                const label = `${segM.toFixed(2)} m`;
+                const tw = ctx.measureText(label).width + 12;
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+                ctx.beginPath();
+                ctx.fillRect(mx - tw / 2, my - 9, tw, 18);
+                ctx.fillStyle = '#f8fafc';
+                ctx.fillText(label, mx, my);
+              }
+            }
+            if (floorProj[i].visible && ceilProj[i].visible) {
+              ctx.save();
+              ctx.lineWidth = 1.25;
+              ctx.strokeStyle = 'rgba(56, 189, 248, 0.5)';
+              ctx.setLineDash([4, 4]);
+              ctx.beginPath();
+              ctx.moveTo(floorProj[i].x, floorProj[i].y);
+              ctx.lineTo(ceilProj[i].x, ceilProj[i].y);
+              ctx.stroke();
+              ctx.restore();
+            }
+          }
+        }
+      }
+
+      // 6) Capa semántica: MUEBLES (cajas ámbar estilo CAD + etiqueta "Excluido de muro")
+      if (layersOn && boxes.length > 0) {
+        ctx.font = '700 11px system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+
+        for (let i = 0; i < boxes.length; i++) {
+          const b = boxes[i];
+          const x = b.nx * screenW;
+          const y = b.ny * screenH;
+          const w = b.nw * screenW;
+          const h = b.nh * screenH;
+
+          ctx.fillStyle = 'rgba(245, 158, 11, 0.14)';
+          ctx.fillRect(x, y, w, h);
+          drawCornerBrackets(ctx, x, y, w, h, '#f59e0b');
+
+          const pct = Math.round(b.score * 100);
+          const tag = `MUEBLE · ${b.labelEs} ${pct}%`;
+          const tw = ctx.measureText(tag).width + 14;
+          const pillY = y >= 26 ? y - 22 : y + 6;
+          ctx.fillStyle = 'rgba(15, 15, 18, 0.88)';
+          ctx.fillRect(x, pillY, tw, 18);
+          ctx.fillStyle = '#fcd34d';
+          ctx.fillText(tag, x + 7, pillY + 9);
+        }
+      }
+
+      // 7) Retícula minimalista central
       const cx = screenW / 2;
       const cy = screenH / 2;
-      const retColor = canCloseLoop ? '#22c55e' : 'rgba(255, 255, 255, 0.92)';
-
-      ctx.strokeStyle = retColor;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(cx, cy, canCloseLoop ? 25 : 22, 0, Math.PI * 2);
-      ctx.stroke();
-
-      // Marcas finas en cruz
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.moveTo(cx - 30, cy);
-      ctx.lineTo(cx - 18, cy);
-      ctx.moveTo(cx + 18, cy);
-      ctx.lineTo(cx + 30, cy);
-      ctx.moveTo(cx, cy - 30);
-      ctx.lineTo(cx, cy - 18);
-      ctx.moveTo(cx, cy + 18);
-      ctx.lineTo(cx, cy + 30);
+      ctx.arc(cx, cy, 18, 0, Math.PI * 2);
       ctx.stroke();
-
-      // Punto central
-      ctx.beginPath();
-      ctx.arc(cx, cy, canCloseLoop ? 4 : 3, 0, Math.PI * 2);
-      ctx.fillStyle = retColor;
-      ctx.fill();
-
-      // Lectura de distancia debajo de la retícula
-      const readText = canCloseLoop
-        ? 'Cerrar en P1'
-        : `${(distMm / 1000).toFixed(2)} m · ${Math.round(yawDeg)}°`;
-      ctx.font = '600 12px ui-monospace, SFMono-Regular, Menlo, monospace';
-      const rw = ctx.measureText(readText).width + 16;
-      ctx.fillStyle = canCloseLoop ? 'rgba(22, 163, 74, 0.9)' : 'rgba(0, 0, 0, 0.65)';
-      ctx.beginPath();
-      ctx.roundRect(cx - rw / 2, cy + 32, rw, 22, 11);
-      ctx.fill();
       ctx.fillStyle = '#ffffff';
-      ctx.fillText(readText, cx, cy + 43);
+      ctx.beginPath();
+      ctx.arc(cx, cy, 2.2, 0, Math.PI * 2);
+      ctx.fill();
 
       ctx.restore();
     };
 
     rafId = window.requestAnimationFrame(renderFrame);
 
-    // Actualizar indicadores HUD en React solo a 4 Hz para cero lag
+    // Actualizar métricas HUD en React solo a 4 Hz (cero lag en renderLoop)
     const hudTimer = window.setInterval(() => {
-      const distMm = computeCurrentDistanceMm();
-      const yawDeg = poseRef.current.yawDeg;
-      const aimPt = projectCornerPointMm(distMm, yawDeg);
-      const prog = analyzeScanProgress(
-        visitedYawRef.current,
-        cornersRef.current,
-        aimPt,
-        ceilingCalibratedRef.current
-      );
-      setScanProgress(prog);
-      setHudDistMm(distMm);
-      setHudHeadingDeg(Math.round(yawDeg));
+      if (mapperRef.current) {
+        const snap = mapperRef.current.buildSnapshot(50);
+        setHudSnapshot(snap);
+        setManualCount(mapperRef.current.getManualCorners().length);
+      }
+      setHudHeadingDeg(Math.round(poseRef.current.yawDeg));
     }, 250);
 
     return () => {
@@ -588,37 +561,39 @@ export function RoomRecorderStudio({
       window.clearInterval(hudTimer);
       window.removeEventListener('resize', resizeCanvas);
     };
-  }, [mode, computeCurrentDistanceMm]);
+  }, [mode]);
 
   const captureThumbnail = (): string | undefined => {
     const vid = videoRef.current;
     if (!vid || vid.videoWidth === 0 || vid.videoHeight === 0) return undefined;
     try {
-      const canvas = document.createElement('canvas');
-      canvas.width = 240;
-      canvas.height = 135;
-      const ctx = canvas.getContext('2d');
+      const c = document.createElement('canvas');
+      c.width = 240;
+      c.height = 135;
+      const ctx = c.getContext('2d');
       if (!ctx) return undefined;
-      ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-      return canvas.toDataURL('image/jpeg', 0.65);
+      ctx.drawImage(vid, 0, 0, c.width, c.height);
+      return c.toDataURL('image/jpeg', 0.65);
     } catch {
       return undefined;
     }
   };
 
-  const resetScannerPose = () => {
+  const resetPoseAndMap = () => {
     poseRef.current = { yawDeg: 0, pitchDownDeg: 28, betaDeg: 62 };
-    visitedYawRef.current = [0];
-    setScanProgress(EMPTY_PROGRESS);
-    setCeilingCalibrated(false);
+    mapperRef.current?.reset();
+    detectionsRef.current = [];
+    columnsRef.current = [];
+    setHudSnapshot(EMPTY_SNAPSHOT);
+    setManualCount(0);
     setShowControls(false);
   };
 
-  const handleStartLiveRecording = async () => {
-    setStatusMsg('Activando cámara...');
+  const handleStartLiveMapping = async () => {
+    setStatusMsg('Activando cámara para mapeo en vivo...');
     await requestOrientationPermissionIfNeeded();
     if (!navigator.mediaDevices?.getUserMedia) {
-      setStatusMsg('Tu navegador no permite acceso a la cámara. Usa "Subir video".');
+      setStatusMsg('Tu navegador no permite acceso a la cámara. Usa medidas manuales o WebXR AR.');
       return;
     }
 
@@ -633,29 +608,9 @@ export function RoomRecorderStudio({
       });
 
       streamRef.current = stream;
-      chunksRef.current = [];
-      setCorners([]);
-      setElapsedSec(0);
       setSpaceName(`Espacio ${savedCaptures.length + 1}`);
-      resetScannerPose();
+      resetPoseAndMap();
       setMode('live');
-
-      const mimeType = pickSupportedVideoMimeType();
-      if (typeof MediaRecorder !== 'undefined') {
-        const recorder = mimeType
-          ? new MediaRecorder(stream, { mimeType })
-          : new MediaRecorder(stream);
-        recorder.ondataavailable = (ev) => {
-          if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
-        };
-        recorder.start(500);
-        recorderRef.current = recorder;
-      }
-
-      startTimeRef.current = Date.now();
-      timerRef.current = window.setInterval(() => {
-        setElapsedSec(Math.floor((Date.now() - startTimeRef.current) / 1000));
-      }, 250);
 
       requestAnimationFrame(() => {
         if (videoRef.current && streamRef.current) {
@@ -666,76 +621,102 @@ export function RoomRecorderStudio({
 
       setStatusMsg(null);
     } catch (err) {
-      stopMediaResources();
+      stopCamera();
       setMode('idle');
       const msg = err instanceof Error ? err.message : 'Permiso de cámara denegado.';
-      setStatusMsg(`No se pudo abrir la cámara: ${msg}. También puedes subir un video grabado.`);
+      setStatusMsg(`No se pudo abrir la cámara: ${msg}.`);
     }
   };
 
-  const handleUploadVideoFile = (file: File | null) => {
-    if (!file) return;
-    if (uploadedVideoUrl) URL.revokeObjectURL(uploadedVideoUrl);
-    const url = URL.createObjectURL(file);
-    setUploadedVideoUrl(url);
-    setUploadedFileBlob(file);
-    setUploadedMime(file.type || 'video/mp4');
-    setCorners([]);
-    setSpaceName(file.name.replace(/\.[^.]+$/, '') || `Espacio ${savedCaptures.length + 1}`);
-    setUseManualDist(true);
-    gyroActiveRef.current = false;
-    setGyroActive(false);
-    setIsPlayingUpload(false);
-    setUploadCurrentSec(0);
-    setUploadDurationSec(0);
-    resetScannerPose();
-    setMode('review_upload');
-    setStatusMsg(null);
-    if (fileInputRef.current) fileInputRef.current.value = '';
+  const handlePinManualCorner = () => {
+    if (!mapperRef.current) return;
+    const distMm = estimateFloorDistanceMm(
+      cameraHeightCmRef.current * 10,
+      Math.max(6, Math.min(82, poseRef.current.pitchDownDeg))
+    );
+    const heading = Math.round(poseRef.current.yawDeg);
+    const idx = mapperRef.current.getManualCorners().length + 1;
+    const corner: CapturedCorner = {
+      id: `pin-${Date.now()}-${idx}`,
+      label: `P${idx}`,
+      pointMm: projectCornerPointMm(distMm, heading),
+      distanceMm: distMm,
+      headingDeg: heading,
+      tiltDownDeg: Math.round(poseRef.current.pitchDownDeg),
+    };
+    mapperRef.current.addManualCorner(corner);
+    setManualCount(idx);
   };
 
-  const handleStopAndSave = useCallback(async () => {
-    let recordedBlob: Blob | undefined;
-    let finalMime = uploadedMime;
-    let finalDuration = elapsedSec;
+  const handleMeasureCeiling = () => {
+    const tiltUpDeg = gyroActiveRef.current ? Math.max(8, poseRef.current.betaDeg - 90) : 32;
+    const distMm = estimateFloorDistanceMm(
+      cameraHeightCmRef.current * 10,
+      Math.max(6, Math.min(82, poseRef.current.pitchDownDeg))
+    );
+    const estimated = estimateCeilingHeightMm(cameraHeightCmRef.current * 10, distMm, tiltUpDeg);
+    setCeilingHeightMm(estimated);
+  };
 
-    if (mode === 'live') {
-      const recorder = recorderRef.current;
-      if (recorder && recorder.state !== 'inactive') {
-        await new Promise<void>((resolve) => {
-          recorder.onstop = () => resolve();
-          try {
-            recorder.stop();
-          } catch {
-            resolve();
-          }
-        });
-      }
-      finalMime = recorder?.mimeType || 'video/webm';
-      if (chunksRef.current.length > 0) {
-        recordedBlob = new Blob(chunksRef.current, { type: finalMime });
-      }
-      finalDuration = Math.max(1, Math.floor((Date.now() - startTimeRef.current) / 1000));
-      stopMediaResources();
-      recorderRef.current = null;
-    } else if (mode === 'review_upload' && uploadedFileBlob) {
-      recordedBlob = uploadedFileBlob;
-      finalDuration = Math.round(videoRef.current?.duration || 0);
-    }
+  const handleOpenCalibration = () => {
+    if (!mapperRef.current) return;
+    const snap = mapperRef.current.buildSnapshot(50);
+    if (!snap.isReadyToBuild) return;
 
-    const builtVertices = buildRoomVerticesFromCaptures(cornersRef.current, 50);
-    const hasValidPolygon = builtVertices.length >= 3;
-    const areaM2 = hasValidPolygon ? computeFloorAreaM2(builtVertices) : 0;
+    const thumb = captureThumbnail();
+    stopCamera();
+
+    const a = snap.autoPolygonNormalized[0];
+    const b = snap.autoPolygonNormalized[1];
+    const estWall1M = Math.max(0.5, Math.hypot(b.x - a.x, b.y - a.y) / 1000);
+
+    setCalibSnapshot(snap);
+    setCalibThumb(thumb);
+    setCalibWall1M(estWall1M.toFixed(2));
+    setMode('calibrate');
+  };
+
+  const handleConfirmBuild3D = async () => {
+    if (!calibSnapshot) return;
+    const parsedM = Number(calibWall1M.replace(',', '.'));
+    const targetWallMm = Number.isFinite(parsedM) && parsedM >= 0.4 ? parsedM * 1000 : 0;
+
+    const scaled =
+      targetWallMm > 0
+        ? scaleVerticesByReferenceWall(calibSnapshot.autoPolygonNormalized, 0, targetWallMm)
+        : { vertices: calibSnapshot.autoPolygonNormalized, scaleFactor: 1 };
+
+    const areaM2 = computeFloorAreaM2(scaled.vertices);
+    const detectedModels = includeFurnitureIn3D
+      ? mappedFurnitureToCustomModels(
+          calibSnapshot.furniture,
+          scaled.vertices,
+          calibSnapshot.worldOffsetX,
+          calibSnapshot.worldOffsetY,
+          scaled.scaleFactor
+        )
+      : [];
 
     const entry: RecordedSpaceCapture = {
-      id: `cap-${Date.now()}`,
-      name: spaceName.trim() || 'Espacio grabado',
+      id: `map-${Date.now()}`,
+      name: spaceName.trim() || 'Espacio mapeado',
       createdAt: Date.now(),
-      durationSec: finalDuration,
-      mimeType: finalMime,
-      videoBlob: recordedBlob,
-      keyframes: cornersRef.current,
-      vertices: builtVertices,
+      durationSec: 0,
+      mimeType: 'application/json',
+      keyframes: calibThumb
+        ? [
+            {
+              id: `thumb-${Date.now()}`,
+              label: 'Vista',
+              pointMm: { x: 0, y: 0 },
+              distanceMm: 0,
+              headingDeg: 0,
+              tiltDownDeg: 0,
+              thumbnailDataUrl: calibThumb,
+            },
+          ]
+        : [],
+      vertices: scaled.vertices,
       ceilingHeightMm,
       areaM2,
     };
@@ -750,104 +731,20 @@ export function RoomRecorderStudio({
       setActiveSavedId(entry.id);
     }
 
-    if (uploadedVideoUrl) {
-      URL.revokeObjectURL(uploadedVideoUrl);
-      setUploadedVideoUrl(null);
-      setUploadedFileBlob(null);
-    }
+    setCalibSnapshot(null);
     setMode('idle');
 
-    if (hasValidPolygon) {
-      onApplyCapturedRoom({
-        name: entry.name,
-        vertices: entry.vertices,
-        ceilingHeightMm: entry.ceilingHeightMm,
-      });
-      setStatusMsg(
-        `Plano "${entry.name}" creado (${entry.areaM2} m², ${cornersRef.current.length} esquinas).`
-      );
-    } else {
-      setStatusMsg(
-        `Video "${entry.name}" guardado. Marca al menos 3 esquinas para construir el plano 3D.`
-      );
-    }
-  }, [
-    ceilingHeightMm,
-    elapsedSec,
-    mode,
-    onApplyCapturedRoom,
-    spaceName,
-    stopMediaResources,
-    uploadedFileBlob,
-    uploadedMime,
-    uploadedVideoUrl,
-  ]);
-
-  const handleMarkCorner = useCallback(() => {
-    const distMm = computeCurrentDistanceMm();
-    const heading = Math.round(poseRef.current.yawDeg);
-    const pointMm = projectCornerPointMm(distMm, heading);
-    const current = cornersRef.current;
-
-    // Si estamos cerca de P1 con >= 3 puntos, cerrar el polígono automáticamente
-    if (
-      current.length >= 3 &&
-      Math.hypot(pointMm.x - current[0].pointMm.x, pointMm.y - current[0].pointMm.y) <= 650
-    ) {
-      handleStopAndSave();
-      return;
-    }
-
-    const idx = current.length + 1;
-    const corner: CapturedCorner = {
-      id: `corner-${Date.now()}-${idx}`,
-      label: `P${idx}`,
-      pointMm,
-      distanceMm: distMm,
-      headingDeg: heading,
-      tiltDownDeg: Math.round(poseRef.current.pitchDownDeg),
-      thumbnailDataUrl: captureThumbnail(),
-    };
-    const next = [...current, corner];
-    cornersRef.current = next;
-    setCorners(next);
-
-    if (!gyroActiveRef.current) {
-      visitedYawRef.current.push(heading);
-    }
-  }, [computeCurrentDistanceMm, handleStopAndSave]);
-
-  const handleMeasureCeiling = () => {
-    const tiltUpDeg = gyroActiveRef.current
-      ? Math.max(8, poseRef.current.betaDeg - 90)
-      : 32;
-    const estimated = estimateCeilingHeightMm(
-      cameraHeightCmRef.current * 10,
-      computeCurrentDistanceMm(),
-      tiltUpDeg
-    );
-    setCeilingHeightMm(estimated);
-    setCeilingCalibrated(true);
+    onApplyCapturedRoom({
+      name: entry.name,
+      vertices: entry.vertices,
+      ceilingHeightMm: entry.ceilingHeightMm,
+      detectedModels,
+    });
   };
 
-  const handleCancelRecording = () => {
-    const recorder = recorderRef.current;
-    if (recorder && recorder.state !== 'inactive') {
-      try {
-        recorder.stop();
-      } catch {
-        // Ignorar
-      }
-    }
-    stopMediaResources();
-    recorderRef.current = null;
-    if (uploadedVideoUrl) {
-      URL.revokeObjectURL(uploadedVideoUrl);
-      setUploadedVideoUrl(null);
-      setUploadedFileBlob(null);
-    }
-    setCorners([]);
-    cornersRef.current = [];
+  const handleCancel = () => {
+    stopCamera();
+    setCalibSnapshot(null);
     setMode('idle');
     setStatusMsg(null);
   };
@@ -861,7 +758,7 @@ export function RoomRecorderStudio({
     }
   };
 
-  // Soporte táctil/mouse en la vista para apuntar manualmente (útil en PC o al revisar video)
+  // Soporte táctil/mouse para girar manualmente cuando no hay giroscopio (PC)
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     dragRef.current = { active: true, x: e.clientX, y: e.clientY };
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -884,91 +781,114 @@ export function RoomRecorderStudio({
     dragRef.current = null;
   };
 
-  // Atajo Espacio para marcar esquina rápido
-  useEffect(() => {
-    if (mode === 'idle') return;
-    const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.code === 'Space') {
-        e.preventDefault();
-        handleMarkCorner();
-      } else if (e.key === 'Escape') {
-        setShowControls(false);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [mode, handleMarkCorner]);
-
-  // Geometría del minimapa radar (top-right)
+  // Datos del radar 104x104 con muros + muebles ámbar + cono FOV
   const radarData = useMemo(() => {
-    const size = 76;
+    const size = 104;
     const cx = size / 2;
     const cy = size / 2;
-    const maxR = 26;
+    const maxR = 38;
+    const allPts = [
+      ...hudSnapshot.wallPointsWorld,
+      ...hudSnapshot.autoPolygonWorld,
+      ...hudSnapshot.furniture.map((f) => ({ x: f.xMm, y: f.yMm })),
+    ];
     const maxDistMm = Math.max(
-      3000,
-      ...corners.map((c) => Math.hypot(c.pointMm.x, c.pointMm.y)),
-      hudDistMm
+      3200,
+      ...allPts.map((p) => Math.hypot(p.x, p.y))
     );
     const scale = maxR / maxDistMm;
-    const pts = corners.map((c) => ({
-      x: cx + c.pointMm.x * scale,
-      y: cy + c.pointMm.y * scale,
+
+    const polyPts = hudSnapshot.autoPolygonWorld.map((p) => ({
+      x: cx + p.x * scale,
+      y: cy + p.y * scale,
     }));
-    const fovRad1 = ((hudHeadingDeg - 28) * Math.PI) / 180;
-    const fovRad2 = ((hudHeadingDeg + 28) * Math.PI) / 180;
-    const wedge = `M ${cx} ${cy} L ${cx + Math.cos(fovRad1) * 28} ${
-      cy + Math.sin(fovRad1) * 28
-    } A 28 28 0 0 1 ${cx + Math.cos(fovRad2) * 28} ${cy + Math.sin(fovRad2) * 28} Z`;
+    const rawDots = hudSnapshot.wallPointsWorld.map((p) => ({
+      x: cx + p.x * scale,
+      y: cy + p.y * scale,
+    }));
+    const furnDots = hudSnapshot.furniture.map((f) => ({
+      x: cx + f.xMm * scale,
+      y: cy + f.yMm * scale,
+    }));
 
-    return { size, cx, cy, pts, wedge };
-  }, [corners, hudDistMm, hudHeadingDeg]);
+    const a1 = ((hudHeadingDeg - 28) * Math.PI) / 180;
+    const a2 = ((hudHeadingDeg + 28) * Math.PI) / 180;
+    const wedge = `M ${cx} ${cy} L ${cx + Math.cos(a1) * 40} ${
+      cy + Math.sin(a1) * 40
+    } A 40 40 0 0 1 ${cx + Math.cos(a2) * 40} ${cy + Math.sin(a2) * 40} Z`;
 
-  const toggleUploadPlay = () => {
-    const vid = videoRef.current;
-    if (!vid) return;
-    if (vid.paused) {
-      vid.play().catch(() => {});
-      setIsPlayingUpload(true);
-    } else {
-      vid.pause();
-      setIsPlayingUpload(false);
-    }
-  };
+    return { size, cx, cy, polyPts, rawDots, furnDots, wedge };
+  }, [hudSnapshot, hudHeadingDeg]);
+
+  const aiBadgeText =
+    aiStatus === 'ready'
+      ? 'IA: Paredes + Muebles'
+      : aiStatus === 'loading'
+        ? 'Cargando IA...'
+        : 'Modo Geométrico';
+
+  const calibPreviewData = useMemo(() => {
+    if (!calibSnapshot || calibSnapshot.autoPolygonNormalized.length < 3) return null;
+    const pts = calibSnapshot.autoPolygonNormalized;
+    const xs = pts.map((p) => p.x);
+    const ys = pts.map((p) => p.y);
+    const minX = Math.min(...xs);
+    const minY = Math.min(...ys);
+    const maxX = Math.max(...xs);
+    const maxY = Math.max(...ys);
+    const w = Math.max(500, maxX - minX);
+    const h = Math.max(500, maxY - minY);
+    const pad = Math.max(400, Math.max(w, h) * 0.16);
+    const furn = calibSnapshot.furniture.map((f) => ({
+      x: f.xMm - calibSnapshot.worldOffsetX,
+      y: f.yMm - calibSnapshot.worldOffsetY,
+      label: f.labelEs,
+    }));
+    return {
+      vb: `${minX - pad} ${minY - pad} ${w + pad * 2} ${h + pad * 2}`,
+      pts,
+      furn,
+      strokeW: Math.max(35, Math.max(w, h) * 0.018),
+      dotR: Math.max(70, Math.max(w, h) * 0.03),
+    };
+  }, [calibSnapshot]);
+
+  const presetFurnitureCount = useMemo(
+    () => (calibSnapshot ? calibSnapshot.furniture.filter((f) => f.suggestedPreset).length : 0),
+    [calibSnapshot]
+  );
 
   return (
     <div className="recorder-hero">
-      {mode === 'idle' ? (
+      {mode === 'idle' && (
         <div className="card scanner-idle-card">
           <div className="card-header">
-            <Video size={20} />
+            <ScanLine size={20} />
             <div>
-              <h2 className="panel-title">Escáner de espacio 3D</h2>
+              <h2 className="panel-title">Mapeo 3D en vivo</h2>
               <span className="muted-text">
-                Cámara en pantalla completa estilo Measure: detecta puntos, arma el plano en vivo y
-                marca lo que falta recorrer.
+                Analiza la cámara en tiempo real, separa <strong>Piso</strong>,{' '}
+                <strong>Paredes</strong> y <strong>Muebles</strong> y construye el plano
+                automáticamente al girar.
               </span>
             </div>
+          </div>
+
+          <div className="semantic-legend">
+            <span className="legend-chip floor">Piso</span>
+            <span className="legend-chip wall">Paredes</span>
+            <span className="legend-chip furniture">Muebles (IA)</span>
           </div>
 
           <button
             type="button"
             className="btn-scanner-start full-width"
-            onClick={handleStartLiveRecording}
+            onClick={handleStartLiveMapping}
           >
-            <span className="rec-dot-dark" /> Grabar espacio en pantalla completa
+            <ScanLine size={17} /> Iniciar mapeo en vivo
           </button>
 
           <div className="grid-2">
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <Upload size={15} /> Subir video
-            </button>
             <button
               type="button"
               className="btn-secondary"
@@ -976,30 +896,35 @@ export function RoomRecorderStudio({
               disabled={!xrSupported}
               title={xrSupported ? 'Escaneo ARCore WebXR' : 'Requiere Android con ARCore'}
             >
-              <Camera size={15} /> {xrSupported ? 'WebXR AR' : 'AR (Android)'}
+              <Camera size={15} /> {xrSupported ? 'WebXR ARCore' : 'ARCore (Android)'}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={handleOpenCalibration}
+              disabled={!hudSnapshot.isReadyToBuild}
+              style={{ opacity: hudSnapshot.isReadyToBuild ? 1 : 0.45 }}
+            >
+              <MapIcon size={15} /> Ver último mapa
             </button>
           </div>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="video/*"
-            hidden
-            onChange={(e) => handleUploadVideoFile(e.target.files?.[0] ?? null)}
-          />
+
+          <p className="muted-text">
+            Tip: sin LiDAR/ARCore, la escala exacta se ajusta al final ingresando el largo de{' '}
+            <strong>1 solo muro</strong>.
+          </p>
           {statusMsg && <p className="scanner-status-note">{statusMsg}</p>}
         </div>
-      ) : (
-        <div className="measure-fullscreen-overlay" role="dialog" aria-label="Escáner 3D en vivo">
+      )}
+
+      {mode === 'live' && (
+        <div className="measure-fullscreen-overlay" role="dialog" aria-label="Mapeo 3D en vivo">
           <video
             ref={videoRef}
             className="measure-fullscreen-video"
-            src={mode === 'review_upload' ? uploadedVideoUrl ?? undefined : undefined}
             playsInline
-            muted={mode === 'live'}
-            autoPlay={mode === 'live'}
-            onLoadedMetadata={(e) => setUploadDurationSec(e.currentTarget.duration || 0)}
-            onTimeUpdate={(e) => setUploadCurrentSec(e.currentTarget.currentTime || 0)}
-            onEnded={() => setIsPlayingUpload(false)}
+            muted
+            autoPlay
           />
 
           <canvas
@@ -1011,94 +936,92 @@ export function RoomRecorderStudio({
             onPointerCancel={handlePointerUp}
           />
 
-          {/* Barra superior mínima flotante */}
+          {/* Barra superior con estado IA, métricas y radar 104×104 */}
           <div className="measure-top-bar">
             <div className="measure-top-left">
               <div className="measure-pill-row">
-                {mode === 'live' ? (
-                  <span className="measure-rec-pill">
-                    <span className="measure-rec-dot" /> REC {formatDurationMMSS(elapsedSec)}
-                  </span>
-                ) : (
-                  <span className="measure-pill">VIDEO</span>
-                )}
-                <span className="measure-pill mono">{scanProgress.coveragePct}% 360°</span>
-                <span className="measure-pill mono">{corners.length} pts</span>
+                <span className={`ai-status-pill ${aiStatus}`}>{aiBadgeText}</span>
+                <span className="measure-pill mono">{hudSnapshot.coveragePct}% 360°</span>
+                <span className="measure-pill mono">
+                  {hudSnapshot.autoPolygonNormalized.length} muros · {hudSnapshot.furniture.length}{' '}
+                  muebles
+                </span>
               </div>
-              <div className="measure-hint-pill">{scanProgress.missingHint}</div>
+              <div className="measure-hint-pill">{hudSnapshot.statusHint}</div>
+              <div className="semantic-legend compact">
+                <span className="legend-chip floor">Piso</span>
+                <span className="legend-chip wall">Pared</span>
+                <span className="legend-chip furniture">Mueble</span>
+              </div>
             </div>
 
             <div className="measure-top-right">
-              {/* Radar minimapa 360° */}
               <svg
-                className="measure-radar"
+                className="measure-radar large"
                 viewBox={`0 0 ${radarData.size} ${radarData.size}`}
-                aria-label="Cobertura 360 grados"
+                aria-label="Radar de paredes y muebles 360 grados"
               >
                 <circle
                   cx={radarData.cx}
                   cy={radarData.cy}
-                  r={33}
-                  fill="rgba(0,0,0,0.68)"
+                  r={45}
+                  fill="rgba(0,0,0,0.72)"
                   stroke="rgba(255,255,255,0.16)"
                   strokeWidth={1}
                 />
-                {/* Anillo de 12 sectores de cobertura */}
-                {scanProgress.coveredSectors.map((covered, idx) => {
+                {hudSnapshot.coveredSectors.map((covered, idx) => {
                   const a1 = ((idx * 30 - 14) * Math.PI) / 180;
                   const a2 = ((idx * 30 + 14) * Math.PI) / 180;
-                  const r = 34;
-                  const x1 = radarData.cx + Math.cos(a1) * r;
-                  const y1 = radarData.cy + Math.sin(a1) * r;
-                  const x2 = radarData.cx + Math.cos(a2) * r;
-                  const y2 = radarData.cy + Math.sin(a2) * r;
+                  const r = 47;
                   return (
                     <path
                       key={idx}
-                      d={`M ${x1} ${y1} A ${r} ${r} 0 0 1 ${x2} ${y2}`}
+                      d={`M ${radarData.cx + Math.cos(a1) * r} ${
+                        radarData.cy + Math.sin(a1) * r
+                      } A ${r} ${r} 0 0 1 ${radarData.cx + Math.cos(a2) * r} ${
+                        radarData.cy + Math.sin(a2) * r
+                      }`}
                       fill="none"
-                      stroke={covered ? '#22c55e' : 'rgba(255,255,255,0.18)'}
+                      stroke={covered ? '#22c55e' : 'rgba(255,255,255,0.16)'}
                       strokeWidth={3}
                       strokeLinecap="round"
                     />
                   );
                 })}
-                {/* Cono FOV de la cámara */}
-                <path d={radarData.wedge} fill="rgba(255,255,255,0.16)" />
-                {/* Polígono marcado en vivo */}
-                {radarData.pts.length >= 2 && (
-                  <polyline
-                    points={radarData.pts.map((p) => `${p.x},${p.y}`).join(' ')}
-                    fill="none"
+                <path d={radarData.wedge} fill="rgba(255,255,255,0.14)" />
+                {/* Muestras individuales de pared */}
+                {radarData.rawDots.map((d, i) => (
+                  <circle key={`w-${i}`} cx={d.x} cy={d.y} r={1.3} fill="rgba(56,189,248,0.65)" />
+                ))}
+                {/* Polígono automático de paredes */}
+                {radarData.polyPts.length >= 3 && (
+                  <polygon
+                    points={radarData.polyPts.map((p) => `${p.x},${p.y}`).join(' ')}
+                    fill="rgba(16, 185, 129, 0.16)"
                     stroke="#ffffff"
-                    strokeWidth={1.6}
+                    strokeWidth={1.8}
                     strokeLinejoin="round"
                   />
                 )}
-                {radarData.pts.map((p, i) => (
-                  <circle
-                    key={i}
-                    cx={p.x}
-                    cy={p.y}
-                    r={2.5}
-                    fill={i === 0 && scanProgress.canCloseLoop ? '#22c55e' : '#ffffff'}
-                  />
+                {/* Muebles detectados en ámbar */}
+                {radarData.furnDots.map((f, i) => (
+                  <circle key={`f-${i}`} cx={f.x} cy={f.y} r={3.1} fill="#f59e0b" />
                 ))}
-                <circle cx={radarData.cx} cy={radarData.cy} r={2} fill="#ffffff" />
+                <circle cx={radarData.cx} cy={radarData.cy} r={2.2} fill="#ffffff" />
               </svg>
 
               <button
                 type="button"
                 className="measure-icon-btn"
-                onClick={handleCancelRecording}
-                aria-label="Cerrar escáner"
+                onClick={handleCancel}
+                aria-label="Cerrar mapeo"
               >
                 <X size={20} />
               </button>
             </div>
           </div>
 
-          {/* Dock inferior flotante */}
+          {/* Dock inferior minimalista */}
           <div className="measure-bottom-dock">
             {showControls && (
               <div className="measure-controls-popover">
@@ -1108,43 +1031,12 @@ export function RoomRecorderStudio({
                     type="text"
                     value={spaceName}
                     onChange={(e) => setSpaceName(e.target.value)}
-                    placeholder="Ej: Cocina"
+                    placeholder="Ej: Living"
                   />
                 </label>
-                <div className="grid-3">
+                <div className="grid-2">
                   <label className="field">
-                    <span>Dist. (m)</span>
-                    <input
-                      type="number"
-                      min={0.5}
-                      max={12}
-                      step={0.1}
-                      value={
-                        useManualDist || !gyroActive
-                          ? manualDistanceM
-                          : Number((hudDistMm / 1000).toFixed(2))
-                      }
-                      onChange={(e) => {
-                        setUseManualDist(true);
-                        setManualDistanceM(Math.max(0.5, Number(e.target.value) || 2.5));
-                      }}
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Ángulo (°)</span>
-                    <input
-                      type="number"
-                      step={15}
-                      value={hudHeadingDeg}
-                      onChange={(e) => {
-                        gyroActiveRef.current = false;
-                        setGyroActive(false);
-                        poseRef.current.yawDeg = normalizeDeg360(Number(e.target.value) || 0);
-                      }}
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Cámara (cm)</span>
+                    <span>Altura cámara (cm)</span>
                     <input
                       type="number"
                       min={60}
@@ -1156,51 +1048,38 @@ export function RoomRecorderStudio({
                       }
                     />
                   </label>
+                  <button
+                    type="button"
+                    className="measure-popover-btn"
+                    style={{ alignSelf: 'end', height: '38px' }}
+                    onClick={handleMeasureCeiling}
+                  >
+                    Cielo: {(ceilingHeightMm / 1000).toFixed(2)} m
+                  </button>
                 </div>
                 <div className="grid-2">
                   <button
                     type="button"
                     className="measure-popover-btn"
-                    onClick={handleMeasureCeiling}
+                    onClick={() => setShowAiLayers((v) => !v)}
                   >
-                    Cielo: {(ceilingHeightMm / 1000).toFixed(2)} m
+                    {showAiLayers ? <Eye size={13} /> : <EyeOff size={13} />} Capas IA:{' '}
+                    {showAiLayers ? 'ON' : 'OFF'}
                   </button>
                   <button
                     type="button"
                     className="measure-popover-btn"
-                    onClick={() => setUseManualDist((v) => !v)}
+                    onClick={() => setIncludeFurnitureIn3D((v) => !v)}
                   >
-                    Dist.: {useManualDist || !gyroActive ? 'Manual' : 'Giroscopio'}
+                    Muebles IA al 3D: {includeFurnitureIn3D ? 'Sí' : 'No'}
                   </button>
                 </div>
-              </div>
-            )}
-
-            {mode === 'review_upload' && (
-              <div className="measure-video-scrubber">
-                <button
-                  type="button"
-                  className="measure-scrub-btn"
-                  onClick={toggleUploadPlay}
-                  aria-label={isPlayingUpload ? 'Pausar' : 'Reproducir'}
-                >
-                  {isPlayingUpload ? <Pause size={16} /> : <Play size={16} />}
-                </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={Math.max(0.1, uploadDurationSec)}
-                  step={0.05}
-                  value={uploadCurrentSec}
-                  onChange={(e) => {
-                    const t = Number(e.target.value);
-                    if (videoRef.current) videoRef.current.currentTime = t;
-                    setUploadCurrentSec(t);
-                  }}
-                />
-                <span className="mono measure-scrub-time">
-                  {formatDurationMMSS(uploadCurrentSec)}
-                </span>
+                {!gyroActive && (
+                  <p className="muted-text">
+                    Sin giroscopio: arrastra sobre la pantalla para simular giro o usa flujo óptico
+                    de la cámara.
+                  </p>
+                )}
               </div>
             )}
 
@@ -1209,56 +1088,170 @@ export function RoomRecorderStudio({
                 type="button"
                 className={`measure-round-btn ${showControls ? 'active' : ''}`}
                 onClick={() => setShowControls((v) => !v)}
-                aria-label="Ajustes de medición"
+                aria-label="Ajustes del escáner"
               >
-                <Settings2 size={20} />
+                <Settings2 size={19} />
               </button>
 
               <button
                 type="button"
                 className="measure-round-btn"
-                onClick={() => {
-                  const next = cornersRef.current.slice(0, -1);
-                  cornersRef.current = next;
-                  setCorners(next);
-                }}
-                disabled={corners.length === 0}
-                aria-label="Deshacer último punto"
+                onClick={resetPoseAndMap}
+                title="Reiniciar mapa"
+                aria-label="Reiniciar mapa"
               >
-                <Undo2 size={20} />
+                <RotateCcw size={18} />
               </button>
 
               <button
                 type="button"
-                className={`measure-add-btn ${scanProgress.canCloseLoop ? 'snap-close' : ''}`}
-                onClick={handleMarkCorner}
-                aria-label={
-                  scanProgress.canCloseLoop ? 'Cerrar plano en P1' : `Marcar esquina P${corners.length + 1}`
-                }
+                className="measure-round-btn"
+                onClick={handlePinManualCorner}
+                title="Fijar esquina manual opcional"
+                aria-label="Fijar esquina manual"
               >
-                {scanProgress.canCloseLoop ? <Check size={30} /> : <Plus size={32} />}
+                <Plus size={20} />
               </button>
+
+              {manualCount > 0 && (
+                <button
+                  type="button"
+                  className="measure-round-btn"
+                  onClick={() => {
+                    mapperRef.current?.undoManualCorner();
+                    setManualCount(mapperRef.current?.getManualCorners().length ?? 0);
+                  }}
+                  aria-label="Deshacer esquina manual"
+                >
+                  <Undo2 size={18} />
+                </button>
+              )}
 
               <button
                 type="button"
-                className={`measure-finish-btn ${corners.length >= 3 ? 'ready' : ''}`}
-                onClick={handleStopAndSave}
+                className={`measure-finish-btn wide ${hudSnapshot.isReadyToBuild ? 'ready' : ''}`}
+                disabled={!hudSnapshot.isReadyToBuild}
+                onClick={handleOpenCalibration}
               >
-                {corners.length >= 3 ? 'Crear plano' : 'Guardar video'}
+                {hudSnapshot.isReadyToBuild ? 'Construir plano 3D' : 'Escaneando...'}
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Biblioteca de espacios grabados (IndexedDB) */}
+      {/* Modal rápido de calibración de escala (1 muro) */}
+      {mode === 'calibrate' && calibSnapshot && (
+        <div className="calib-backdrop" role="dialog" aria-label="Calibrar plano mapeado">
+          <div className="card calib-card">
+            <div className="card-header between">
+              <h3 className="panel-title">Confirmar plano mapeado</h3>
+              <button
+                type="button"
+                className="measure-icon-btn small"
+                onClick={handleCancel}
+                aria-label="Cancelar"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {calibPreviewData && (
+              <svg viewBox={calibPreviewData.vb} className="calib-preview-svg">
+                <polygon
+                  points={calibPreviewData.pts.map((p) => `${p.x},${p.y}`).join(' ')}
+                  fill="rgba(16, 185, 129, 0.16)"
+                  stroke="#38bdf8"
+                  strokeWidth={calibPreviewData.strokeW}
+                  strokeLinejoin="round"
+                />
+                {/* Muro 1 resaltado para calibración */}
+                <line
+                  x1={calibPreviewData.pts[0].x}
+                  y1={calibPreviewData.pts[0].y}
+                  x2={calibPreviewData.pts[1].x}
+                  y2={calibPreviewData.pts[1].y}
+                  stroke="#22c55e"
+                  strokeWidth={calibPreviewData.strokeW * 1.45}
+                  strokeLinecap="round"
+                />
+                {calibPreviewData.furn.map((f, i) => (
+                  <g key={i}>
+                    <circle
+                      cx={f.x}
+                      cy={f.y}
+                      r={calibPreviewData.dotR}
+                      fill="#f59e0b"
+                    />
+                  </g>
+                ))}
+              </svg>
+            )}
+
+            <label className="field">
+              <span>Nombre del espacio</span>
+              <input
+                type="text"
+                value={spaceName}
+                onChange={(e) => setSpaceName(e.target.value)}
+              />
+            </label>
+
+            <div className="grid-2">
+              <label className="field">
+                <span>Largo real Muro 1 verde (m)</span>
+                <input
+                  type="number"
+                  min={0.5}
+                  max={25}
+                  step={0.05}
+                  value={calibWall1M}
+                  onChange={(e) => setCalibWall1M(e.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>Altura cielo (m)</span>
+                <input
+                  type="number"
+                  min={1.8}
+                  max={5}
+                  step={0.05}
+                  value={(ceilingHeightMm / 1000).toFixed(2)}
+                  onChange={(e) =>
+                    setCeilingHeightMm(Math.round((Number(e.target.value) || 2.4) * 1000))
+                  }
+                />
+              </label>
+            </div>
+
+            {presetFurnitureCount > 0 && (
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={includeFurnitureIn3D}
+                  onChange={(e) => setIncludeFurnitureIn3D(e.target.checked)}
+                />
+                Agregar {presetFurnitureCount} mueble(s) detectado(s) por IA al 3D
+              </label>
+            )}
+
+            <div className="grid-2">
+              <button type="button" className="btn-secondary" onClick={handleStartLiveMapping}>
+                Re-escanear
+              </button>
+              <button type="button" className="btn-finish-green" onClick={handleConfirmBuild3D}>
+                Abrir plano en 3D
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Biblioteca de espacios mapeados guardados en IndexedDB */}
       {savedCaptures.length > 0 && mode === 'idle' && (
         <div className="card">
           <div className="card-header between">
-            <div className="card-header">
-              <Film size={16} />
-              <strong>Espacios grabados ({savedCaptures.length})</strong>
-            </div>
+            <strong>Espacios mapeados ({savedCaptures.length})</strong>
           </div>
 
           <div className="saved-captures-list">
@@ -1273,7 +1266,7 @@ export function RoomRecorderStudio({
                   <div className="model-item-title">{cap.name}</div>
                   <div className="model-item-sub">
                     {cap.vertices.length >= 3 ? `${cap.areaM2} m²` : 'Sin plano'} ·{' '}
-                    {cap.keyframes.length} esquina(s) · {formatDurationMMSS(cap.durationSec)}
+                    {cap.vertices.length} muros
                   </div>
                 </div>
                 <CheckCircle2
@@ -1285,74 +1278,29 @@ export function RoomRecorderStudio({
           </div>
 
           {activeSaved && (
-            <>
-              {activeSavedVideoUrl && (
-                <video
-                  src={activeSavedVideoUrl}
-                  controls
-                  playsInline
-                  className="saved-video-player"
-                />
-              )}
-
-              {activeSaved.keyframes.length > 0 && (
-                <div className="keyframe-strip">
-                  {activeSaved.keyframes.map((kf) => (
-                    <div key={kf.id} className="keyframe-card">
-                      {kf.thumbnailDataUrl ? (
-                        <img src={kf.thumbnailDataUrl} alt={kf.label} className="keyframe-thumb" />
-                      ) : (
-                        <div className="keyframe-thumb placeholder">{kf.label}</div>
-                      )}
-                      <div className="keyframe-meta">
-                        <strong>{kf.label}</strong>
-                        <span className="mono">{(kf.distanceMm / 1000).toFixed(2)}m</span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div className="grid-3">
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={activeSaved.vertices.length < 3}
-                  onClick={() =>
-                    onApplyCapturedRoom({
-                      name: activeSaved.name,
-                      vertices: activeSaved.vertices,
-                      ceilingHeightMm: activeSaved.ceilingHeightMm,
-                    })
-                  }
-                >
-                  Cargar al 3D
-                </button>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={!activeSaved.videoBlob}
-                  onClick={() => {
-                    if (!activeSaved.videoBlob) return;
-                    const ext = activeSaved.mimeType.includes('mp4') ? 'mp4' : 'webm';
-                    downloadBlob(
-                      activeSaved.videoBlob,
-                      `${activeSaved.name.replace(/\s+/g, '_')}.${ext}`,
-                      activeSaved.mimeType
-                    );
-                  }}
-                >
-                  <Download size={14} /> Video
-                </button>
-                <button
-                  type="button"
-                  className="btn-secondary danger-outline"
-                  onClick={() => handleDeleteSaved(activeSaved.id)}
-                >
-                  <Trash2 size={14} /> Borrar
-                </button>
-              </div>
-            </>
+            <div className="grid-2">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={activeSaved.vertices.length < 3}
+                onClick={() =>
+                  onApplyCapturedRoom({
+                    name: activeSaved.name,
+                    vertices: activeSaved.vertices,
+                    ceilingHeightMm: activeSaved.ceilingHeightMm,
+                  })
+                }
+              >
+                Cargar al 3D
+              </button>
+              <button
+                type="button"
+                className="btn-secondary danger-outline"
+                onClick={() => handleDeleteSaved(activeSaved.id)}
+              >
+                <Trash2 size={14} /> Borrar
+              </button>
+            </div>
           )}
         </div>
       )}

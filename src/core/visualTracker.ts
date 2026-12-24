@@ -251,6 +251,7 @@ export class VisualRoomTracker {
   private ctx: CanvasRenderingContext2D | null = null;
   private prevGray: Uint8Array;
   private currGray: Uint8Array;
+  private lastRgba: Uint8ClampedArray | null = null;
   private hasPrev = false;
 
   constructor() {
@@ -267,6 +268,11 @@ export class VisualRoomTracker {
 
   reset(): void {
     this.hasPrev = false;
+    this.lastRgba = null;
+  }
+
+  getLastRgba(): Uint8ClampedArray | null {
+    return this.lastRgba;
   }
 
   processFrame(
@@ -282,6 +288,7 @@ export class VisualRoomTracker {
 
     this.ctx.drawImage(video, 0, 0, this.width, this.height);
     const img = this.ctx.getImageData(0, 0, this.width, this.height).data;
+    this.lastRgba = img;
     const total = this.width * this.height;
 
     for (let i = 0; i < total; i++) {

@@ -1677,6 +1677,141 @@ select {
   color: #ffffff;
 }
 
+.measure-finish-btn.wide {
+  min-width: 148px;
+}
+
+.measure-finish-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+/* ===== v0.5.0: Mapeo semántico en vivo (Piso / Paredes / Muebles IA) ===== */
+.semantic-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.semantic-legend.compact {
+  gap: 4px;
+}
+
+.legend-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  background: rgba(12, 12, 14, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.legend-chip::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.legend-chip.floor {
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.45);
+}
+.legend-chip.floor::before {
+  background: #10b981;
+}
+
+.legend-chip.wall {
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.45);
+}
+.legend-chip.wall::before {
+  background: #38bdf8;
+}
+
+.legend-chip.furniture {
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.48);
+}
+.legend-chip.furniture::before {
+  background: #f59e0b;
+}
+
+.ai-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  background: rgba(12, 12, 14, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #e4e4e7;
+}
+
+.ai-status-pill.ready {
+  border-color: rgba(16, 185, 129, 0.6);
+  color: #86efac;
+}
+
+.ai-status-pill.loading {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fcd34d;
+}
+
+.measure-radar.large {
+  width: 96px;
+  height: 96px;
+}
+
+.measure-icon-btn.small {
+  width: 32px;
+  height: 32px;
+}
+
+.calib-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 210;
+  background: rgba(0, 0, 0, 0.86);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.calib-card {
+  max-width: 440px;
+  width: 100%;
+  background: #111318;
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.calib-preview-svg {
+  width: 100%;
+  max-height: 210px;
+  border-radius: 10px;
+  background: #09090b;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.btn-finish-green {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: none;
+  background: #22c55e;
+  color: #ffffff;
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
 .steps-strip {
   display: flex;
   flex-wrap: wrap;

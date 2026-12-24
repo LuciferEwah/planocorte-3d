@@ -34,6 +34,13 @@ import {
   estimateOpticalFlowDelta,
   projectWorldPointToScreen,
 } from '../visualTracker';
+import { mapCocoClassToSemantic } from '../semanticDetector';
+import {
+  analyzeFloorWallProfile,
+  LiveRoomMapper,
+  mappedFurnitureToCustomModels,
+  scaleVerticesByReferenceWall,
+} from '../liveRoomMapper';
 import { analyzeModelPhysics } from '../physicsEngine';
 import {
   applyBatchedExplodeFactor,
@@ -879,5 +886,148 @@ describe('v0.4.1 batched WASM 3D engine (low draw calls, cutaway & ray-AABB pick
     );
     expect(pickBatchedPieceByRay(group, missRay, 0)).toBeNull();
     disposeObject3D(group);
+  });
+});
+
+describe('v0.5.0 live semantic mapper (Edge AI + floor-wall profiler + auto-polygon)', () => {
+  it('maps indoor COCO furniture classes to Spanish metadata and ignores non-furniture', () => {
+    const sofa = mapCocoClassToSemantic('couch');
+    expect(sofa?.labelEs).toBe('Sofá');
+    expect(sofa?.category).toBe('furniture');
+    expect(sofa?.suggestedPreset).not.toBeNull();
+
+    const fridge = mapCocoClassToSemantic('refrigerator');
+    expect(fridge?.labelEs).toBe('Refrigerador');
+    expect(fridge?.category).toBe('appliance');
+
+    expect(mapCocoClassToSemantic('person')).toBeNull();
+    expect(mapCocoClassToSemantic('car')).toBeNull();
+    expect(mapCocoClassToSemantic('dog')).toBeNull();
+  });
+
+  it('detects floor-vs-wall boundary and masks out columns covered by furniture boxes', () => {
+    const w = 160;
+    const h = 120;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    const horizonY = Math.floor(h * 0.62);
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        if (y >= horizonY) {
+          // Piso madera cálida
+          rgba[o] = 160;
+          rgba[o + 1] = 120;
+          rgba[o + 2] = 85;
+          rgba[o + 3] = 255;
+        } else {
+          // Pared blanca clara
+          rgba[o] = 235;
+          rgba[o + 1] = 238;
+          rgba[o + 2] = 242;
+          rgba[o + 3] = 255;
+        }
+      }
+    }
+
+    const furniture = [
+      {
+        id: 'f1',
+        rawClass: 'couch',
+        labelEs: 'Sofá',
+        category: 'furniture' as const,
+        score: 0.88,
+        nx: 0.35,
+        ny: 0.38,
+        nw: 0.3,
+        nh: 0.38,
+        suggestedPreset: 'rack_tv' as const,
+        approxSizeMm: { w: 1900, h: 820, d: 880 },
+      },
+    ];
+
+    const cols = analyzeFloorWallProfile(
+      rgba,
+      w,
+      h,
+      furniture,
+      1500,
+      { yawDeg: 0, pitchDownDeg: 28 },
+      20
+    );
+
+    expect(cols).toHaveLength(20);
+    const wallCols = cols.filter((c) => c.kind === 'wall');
+    const furnCols = cols.filter((c) => c.kind === 'furniture');
+    expect(wallCols.length).toBeGreaterThanOrEqual(10);
+    expect(furnCols.length).toBeGreaterThanOrEqual(4);
+    expect(furnCols[0].furnitureLabel).toBe('Sofá');
+    for (const wc of wallCols) {
+      expect(wc.boundaryNy).toBeGreaterThan(0.5);
+      expect(wc.boundaryNy).toBeLessThan(0.75);
+      expect(wc.distanceMm).toBeGreaterThan(700);
+    }
+  });
+
+  it('automatically builds a room polygon from 360° frames, clusters furniture & scales Wall 1', () => {
+    const mapper = new LiveRoomMapper();
+    const box = {
+      id: 'b1',
+      rawClass: 'dining table',
+      labelEs: 'Mesa',
+      category: 'furniture' as const,
+      score: 0.85,
+      nx: 0.4,
+      ny: 0.45,
+      nw: 0.22,
+      nh: 0.32,
+      suggestedPreset: 'escritorio' as const,
+      approxSizeMm: { w: 1400, h: 750, d: 800 },
+    };
+
+    for (let yaw = 0; yaw < 360; yaw += 15) {
+      const rad = (yaw * Math.PI) / 180;
+      const dist = 2400;
+      const sample = {
+        nx: 0.5,
+        boundaryNy: 0.62,
+        kind: 'wall' as const,
+        distanceMm: dist,
+        worldXMm: Math.round(Math.cos(rad) * dist),
+        worldYMm: Math.round(Math.sin(rad) * dist),
+        confidence: 0.9,
+      };
+      // La mesa aparece dos veces en el mismo sector (se confirma)
+      const frameFurn = yaw === 0 || yaw === 15 ? [box] : [];
+      mapper.ingestFrame([sample], frameFurn, 1500, { yawDeg: yaw, pitchDownDeg: 28 }, yaw * 100);
+    }
+
+    // Ruido de un solo frame que debe descartarse (< 2 observaciones)
+    const noise = { ...box, id: 'noise', labelEs: 'Silla', rawClass: 'chair', suggestedPreset: null };
+    mapper.ingestFrame([], [noise], 1500, { yawDeg: 180, pitchDownDeg: 28 }, 9999);
+
+    const snap = mapper.buildSnapshot(50);
+    expect(snap.isReadyToBuild).toBe(true);
+    expect(snap.autoPolygonNormalized.length).toBeGreaterThanOrEqual(3);
+    expect(snap.areaM2).toBeGreaterThan(5);
+    expect(snap.furniture).toHaveLength(1);
+    expect(snap.furniture[0].labelEs).toBe('Mesa');
+
+    const scaled = scaleVerticesByReferenceWall(snap.autoPolygonNormalized, 0, 4000);
+    const w0Len = Math.hypot(
+      scaled.vertices[1].x - scaled.vertices[0].x,
+      scaled.vertices[1].y - scaled.vertices[0].y
+    );
+    expect(w0Len).toBeCloseTo(4000, -2);
+
+    const models = mappedFurnitureToCustomModels(
+      snap.furniture,
+      scaled.vertices,
+      snap.worldOffsetX,
+      snap.worldOffsetY,
+      scaled.scaleFactor
+    );
+    expect(models).toHaveLength(1);
+    expect(models[0].name).toContain('Mesa');
   });
 });
