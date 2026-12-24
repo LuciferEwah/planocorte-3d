@@ -33,7 +33,6 @@ import com.google.ar.core.Trackable;
 import com.google.ar.core.TrackingState;
 import com.google.ar.core.exceptions.CameraNotAvailableException;
 import com.google.ar.core.exceptions.DeadlineExceededException;
-import com.google.ar.core.exceptions.NotYetAvailableException;
 import com.google.ar.core.exceptions.UnavailableException;
 import java.nio.FloatBuffer;
 import java.util.ArrayList;
@@ -564,7 +563,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
             }
             updateHudThrottled(wallSnaps.size(), anchorCount, hint);
 
-        } catch (CameraNotAvailableException | NotYetAvailableException | DeadlineExceededException ignored) {
+        } catch (CameraNotAvailableException | DeadlineExceededException ignored) {
             // Reintentar en el siguiente frame
         } catch (Throwable ignored) {
             // Evitar cierre inesperado en dispositivos ARCore gama media
