@@ -295,6 +295,137 @@ impl VoxelFusionEngine {
         added
     }
 
+    /// Lanza un rayo 3D (DDA en vóxeles de 10 cm) y devuelve el primer impacto contra un
+    /// vóxel CONFIRMADO (`count >= 2`) proyectado exactamente sobre la recta del rayo:
+    /// `Some((wx, wy, wz, dist_m))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn raycast_confirmed_voxel(
+        &self,
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        dx: f32,
+        dy: f32,
+        dz: f32,
+        min_dist: f32,
+        max_dist: f32,
+    ) -> Option<(f32, f32, f32, f32)> {
+        if !ox.is_finite()
+            || !oy.is_finite()
+            || !oz.is_finite()
+            || !dx.is_finite()
+            || !dy.is_finite()
+            || !dz.is_finite()
+            || max_dist <= min_dist
+            || self.voxels.is_empty()
+        {
+            return None;
+        }
+        let d_len = (dx * dx + dy * dy + dz * dz).sqrt();
+        if d_len < 1e-6 || !d_len.is_finite() {
+            return None;
+        }
+        let ndx = dx / d_len;
+        let ndy = dy / d_len;
+        let ndz = dz / d_len;
+        let t_start = min_dist.max(0.0);
+
+        let sx = ox + ndx * t_start;
+        let sy = oy + ndy * t_start;
+        let sz = oz + ndz * t_start;
+
+        let mut vx = (sx / VOXEL_SIZE_M).floor() as i32;
+        let mut vy = (sy / VOXEL_SIZE_M).floor() as i32;
+        let mut vz = (sz / VOXEL_SIZE_M).floor() as i32;
+
+        let init_axis = |start_coord: f32, v_idx: i32, dir: f32| -> (i32, f32, f32) {
+            if dir.abs() < 1e-6 {
+                (0, f32::INFINITY, f32::INFINITY)
+            } else if dir > 0.0 {
+                let next_b = ((v_idx + 1) as f32) * VOXEL_SIZE_M;
+                (1, t_start + (next_b - start_coord) / dir, VOXEL_SIZE_M / dir)
+            } else {
+                let next_b = (v_idx as f32) * VOXEL_SIZE_M;
+                (-1, t_start + (next_b - start_coord) / dir, -VOXEL_SIZE_M / dir)
+            }
+        };
+
+        let (step_x, mut t_max_x, t_delta_x) = init_axis(sx, vx, ndx);
+        let (step_y, mut t_max_y, t_delta_y) = init_axis(sy, vy, ndy);
+        let (step_z, mut t_max_z, t_delta_z) = init_axis(sz, vz, ndz);
+
+        let max_perp_sq = (VOXEL_SIZE_M * 0.75) * (VOXEL_SIZE_M * 0.75);
+        const NEIGHBORS: [(i32, i32, i32); 7] = [
+            (0, 0, 0),
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ];
+
+        let mut t_curr = t_start;
+        for _ in 0..400 {
+            if t_curr > max_dist {
+                break;
+            }
+            let mut best_t = f32::INFINITY;
+            for (nx, ny, nz) in NEIGHBORS {
+                if let Some(cell) = self.voxels.get(&(vx + nx, vy + ny, vz + nz)) {
+                    if cell.count < 2 {
+                        continue;
+                    }
+                    let rx = cell.mean_x - ox;
+                    let ry = cell.mean_y - oy;
+                    let rz = cell.mean_z - oz;
+                    let t_proj = rx * ndx + ry * ndy + rz * ndz;
+                    if t_proj < t_start || t_proj > max_dist {
+                        continue;
+                    }
+                    let px = rx - ndx * t_proj;
+                    let py = ry - ndy * t_proj;
+                    let pz = rz - ndz * t_proj;
+                    if px * px + py * py + pz * pz <= max_perp_sq && t_proj < best_t {
+                        best_t = t_proj;
+                    }
+                }
+            }
+            if best_t.is_finite() {
+                return Some((
+                    ox + ndx * best_t,
+                    oy + ndy * best_t,
+                    oz + ndz * best_t,
+                    best_t,
+                ));
+            }
+
+            if t_max_x <= t_max_y && t_max_x <= t_max_z {
+                if step_x == 0 {
+                    break;
+                }
+                t_curr = t_max_x;
+                t_max_x += t_delta_x;
+                vx += step_x;
+            } else if t_max_y <= t_max_z {
+                if step_y == 0 {
+                    break;
+                }
+                t_curr = t_max_y;
+                t_max_y += t_delta_y;
+                vy += step_y;
+            } else {
+                if step_z == 0 {
+                    break;
+                }
+                t_curr = t_max_z;
+                t_max_z += t_delta_z;
+                vz += step_z;
+            }
+        }
+        None
+    }
+
     pub fn confirmed_voxel_count(&self) -> usize {
         self.voxels.values().filter(|c| c.count >= 2).count()
     }
@@ -1023,6 +1154,53 @@ pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeGetPreview
     .unwrap_or(std::ptr::null_mut())
 }
 
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeRaycastVoxel(
+    env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    ox: jfloat,
+    oy: jfloat,
+    oz: jfloat,
+    dx: jfloat,
+    dy: jfloat,
+    dz: jfloat,
+) -> jfloatArray {
+    if handle <= 0 {
+        return std::ptr::null_mut();
+    }
+
+    catch_unwind(AssertUnwindSafe(|| {
+        let eng_arc = match get_engine(handle) {
+            Some(e) => e,
+            None => return std::ptr::null_mut(),
+        };
+        let hit = {
+            let engine = match eng_arc.lock() {
+                Ok(g) => g,
+                Err(_) => return std::ptr::null_mut(),
+            };
+            engine.raycast_confirmed_voxel(ox, oy, oz, dx, dy, dz, 0.30, 12.0)
+        };
+        match hit {
+            Some((hx, hy, hz, dist)) => match env.new_float_array(4) {
+                Ok(arr) => {
+                    let vals = [hx, hy, hz, dist];
+                    if env.set_float_array_region(&arr, 0, &vals).is_ok() {
+                        arr.into_raw()
+                    } else {
+                        std::ptr::null_mut()
+                    }
+                }
+                Err(_) => std::ptr::null_mut(),
+            },
+            None => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
 #[no_mangle]
 pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeFinalizeJson(
     mut env: JNIEnv,
@@ -1385,5 +1563,45 @@ mod tests {
         let (obj, truncated) = eng.export_culled_voxel_mesh_obj(OBJ_MAX_FACES, Some(0.0));
         assert!(!truncated, "200 m² OBJ no debe truncarse");
         assert!(obj.contains("v ") && obj.contains("f "));
+    }
+
+    #[test]
+    fn raycast_hits_confirmed_wall_and_ignores_single_hit_noise() {
+        let mut eng = VoxelFusionEngine::new();
+        // Ruido aislado de 1 solo impacto a 1.5 m -> debe ignorarse
+        let noise_key = VoxelFusionEngine::world_to_voxel(0.0, 1.5, -1.5);
+        eng.voxels.insert(
+            noise_key,
+            VoxelCell {
+                mean_x: 0.0,
+                mean_y: 1.5,
+                mean_z: -1.5,
+                count: 1,
+                last_frame: 1,
+            },
+        );
+        // Pared confirmada (count >= 2) a 3.0 m en -Z
+        let wall_key = VoxelFusionEngine::world_to_voxel(0.0, 1.5, -3.0);
+        eng.voxels.insert(
+            wall_key,
+            VoxelCell {
+                mean_x: 0.0,
+                mean_y: 1.5,
+                mean_z: -3.0,
+                count: 3,
+                last_frame: 2,
+            },
+        );
+
+        let hit = eng
+            .raycast_confirmed_voxel(0.0, 1.5, 0.0, 0.0, 0.0, -1.0, 0.30, 12.0)
+            .expect("debe impactar pared confirmada a 3.0 m");
+        assert!((hit.2 + 3.0).abs() < 0.12, "hz={}", hit.2);
+        assert!((hit.3 - 3.0).abs() < 0.12, "dist={}", hit.3);
+
+        // Rayo al vacío en +X no debe devolver impacto
+        assert!(eng
+            .raycast_confirmed_voxel(0.0, 1.5, 0.0, 1.0, 0.0, 0.0, 0.30, 12.0)
+            .is_none());
     }
 }

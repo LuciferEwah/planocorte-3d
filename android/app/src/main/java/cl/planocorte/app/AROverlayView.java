@@ -27,6 +27,7 @@ public class AROverlayView extends View {
         public float liveSegmentMeters = 0f;
         public boolean snapToP1 = false;
         public boolean hasHit = false;
+        public boolean highConfidence = false;
         public float hitDistMeters = 0f;
         public String hitSource = "";
     }
@@ -124,52 +125,46 @@ public class AROverlayView extends View {
             canvas.drawPath(tmpPath, planeStrokePaint);
         }
 
-        // 2) Segmentos entre esquinas ancladas P1..Pn
+        // 2) Etiquetas 2D de medidas (las líneas 3D se dibujan en OpenGL con cero lag)
         int count = s.anchorScreenPts.size();
         for (int i = 1; i < count; i++) {
             float[] a = s.anchorScreenPts.get(i - 1);
             float[] b = s.anchorScreenPts.get(i);
-            if (a[2] > 0.5f && b[2] > 0.5f) {
-                canvas.drawLine(a[0], a[1], b[0], b[1], wallLinePaint);
-                if (i - 1 < s.segmentMeters.size()) {
-                    float m = s.segmentMeters.get(i - 1);
-                    drawPill(canvas, (a[0] + b[0]) * 0.5f, (a[1] + b[1]) * 0.5f,
-                        String.format(Locale.US, "%.2f m", m), false, d);
-                }
+            if (a[2] > 0.5f && b[2] > 0.5f && i - 1 < s.segmentMeters.size()) {
+                float m = s.segmentMeters.get(i - 1);
+                drawPill(canvas, (a[0] + b[0]) * 0.5f, (a[1] + b[1]) * 0.5f,
+                    String.format(Locale.US, "%.2f m", m), false, d);
             }
         }
 
-        // 3) Línea elástica desde la última esquina hasta la mira actual
+        // 3) Medida elástica flotante desde la última esquina hasta la mira actual
         if (count >= 1 && s.aimScreenPt != null && s.aimScreenPt[2] > 0.5f) {
             float[] last = s.anchorScreenPts.get(count - 1);
             float[] target = s.snapToP1 ? s.anchorScreenPts.get(0) : s.aimScreenPt;
             if (last[2] > 0.5f && target[2] > 0.5f) {
-                canvas.drawLine(last[0], last[1], target[0], target[1],
-                    s.snapToP1 ? snapLinePaint : dashedLinePaint);
                 drawPill(canvas, (last[0] + target[0]) * 0.5f, (last[1] + target[1]) * 0.5f,
                     String.format(Locale.US, "%.2f m", s.liveSegmentMeters), s.snapToP1, d);
             }
         }
 
-        // 4) Puntos anclados P1..Pn
+        // 4) Etiquetas P1..Pn flotando sobre los pines 3D OpenGL (cero desfase al girar)
         for (int i = 0; i < count; i++) {
             float[] pt = s.anchorScreenPts.get(i);
             if (pt[2] <= 0.5f) continue;
-            boolean isSnap = (i == 0 && s.snapToP1);
-            if (isSnap) {
-                reticlePaint.setColor(Color.argb(220, 34, 197, 94));
-                canvas.drawCircle(pt[0], pt[1], 16f * d, reticlePaint);
-            }
-            anchorFillPaint.setColor(isSnap ? Color.rgb(34, 197, 94) : Color.WHITE);
-            canvas.drawCircle(pt[0], pt[1], (isSnap ? 8f : 6.5f) * d, anchorFillPaint);
-            canvas.drawCircle(pt[0], pt[1], (isSnap ? 8f : 6.5f) * d, anchorStrokePaint);
-            canvas.drawText("P" + (i + 1), pt[0], pt[1] - 13f * d, labelPaint);
+            canvas.drawText("P" + (i + 1), pt[0], pt[1] - 14f * d, labelPaint);
         }
 
-        // 5) Retícula central estilo Measure 3D
+        // 5) Retícula central estilo Measure 3D (verde=preciso, ámbar=aprox, blanco=sin impacto)
         float cx = getWidth() * 0.5f;
         float cy = getHeight() * 0.5f;
-        int retColor = s.snapToP1 || s.hasHit ? Color.rgb(34, 197, 94) : Color.argb(220, 255, 255, 255);
+        int retColor;
+        if (s.snapToP1 || (s.hasHit && s.highConfidence)) {
+            retColor = Color.rgb(34, 197, 94);
+        } else if (s.hasHit) {
+            retColor = Color.rgb(245, 158, 11);
+        } else {
+            retColor = Color.argb(220, 255, 255, 255);
+        }
         reticlePaint.setColor(retColor);
         float r = (s.snapToP1 ? 24f : 20f) * d;
         canvas.drawCircle(cx, cy, r, reticlePaint);

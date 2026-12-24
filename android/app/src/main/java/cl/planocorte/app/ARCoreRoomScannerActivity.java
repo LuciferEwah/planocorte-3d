@@ -37,8 +37,10 @@ import com.google.ar.core.exceptions.DeadlineExceededException;
 import com.google.ar.core.exceptions.NotYetAvailableException;
 import com.google.ar.core.exceptions.UnavailableException;
 import java.io.File;
+import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
@@ -69,10 +71,15 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
 
     private final ARCoreBackgroundRenderer backgroundRenderer = new ARCoreBackgroundRenderer();
     private final ARCoreVoxelMeshRenderer voxelRenderer = new ARCoreVoxelMeshRenderer();
+    private final ARCoreAnchorRenderer anchorRenderer = new ARCoreAnchorRenderer();
     private NativeVoxelEngine voxelEngine;
     private volatile boolean showVoxelMesh = true;
     private volatile int confirmedVoxels = 0;
     private long lastDepthIngestMs = 0L;
+    private final int[] centerDepthSamples = new int[25];
+    private int centerRawDepthMm = 0;
+    private long centerRawDepthMs = 0L;
+    private final float[] anchorRenderXyz = new float[128 * 3];
 
     private Session session;
     private boolean userRequestedInstall = false;
@@ -87,6 +94,12 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
     private final List<WallPlaneSnapshot> latestWallPlanes = new ArrayList<>();
     private float floorYMeters = 0f;
     private boolean hasFloorY = false;
+    private float ceilingYMeters = 0f;
+    private boolean hasCeilingY = false;
+    private float lockedCeilingAnchorY = 0f;
+    private boolean hasLockedCeilingAnchorY = false;
+    private float lockedFloorAnchorY = 0f;
+    private boolean hasLockedFloorAnchorY = false;
     private int measuredCeilingMm = 2400;
     private boolean hasCeilingMeasured = false;
 
@@ -373,6 +386,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
         GLES20.glClearColor(0f, 0f, 0f, 1f);
         backgroundRenderer.createOnGlThread();
         voxelRenderer.createOnGlThread();
+        anchorRenderer.createOnGlThread(getResources().getDisplayMetrics().density);
     }
 
     @Override
@@ -433,6 +447,11 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 }
                 voxelRenderer.clear();
                 confirmedVoxels = 0;
+                hasCeilingY = false;
+                hasLockedCeilingAnchorY = false;
+                hasLockedFloorAnchorY = false;
+                centerRawDepthMm = 0;
+                centerRawDepthMs = 0L;
             }
 
             // 1) Fusión nativa Rust de Raw Depth 16-bit (~12 Hz) -> vóxeles 3D continuos en toda la sala
@@ -456,15 +475,50 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
 
                         Image.Plane dPlane = depthImg.getPlanes()[0];
                         Image.Plane cPlane = confImg.getPlanes()[0];
+                        ByteBuffer dBuf = dPlane.getBuffer().slice();
+                        ByteBuffer cBuf = cPlane.getBuffer().slice();
+                        int dRowStride = dPlane.getRowStride();
+                        int dPixStride = dPlane.getPixelStride();
+                        int cRowStride = cPlane.getRowStride();
+                        int cPixStride = cPlane.getPixelStride();
                         camera.getPose().toMatrix(camModelMatrix, 0);
 
+                        // Mediana 5x5 de Raw Depth de alta confianza en el centro (cero asignaciones)
+                        int validSamples = 0;
+                        int cxPx = dw / 2;
+                        int cyPx = dh / 2;
+                        int dCap = dBuf.capacity();
+                        int cCap = cBuf.capacity();
+                        for (int oy = -2; oy <= 2; oy++) {
+                            int py = cyPx + oy;
+                            if (py < 0 || py >= dh) continue;
+                            for (int ox = -2; ox <= 2; ox++) {
+                                int px = cxPx + ox;
+                                if (px < 0 || px >= dw) continue;
+                                int cOff = py * cRowStride + px * cPixStride;
+                                int dOff = py * dRowStride + px * dPixStride;
+                                if (cOff < 0 || cOff >= cCap || dOff < 0 || dOff + 1 >= dCap) continue;
+                                int conf = cBuf.get(cOff) & 0xFF;
+                                if (conf < 150) continue;
+                                int dMm = (dBuf.get(dOff) & 0xFF) | ((dBuf.get(dOff + 1) & 0xFF) << 8);
+                                if (dMm >= 250 && dMm <= 7500) {
+                                    centerDepthSamples[validSamples++] = dMm;
+                                }
+                            }
+                        }
+                        if (validSamples >= 5) {
+                            Arrays.sort(centerDepthSamples, 0, validSamples);
+                            centerRawDepthMm = centerDepthSamples[validSamples / 2];
+                            centerRawDepthMs = nowMs;
+                        }
+
                         confirmedVoxels = voxelEngine.ingestDepth(
-                            dPlane.getBuffer().slice(),
-                            dPlane.getRowStride(),
-                            dPlane.getPixelStride(),
-                            cPlane.getBuffer().slice(),
-                            cPlane.getRowStride(),
-                            cPlane.getPixelStride(),
+                            dBuf,
+                            dRowStride,
+                            dPixStride,
+                            cBuf,
+                            cRowStride,
+                            cPixStride,
                             dw,
                             dh,
                             focal[0] * scaleX,
@@ -513,6 +567,16 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                         floorYMeters = py;
                         hasFloorY = true;
                     }
+                } else if (plane.getType() == Plane.Type.HORIZONTAL_DOWNWARD_FACING) {
+                    float py = pPose.ty();
+                    if (!hasCeilingY || py > ceilingYMeters) {
+                        ceilingYMeters = py;
+                        hasCeilingY = true;
+                    }
+                    if (!hasCeilingMeasured && hasFloorY && ceilingYMeters - floorYMeters >= 1.8f) {
+                        measuredCeilingMm = Math.max(1800, Math.min(5000,
+                            Math.round((ceilingYMeters - floorYMeters) * 1000f)));
+                    }
                 } else if (plane.getType() == Plane.Type.VERTICAL) {
                     float ex = plane.getExtentX();
                     float ez = plane.getExtentZ();
@@ -560,54 +624,173 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 latestWallPlanes.addAll(wallSnaps);
             }
 
-            // 3) Hit-test central priorizando DepthPoint
-            HitResult bestHit = null;
+            // 3) Hit-test de precisión de 7 niveles (evita que DepthPoint de baja confianza secuestre esquinas)
+            Pose camPose = camera.getPose();
+            float rayOx = camPose.tx();
+            float rayOy = camPose.ty();
+            float rayOz = camPose.tz();
+            float[] zAxis = camPose.getZAxis();
+            float rayDx = -zAxis[0];
+            float rayDy = -zAxis[1];
+            float rayDz = -zAxis[2];
+            float rayLen = (float) Math.sqrt(rayDx * rayDx + rayDy * rayDy + rayDz * rayDz);
+            if (rayLen > 1e-4f) {
+                rayDx /= rayLen;
+                rayDy /= rayLen;
+                rayDz /= rayLen;
+            }
+
+            Pose hitPose = null;
+            Plane hitPlane = null;
+            HitResult bestFeatureHit = null;
             String hitLabel = "";
+            float hitDist = 0f;
+            boolean hitHighConf = false;
+
             List<HitResult> hits = frame.hitTest(viewWidth * 0.5f, viewHeight * 0.5f);
+
+            // Tier 1: Plano trackeado (pared, cielo o piso) DENTRO del polígono real
             for (HitResult hit : hits) {
-                if (hit.getTrackable() instanceof DepthPoint) {
-                    bestHit = hit;
-                    hitLabel = "Depth";
-                    break;
-                }
-            }
-            if (bestHit == null) {
-                for (HitResult hit : hits) {
-                    Trackable t = hit.getTrackable();
-                    if (t instanceof Plane) {
-                        Plane p = (Plane) t;
-                        if (p.isPoseInPolygon(hit.getHitPose())) {
-                            bestHit = hit;
-                            hitLabel = p.getType() == Plane.Type.VERTICAL ? "Pared" : "Piso";
-                            break;
-                        }
-                    }
-                }
-            }
-            if (bestHit == null) {
-                for (HitResult hit : hits) {
-                    Trackable t = hit.getTrackable();
-                    if (t instanceof Point &&
-                        ((Point) t).getOrientationMode() == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL) {
-                        bestHit = hit;
-                        hitLabel = "Punto";
+                Trackable t = hit.getTrackable();
+                if (t instanceof Plane) {
+                    Plane p = (Plane) t;
+                    if (p.getTrackingState() == TrackingState.TRACKING
+                        && p.getSubsumedBy() == null
+                        && p.isPoseInPolygon(hit.getHitPose())) {
+                        hitPose = hit.getHitPose();
+                        hitPlane = p;
+                        hitDist = hit.getDistance();
+                        hitHighConf = true;
+                        hitLabel = p.getType() == Plane.Type.VERTICAL ? "Pared"
+                            : (p.getType() == Plane.Type.HORIZONTAL_DOWNWARD_FACING ? "Cielo" : "Piso");
                         break;
                     }
                 }
             }
 
-            Pose hitPose = bestHit != null ? bestHit.getHitPose() : null;
+            // Tier 2: Plano trackeado EXTENDIDO (hasta +0.50 m del borde para enganchar esquinas de cielo/pared)
+            if (hitPose == null) {
+                for (HitResult hit : hits) {
+                    Trackable t = hit.getTrackable();
+                    if (t instanceof Plane) {
+                        Plane p = (Plane) t;
+                        if (p.getTrackingState() == TrackingState.TRACKING && p.getSubsumedBy() == null) {
+                            Pose hp = hit.getHitPose();
+                            Pose local = p.getCenterPose().inverse().compose(hp);
+                            float halfX = p.getExtentX() * 0.5f + 0.50f;
+                            float halfZ = p.getExtentZ() * 0.5f + 0.50f;
+                            if (Math.abs(local.tx()) <= halfX && Math.abs(local.tz()) <= halfZ) {
+                                hitPose = hp;
+                                hitPlane = p;
+                                hitDist = hit.getDistance();
+                                hitHighConf = true;
+                                hitLabel = p.getType() == Plane.Type.VERTICAL ? "Esq. Pared"
+                                    : (p.getType() == Plane.Type.HORIZONTAL_DOWNWARD_FACING ? "Esq. Cielo" : "Esq. Piso");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Tier 3: Raycast 3D DDA nativo en Rust contra vóxeles confirmados multi-cuadro (count >= 2)
+            if (hitPose == null && voxelEngine != null && voxelEngine.isReady() && confirmedVoxels >= 10) {
+                float[] vHit = voxelEngine.raycastVoxel(rayOx, rayOy, rayOz, rayDx, rayDy, rayDz);
+                if (vHit != null && vHit.length >= 4) {
+                    hitPose = Pose.makeTranslation(vHit[0], vHit[1], vHit[2]);
+                    hitDist = vHit[3];
+                    hitHighConf = true;
+                    hitLabel = "Malla 3D";
+                }
+            }
+
+            // Tier 4: Mediana 5x5 de Raw Depth de alta confianza (conf >= 150) sobre el rayo central exacto
+            if (hitPose == null && centerRawDepthMm >= 250 && (nowMs - centerRawDepthMs) <= 250L) {
+                float tM = centerRawDepthMm * 0.001f;
+                hitPose = Pose.makeTranslation(
+                    rayOx + rayDx * tM,
+                    rayOy + rayDy * tM,
+                    rayOz + rayDz * tM
+                );
+                hitDist = tM;
+                hitHighConf = true;
+                hitLabel = "Depth HD";
+            }
+
+            // Tier 5: Intersección exacta del rayo central con el plano bloqueado de Cielo o Piso
+            if (hitPose == null) {
+                if (rayDy > 0.08f && (hasCeilingY || hasLockedCeilingAnchorY)) {
+                    float refCeilY = hasCeilingY ? ceilingYMeters : lockedCeilingAnchorY;
+                    if (refCeilY > rayOy + 0.25f) {
+                        float t = (refCeilY - rayOy) / rayDy;
+                        if (t >= 0.4f && t <= 15.0f) {
+                            hitPose = Pose.makeTranslation(
+                                rayOx + rayDx * t, refCeilY, rayOz + rayDz * t);
+                            hitDist = t;
+                            hitHighConf = true;
+                            hitLabel = "Plano Cielo";
+                        }
+                    }
+                } else if (rayDy < -0.08f && (hasFloorY || hasLockedFloorAnchorY)) {
+                    float refFloorY = hasFloorY ? floorYMeters : lockedFloorAnchorY;
+                    if (refFloorY < rayOy - 0.25f) {
+                        float t = (refFloorY - rayOy) / rayDy;
+                        if (t >= 0.4f && t <= 15.0f) {
+                            hitPose = Pose.makeTranslation(
+                                rayOx + rayDx * t, refFloorY, rayOz + rayDz * t);
+                            hitDist = t;
+                            hitHighConf = true;
+                            hitLabel = "Plano Piso";
+                        }
+                    }
+                }
+            }
+
+            // Tier 6: Punto de características SLAM 3D con normal de superficie estimada
+            if (hitPose == null) {
+                for (HitResult hit : hits) {
+                    Trackable t = hit.getTrackable();
+                    if (t instanceof Point &&
+                        ((Point) t).getOrientationMode() == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL) {
+                        hitPose = hit.getHitPose();
+                        bestFeatureHit = hit;
+                        hitDist = hit.getDistance();
+                        hitHighConf = true;
+                        hitLabel = "Punto 3D";
+                        break;
+                    }
+                }
+            }
+
+            // Tier 7: Último recurso DepthPoint suavizado (advertencia ámbar)
+            if (hitPose == null) {
+                for (HitResult hit : hits) {
+                    if (hit.getTrackable() instanceof DepthPoint) {
+                        hitPose = hit.getHitPose();
+                        hitDist = hit.getDistance();
+                        hitHighConf = false;
+                        hitLabel = "Aprox · mueve lento";
+                        break;
+                    }
+                }
+            }
+
             if (hitPose != null) {
                 overlay.hasHit = true;
-                overlay.hitDistMeters = bestHit.getDistance();
+                overlay.highConfidence = hitHighConf;
+                overlay.hitDistMeters = hitDist;
                 overlay.hitSource = hitLabel;
                 overlay.aimScreenPt = projectWorld(hitPose.tx(), hitPose.ty(), hitPose.tz());
 
                 if (pendingCeiling.getAndSet(false)) {
-                    float refFloor = hasFloorY ? floorYMeters : (camera.getPose().ty() - 1.45f);
+                    float refFloor = hasFloorY ? floorYMeters : (rayOy - 1.45f);
                     int estMm = Math.round((hitPose.ty() - refFloor) * 1000f);
                     measuredCeilingMm = Math.max(1800, Math.min(5000, estMm));
                     hasCeilingMeasured = true;
+                    if (hitPose.ty() > rayOy + 0.25f) {
+                        lockedCeilingAnchorY = hitPose.ty();
+                        hasLockedCeilingAnchorY = true;
+                    }
                 }
 
                 if (pendingCapture.getAndSet(false)) {
@@ -620,10 +803,30 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                                 return;
                             }
                         }
-                        anchors.add(bestHit.createAnchor());
-                        if (!hasCeilingMeasured && hasFloorY && hitPose.ty() - floorYMeters >= 1.7f) {
-                            measuredCeilingMm = Math.max(1800, Math.min(5000,
-                                Math.round((hitPose.ty() - floorYMeters) * 1000f)));
+                        try {
+                            Anchor created;
+                            if (hitPlane != null) {
+                                created = hitPlane.createAnchor(hitPose);
+                            } else if (bestFeatureHit != null) {
+                                created = bestFeatureHit.createAnchor();
+                            } else {
+                                created = session.createAnchor(hitPose);
+                            }
+                            anchors.add(created);
+                            if (!hasLockedCeilingAnchorY && hitPose.ty() > rayOy + 0.25f) {
+                                lockedCeilingAnchorY = hitPose.ty();
+                                hasLockedCeilingAnchorY = true;
+                            }
+                            if (!hasLockedFloorAnchorY && hitPose.ty() < rayOy - 0.25f) {
+                                lockedFloorAnchorY = hitPose.ty();
+                                hasLockedFloorAnchorY = true;
+                            }
+                            if (!hasCeilingMeasured && hasFloorY && hitPose.ty() - floorYMeters >= 1.7f) {
+                                measuredCeilingMm = Math.max(1800, Math.min(5000,
+                                    Math.round((hitPose.ty() - floorYMeters) * 1000f)));
+                            }
+                        } catch (Exception ignored) {
+                            // Evitar cierre si el plano/sesión pierde tracking en ese instante
                         }
                     }
                 }
@@ -632,29 +835,37 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 pendingCeiling.set(false);
             }
 
-            // 4) Proyectar puntos anclados P1..Pn
-            int anchorCount;
+            // 4) Renderizar pines/líneas 3D en OpenGL (sincronizado con cámara) + etiquetas 2D
+            int anchorCount = 0;
             synchronized (lock) {
-                anchorCount = anchors.size();
+                Pose firstActivePose = null;
                 Pose prevPose = null;
                 for (Anchor a : anchors) {
+                    if (a.getTrackingState() == TrackingState.STOPPED) continue;
                     Pose p = a.getPose();
+                    if (firstActivePose == null) firstActivePose = p;
+                    if (anchorCount < 128) {
+                        int off = anchorCount * 3;
+                        anchorRenderXyz[off] = p.tx();
+                        anchorRenderXyz[off + 1] = p.ty();
+                        anchorRenderXyz[off + 2] = p.tz();
+                    }
                     overlay.anchorScreenPts.add(projectWorld(p.tx(), p.ty(), p.tz()));
                     if (prevPose != null) {
                         overlay.segmentMeters.add(
                             (float) Math.hypot(p.tx() - prevPose.tx(), p.tz() - prevPose.tz()));
                     }
                     prevPose = p;
+                    anchorCount++;
                 }
 
                 if (prevPose != null && hitPose != null) {
-                    if (anchorCount >= 3) {
-                        Pose p1 = anchors.get(0).getPose();
-                        float dP1 = (float) Math.hypot(hitPose.tx() - p1.tx(), hitPose.tz() - p1.tz());
+                    if (anchorCount >= 3 && firstActivePose != null) {
+                        float dP1 = (float) Math.hypot(hitPose.tx() - firstActivePose.tx(), hitPose.tz() - firstActivePose.tz());
                         if (dP1 <= 0.40f) {
                             overlay.snapToP1 = true;
                             overlay.liveSegmentMeters =
-                                (float) Math.hypot(p1.tx() - prevPose.tx(), p1.tz() - prevPose.tz());
+                                (float) Math.hypot(firstActivePose.tx() - prevPose.tx(), firstActivePose.tz() - prevPose.tz());
                         } else {
                             overlay.liveSegmentMeters =
                                 (float) Math.hypot(hitPose.tx() - prevPose.tx(), hitPose.tz() - prevPose.tz());
@@ -666,17 +877,31 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 }
             }
 
+            anchorRenderer.draw(
+                viewProjMatrix,
+                anchorRenderXyz,
+                anchorCount,
+                hitPose != null,
+                hitPose != null ? hitPose.tx() : 0f,
+                hitPose != null ? hitPose.ty() : 0f,
+                hitPose != null ? hitPose.tz() : 0f,
+                hitHighConf,
+                overlay.snapToP1
+            );
+
             overlayView.updateState(overlay);
 
             String hint;
             if (overlay.snapToP1) {
                 hint = "¡Cerca de P1! Toca + para cerrar el plano exacto";
+            } else if (hitPose != null && !hitHighConf) {
+                hint = "Superficie aproximada · mueve un poco de lado para fijar profundidad";
             } else if (confirmedVoxels >= 120) {
                 hint = "Malla 3D capturada · sigue girando o toca Crear plano";
             } else if (anchorCount >= 3) {
                 hint = "Listo para crear plano o sigue marcando esquinas";
             } else {
-                hint = "Camina lento para pintar vóxeles o marca esquinas con +";
+                hint = "Apunta a esquinas de pared/cielo en verde y marca con +";
             }
             updateHudThrottled(wallSnaps.size(), anchorCount, hint);
 

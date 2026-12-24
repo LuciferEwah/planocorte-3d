@@ -43,6 +43,15 @@ public class NativeVoxelEngine implements AutoCloseable {
         float[] camMatrixColMajor
     );
     private static native float[] nativeGetPreviewPoints(long handle, int maxPoints, float camX, float camZ);
+    private static native float[] nativeRaycastVoxel(
+        long handle,
+        float ox,
+        float oy,
+        float oz,
+        float dx,
+        float dy,
+        float dz
+    );
     private static native String nativeFinalizeJson(
         long handle,
         boolean hasFloorY,
@@ -108,6 +117,12 @@ public class NativeVoxelEngine implements AutoCloseable {
         if (handle == 0L) return new float[0];
         float[] pts = nativeGetPreviewPoints(handle, maxPoints, camX, camZ);
         return pts != null ? pts : new float[0];
+    }
+
+    /** Lanza un rayo 3D DDA contra vóxeles confirmados (count >= 2). Devuelve [wx, wy, wz, dist] o null. */
+    public synchronized float[] raycastVoxel(float ox, float oy, float oz, float dx, float dy, float dz) {
+        if (handle == 0L) return null;
+        return nativeRaycastVoxel(handle, ox, oy, oz, dx, dy, dz);
     }
 
     public synchronized String finalizeToJson(

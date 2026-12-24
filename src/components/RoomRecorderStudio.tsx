@@ -964,7 +964,7 @@ export function RoomRecorderStudio({
           {!nativeAR?.available && (
             <p className="scanner-status-note">
               ¿Usas Android? Para <strong>malla 3D real en vóxeles con Rust ARM64 + Google ARCore Raw Depth 16-bit</strong>,
-              instala el APK nativo desde <strong>Releases v0.7.3</strong>.
+              instala el APK nativo desde <strong>Releases v0.7.4</strong>.
             </p>
           )}
 
