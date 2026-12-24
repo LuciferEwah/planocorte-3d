@@ -1,0 +1,204 @@
+package cl.planocorte.app;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.DashPathEffect;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.view.View;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Capa gráfica 2D de alta fluidez sobre el stream ARCore:
+ * - Polígonos cyan translúcidos de planos verticales (paredes) detectados por ARCore
+ * - Puntos 6DoF anclados P1..Pn con medidas reales en metros
+ * - Retícula Measure-3D verde al enganchar profundidad real o pared
+ */
+public class AROverlayView extends View {
+    public static class OverlayState {
+        public final List<float[]> verticalPlanePolys = new ArrayList<>();
+        public final List<float[]> anchorScreenPts = new ArrayList<>();
+        public final List<Float> segmentMeters = new ArrayList<>();
+        public float[] aimScreenPt = null;
+        public float liveSegmentMeters = 0f;
+        public boolean snapToP1 = false;
+        public boolean hasHit = false;
+        public float hitDistMeters = 0f;
+        public String hitSource = "";
+    }
+
+    private volatile OverlayState state = new OverlayState();
+
+    private final Paint planeFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint planeStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint wallLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint dashedLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint snapLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint anchorFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint anchorStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pillBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pillGreenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint reticlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path tmpPath = new Path();
+    private final RectF tmpRect = new RectF();
+
+    public AROverlayView(Context context) {
+        super(context);
+        float d = context.getResources().getDisplayMetrics().density;
+
+        planeFillPaint.setColor(Color.argb(46, 56, 189, 248));
+        planeFillPaint.setStyle(Paint.Style.FILL);
+
+        planeStrokePaint.setColor(Color.argb(190, 56, 189, 248));
+        planeStrokePaint.setStyle(Paint.Style.STROKE);
+        planeStrokePaint.setStrokeWidth(1.8f * d);
+
+        wallLinePaint.setColor(Color.WHITE);
+        wallLinePaint.setStyle(Paint.Style.STROKE);
+        wallLinePaint.setStrokeWidth(2.8f * d);
+        wallLinePaint.setStrokeCap(Paint.Cap.ROUND);
+
+        dashedLinePaint.setColor(Color.argb(210, 255, 255, 255));
+        dashedLinePaint.setStyle(Paint.Style.STROKE);
+        dashedLinePaint.setStrokeWidth(2.2f * d);
+        dashedLinePaint.setPathEffect(new DashPathEffect(new float[]{8f * d, 6f * d}, 0f));
+
+        snapLinePaint.setColor(Color.rgb(34, 197, 94));
+        snapLinePaint.setStyle(Paint.Style.STROKE);
+        snapLinePaint.setStrokeWidth(3.2f * d);
+
+        anchorFillPaint.setColor(Color.WHITE);
+        anchorFillPaint.setStyle(Paint.Style.FILL);
+
+        anchorStrokePaint.setColor(Color.argb(200, 0, 0, 0));
+        anchorStrokePaint.setStyle(Paint.Style.STROKE);
+        anchorStrokePaint.setStrokeWidth(2f * d);
+
+        pillBgPaint.setColor(Color.argb(195, 10, 12, 16));
+        pillBgPaint.setStyle(Paint.Style.FILL);
+
+        pillGreenPaint.setColor(Color.argb(230, 22, 163, 74));
+        pillGreenPaint.setStyle(Paint.Style.FILL);
+
+        textPaint.setColor(Color.WHITE);
+        textPaint.setTextSize(12f * d);
+        textPaint.setTextAlign(Paint.Align.CENTER);
+        textPaint.setFakeBoldText(true);
+
+        labelPaint.setColor(Color.WHITE);
+        labelPaint.setTextSize(11f * d);
+        labelPaint.setTextAlign(Paint.Align.CENTER);
+        labelPaint.setFakeBoldText(true);
+
+        reticlePaint.setStyle(Paint.Style.STROKE);
+        reticlePaint.setStrokeWidth(2.2f * d);
+    }
+
+    public void updateState(OverlayState next) {
+        this.state = next;
+        postInvalidate();
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        OverlayState s = this.state;
+        float d = getResources().getDisplayMetrics().density;
+
+        // 1) Planos verticales (paredes) detectados por ARCore
+        for (float[] poly : s.verticalPlanePolys) {
+            if (poly == null || poly.length < 6) continue;
+            tmpPath.reset();
+            tmpPath.moveTo(poly[0], poly[1]);
+            for (int i = 2; i < poly.length; i += 2) {
+                tmpPath.lineTo(poly[i], poly[i + 1]);
+            }
+            tmpPath.close();
+            canvas.drawPath(tmpPath, planeFillPaint);
+            canvas.drawPath(tmpPath, planeStrokePaint);
+        }
+
+        // 2) Segmentos entre esquinas ancladas P1..Pn
+        int count = s.anchorScreenPts.size();
+        for (int i = 1; i < count; i++) {
+            float[] a = s.anchorScreenPts.get(i - 1);
+            float[] b = s.anchorScreenPts.get(i);
+            if (a[2] > 0.5f && b[2] > 0.5f) {
+                canvas.drawLine(a[0], a[1], b[0], b[1], wallLinePaint);
+                if (i - 1 < s.segmentMeters.size()) {
+                    float m = s.segmentMeters.get(i - 1);
+                    drawPill(canvas, (a[0] + b[0]) * 0.5f, (a[1] + b[1]) * 0.5f,
+                        String.format(Locale.US, "%.2f m", m), false, d);
+                }
+            }
+        }
+
+        // 3) Línea elástica desde la última esquina hasta la mira actual
+        if (count >= 1 && s.aimScreenPt != null && s.aimScreenPt[2] > 0.5f) {
+            float[] last = s.anchorScreenPts.get(count - 1);
+            float[] target = s.snapToP1 ? s.anchorScreenPts.get(0) : s.aimScreenPt;
+            if (last[2] > 0.5f && target[2] > 0.5f) {
+                canvas.drawLine(last[0], last[1], target[0], target[1],
+                    s.snapToP1 ? snapLinePaint : dashedLinePaint);
+                drawPill(canvas, (last[0] + target[0]) * 0.5f, (last[1] + target[1]) * 0.5f,
+                    String.format(Locale.US, "%.2f m", s.liveSegmentMeters), s.snapToP1, d);
+            }
+        }
+
+        // 4) Puntos anclados P1..Pn
+        for (int i = 0; i < count; i++) {
+            float[] pt = s.anchorScreenPts.get(i);
+            if (pt[2] <= 0.5f) continue;
+            boolean isSnap = (i == 0 && s.snapToP1);
+            if (isSnap) {
+                reticlePaint.setColor(Color.argb(220, 34, 197, 94));
+                canvas.drawCircle(pt[0], pt[1], 16f * d, reticlePaint);
+            }
+            anchorFillPaint.setColor(isSnap ? Color.rgb(34, 197, 94) : Color.WHITE);
+            canvas.drawCircle(pt[0], pt[1], (isSnap ? 8f : 6.5f) * d, anchorFillPaint);
+            canvas.drawCircle(pt[0], pt[1], (isSnap ? 8f : 6.5f) * d, anchorStrokePaint);
+            canvas.drawText("P" + (i + 1), pt[0], pt[1] - 13f * d, labelPaint);
+        }
+
+        // 5) Retícula central estilo Measure 3D
+        float cx = getWidth() * 0.5f;
+        float cy = getHeight() * 0.5f;
+        int retColor = s.snapToP1 || s.hasHit ? Color.rgb(34, 197, 94) : Color.argb(220, 255, 255, 255);
+        reticlePaint.setColor(retColor);
+        float r = (s.snapToP1 ? 24f : 20f) * d;
+        canvas.drawCircle(cx, cy, r, reticlePaint);
+        canvas.drawLine(cx - r - 8f * d, cy, cx - r + 4f * d, cy, reticlePaint);
+        canvas.drawLine(cx + r - 4f * d, cy, cx + r + 8f * d, cy, reticlePaint);
+        canvas.drawLine(cx, cy - r - 8f * d, cx, cy - r + 4f * d, reticlePaint);
+        canvas.drawLine(cx, cy + r - 4f * d, cx, cy + r + 8f * d, reticlePaint);
+
+        anchorFillPaint.setColor(retColor);
+        canvas.drawCircle(cx, cy, 3f * d, anchorFillPaint);
+
+        String readout;
+        if (s.snapToP1) {
+            readout = "Cerrar en P1";
+        } else if (s.hasHit) {
+            readout = String.format(Locale.US, "%.2f m · %s", s.hitDistMeters, s.hitSource);
+        } else {
+            readout = "Apunta a una pared o esquina";
+        }
+        drawPill(canvas, cx, cy + r + 20f * d, readout, s.snapToP1, d);
+    }
+
+    private void drawPill(Canvas canvas, float cx, float cy, String text, boolean green, float d) {
+        float w = textPaint.measureText(text) + 16f * d;
+        float h = 22f * d;
+        tmpRect.set(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f);
+        canvas.drawRoundRect(tmpRect, h * 0.5f, h * 0.5f, green ? pillGreenPaint : pillBgPaint);
+        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        float textY = cy - (fm.ascent + fm.descent) * 0.5f;
+        canvas.drawText(text, cx, textY, textPaint);
+    }
+}

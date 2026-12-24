@@ -43,6 +43,7 @@ import {
   scaleRectRoomDimensions,
   scaleVerticesByReferenceWall,
 } from '../liveRoomMapper';
+import { buildRoomFromARCoreResult } from '../nativeARCore';
 import { analyzeModelPhysics } from '../physicsEngine';
 import {
   applyBatchedExplodeFactor,
@@ -1123,5 +1124,65 @@ describe('v0.5.0 live semantic mapper (Edge AI + floor-wall profiler + auto-poly
     );
     expect(models).toHaveLength(1);
     expect(models[0].name).toContain('Mesa');
+  });
+});
+
+describe('v0.6.0 native Google ARCore Depth result builder', () => {
+  it('builds exact normalized millimeter room vertices from 6DoF ceiling corners', () => {
+    const built = buildRoomFromARCoreResult(
+      {
+        ok: true,
+        depthUsed: true,
+        ceilingHeightMm: 2550,
+        source: 'corners',
+        cornersMm: [
+          { x: -1200, y: -800, z: 2400 },
+          { x: 2800, y: -800, z: 2410 },
+          { x: 2800, y: 2400, z: 2405 },
+          { x: -1200, y: 2400, z: 2398 },
+        ],
+      },
+      10
+    );
+
+    expect(built).not.toBeNull();
+    expect(built!.source).toBe('corners');
+    expect(built!.depthUsed).toBe(true);
+    expect(built!.ceilingHeightMm).toBe(2550);
+    expect(built!.areaM2).toBe(12.8);
+    expect(built!.vertices).toEqual([
+      { x: 0, y: 0 },
+      { x: 4000, y: 0 },
+      { x: 4000, y: 3200 },
+      { x: 0, y: 3200 },
+    ]);
+  });
+
+  it('clusters coplanar vertical ARCore wall planes and intersects them into exact 4 corners', () => {
+    const built = buildRoomFromARCoreResult(
+      {
+        ok: true,
+        depthUsed: true,
+        ceilingHeightMm: 2400,
+        source: 'planes',
+        wallPlanes: [
+          // Muro norte (z=0), 2 parches coplanares
+          { cxMm: 1000, czMm: 0, nx: 0, nz: 1, extentXMm: 1800, extentZMm: 2200 },
+          { cxMm: 3000, czMm: 25, nx: 0.02, nz: 0.999, extentXMm: 1600, extentZMm: 2200 },
+          // Muro este (x=4000)
+          { cxMm: 4000, czMm: 1500, nx: -1, nz: 0, extentXMm: 2500, extentZMm: 2200 },
+          // Muro sur (z=3000)
+          { cxMm: 2000, czMm: 3000, nx: 0, nz: -1, extentXMm: 3200, extentZMm: 2200 },
+          // Muro oeste (x=0), normal invertida
+          { cxMm: 0, czMm: 1400, nx: -1, nz: 0, extentXMm: 2400, extentZMm: 2200 },
+        ],
+      },
+      10
+    );
+
+    expect(built).not.toBeNull();
+    expect(built!.source).toBe('planes');
+    expect(built!.vertices).toHaveLength(4);
+    expect(built!.areaM2).toBeCloseTo(12, 0);
   });
 });

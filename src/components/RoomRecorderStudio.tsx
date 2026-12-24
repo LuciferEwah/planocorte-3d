@@ -14,6 +14,12 @@ import {
   X,
 } from 'lucide-react';
 import {
+  buildRoomFromARCoreResult,
+  checkNativeARCoreAvailability,
+  startNativeARCoreRoomScan,
+  type ARCoreAvailability,
+} from '../core/nativeARCore';
+import {
   deleteRecordedCapture,
   listRecordedCaptures,
   saveRecordedCapture,
@@ -115,6 +121,7 @@ export function RoomRecorderStudio({
 
   const [savedCaptures, setSavedCaptures] = useState<RecordedSpaceCapture[]>([]);
   const [activeSavedId, setActiveSavedId] = useState<string | null>(null);
+  const [nativeAR, setNativeAR] = useState<ARCoreAvailability | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -144,7 +151,7 @@ export function RoomRecorderStudio({
   cameraHeightCmRef.current = cameraHeightCm;
   ceilingHeightRef.current = ceilingHeightMm;
 
-  // Cargar espacios mapeados guardados en IndexedDB
+  // Cargar espacios mapeados guardados en IndexedDB y verificar ARCore nativo (Android APK)
   useEffect(() => {
     let mounted = true;
     listRecordedCaptures().then((rows) => {
@@ -152,10 +159,59 @@ export function RoomRecorderStudio({
       setSavedCaptures(rows);
       if (rows.length > 0) setActiveSavedId(rows[0].id);
     });
+    checkNativeARCoreAvailability().then((st) => {
+      if (mounted) setNativeAR(st);
+    });
     return () => {
       mounted = false;
     };
   }, []);
+
+  const handleStartNativeARCore = async () => {
+    setStatusMsg('Abriendo escáner nativo Google ARCore Depth...');
+    const res = await startNativeARCoreRoomScan();
+    if (!res.ok) {
+      setStatusMsg(res.cancelled ? null : res.message ?? 'No se pudo completar el escaneo ARCore.');
+      return;
+    }
+
+    const built = buildRoomFromARCoreResult(res, 10);
+    if (!built) {
+      setStatusMsg('ARCore no recibió suficientes esquinas o paredes (mínimo 3).');
+      return;
+    }
+
+    const entry: RecordedSpaceCapture = {
+      id: `arcore-${Date.now()}`,
+      name: `ARCore ${savedCaptures.length + 1}`,
+      createdAt: Date.now(),
+      durationSec: 0,
+      mimeType: 'application/json',
+      keyframes: [],
+      vertices: built.vertices,
+      ceilingHeightMm: built.ceilingHeightMm,
+      areaM2: built.areaM2,
+    };
+
+    try {
+      await saveRecordedCapture(entry);
+      const updated = await listRecordedCaptures();
+      setSavedCaptures(updated);
+      setActiveSavedId(entry.id);
+    } catch {
+      setSavedCaptures((prev) => [entry, ...prev]);
+      setActiveSavedId(entry.id);
+    }
+
+    onApplyCapturedRoom({
+      name: entry.name,
+      vertices: entry.vertices,
+      ceilingHeightMm: entry.ceilingHeightMm,
+    });
+    setStatusMsg(
+      `Plano ARCore creado (${entry.areaM2} m² · ${built.source === 'corners' ? 'esquinas 6DoF' : 'planos verticales'}${built.depthUsed ? ' + Depth' : ''}).`
+    );
+  };
 
   const activeSaved = useMemo(
     () => savedCaptures.find((c) => c.id === activeSavedId) ?? savedCaptures[0] ?? null,
@@ -878,13 +934,32 @@ export function RoomRecorderStudio({
             <span className="legend-chip floor">Piso despejado</span>
           </div>
 
+          {nativeAR?.available && (
+            <button
+              type="button"
+              className="btn-scanner-start full-width"
+              onClick={handleStartNativeARCore}
+            >
+              <Camera size={17} /> Escanear con ARCore Depth (Nativo · mm)
+            </button>
+          )}
+
           <button
             type="button"
-            className="btn-scanner-start full-width"
+            className={`${nativeAR?.available ? 'btn-secondary' : 'btn-scanner-start'} full-width`}
             onClick={handleStartLiveMapping}
           >
-            <ScanLine size={17} /> Iniciar mapeo de paredes
+            <ScanLine size={17} />{' '}
+            {nativeAR?.available ? 'Modo cámara web (sin ARCore)' : 'Iniciar mapeo de paredes'}
           </button>
+
+          {!nativeAR?.available && (
+            <p className="scanner-status-note">
+              ¿Usas Android? Para profundidad real en milímetros y detección de paredes con{' '}
+              <strong>Google ARCore Depth + 6DoF SLAM</strong>, instala el APK nativo desde{' '}
+              <strong>Releases v0.6.0</strong>.
+            </p>
+          )}
 
           <div className="grid-2">
             <button
