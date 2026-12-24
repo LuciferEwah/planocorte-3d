@@ -21,7 +21,7 @@ import {
 import {
   analyzeFloorWallProfile,
   LiveRoomMapper,
-  mappedFurnitureToCustomModels,
+  scaleRectRoomDimensions,
   scaleVerticesByReferenceWall,
   type LiveMapSnapshot,
   type WallColumnSample,
@@ -46,7 +46,7 @@ import {
   type VisualFeature,
 } from '../core/visualTracker';
 import { computeFloorAreaM2 } from '../core/webxr';
-import type { CustomModel, Point2D } from '../core/types';
+import type { Point2D } from '../core/types';
 
 interface RoomRecorderStudioProps {
   currentRoomName: string;
@@ -57,7 +57,6 @@ interface RoomRecorderStudioProps {
     name: string;
     vertices: Point2D[];
     ceilingHeightMm: number;
-    detectedModels?: CustomModel[];
   }) => void;
 }
 
@@ -75,44 +74,15 @@ const EMPTY_SNAPSHOT: LiveMapSnapshot = {
   worldOffsetY: 0,
   areaM2: 0,
   furniture: [],
-  statusHint: 'Gira despacio mostrando la unión piso-pared',
+  shapeKind: 'none',
+  behindFurnitureCount: 0,
+  statusHint: 'Gira despacio mostrando el borde cielo-pared o piso-pared',
   isReadyToBuild: false,
 };
 
 function normalizeDeg360(deg: number): number {
   const m = deg % 360;
   return m < 0 ? m + 360 : m;
-}
-
-function drawCornerBrackets(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  color: string
-): void {
-  const len = Math.max(10, Math.min(22, Math.min(w, h) * 0.28));
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  // Superior izquierda
-  ctx.moveTo(x, y + len);
-  ctx.lineTo(x, y);
-  ctx.lineTo(x + len, y);
-  // Superior derecha
-  ctx.moveTo(x + w - len, y);
-  ctx.lineTo(x + w, y);
-  ctx.lineTo(x + w, y + len);
-  // Inferior izquierda
-  ctx.moveTo(x, y + h - len);
-  ctx.lineTo(x, y + h);
-  ctx.lineTo(x + len, y + h);
-  // Inferior derecha
-  ctx.moveTo(x + w - len, y + h);
-  ctx.lineTo(x + w, y + h);
-  ctx.lineTo(x + w, y + h - len);
-  ctx.stroke();
 }
 
 export function RoomRecorderStudio({
@@ -131,16 +101,16 @@ export function RoomRecorderStudio({
   const [ceilingHeightMm, setCeilingHeightMm] = useState(currentCeilingHeightMm || 2400);
   const [showControls, setShowControls] = useState(false);
   const [showAiLayers, setShowAiLayers] = useState(true);
-  const [includeFurnitureIn3D, setIncludeFurnitureIn3D] = useState(true);
   const [aiStatus, setAiStatus] = useState<DetectorStatus>('idle');
   const [gyroActive, setGyroActive] = useState(false);
   const [hudHeadingDeg, setHudHeadingDeg] = useState(0);
   const [hudSnapshot, setHudSnapshot] = useState<LiveMapSnapshot>(EMPTY_SNAPSHOT);
   const [manualCount, setManualCount] = useState(0);
 
-  // Calibración rápida de 1 muro antes de abrir el 3D
+  // Calibración limpia de medidas de muros antes de abrir el 3D
   const [calibSnapshot, setCalibSnapshot] = useState<LiveMapSnapshot | null>(null);
   const [calibWall1M, setCalibWall1M] = useState<string>('3.50');
+  const [calibWall2M, setCalibWall2M] = useState<string>('3.00');
   const [calibThumb, setCalibThumb] = useState<string | undefined>(undefined);
 
   const [savedCaptures, setSavedCaptures] = useState<RecordedSpaceCapture[]>([]);
@@ -165,8 +135,8 @@ export function RoomRecorderStudio({
   const ceilingHeightRef = useRef<number>(ceilingHeightMm);
   const poseRef = useRef<{ yawDeg: number; pitchDownDeg: number; betaDeg: number }>({
     yawDeg: 0,
-    pitchDownDeg: 28,
-    betaDeg: 62,
+    pitchDownDeg: 10,
+    betaDeg: 80,
   });
   const dragRef = useRef<{ active: boolean; x: number; y: number } | null>(null);
 
@@ -202,7 +172,6 @@ export function RoomRecorderStudio({
     }
   }, []);
 
-  // Limpiar cámara y detector IA al desmontar
   useEffect(() => {
     return () => {
       stopCamera();
@@ -211,7 +180,6 @@ export function RoomRecorderStudio({
     };
   }, [stopCamera]);
 
-  // Bloquear scroll del documento mientras el mapeo o calibración está abierto
   useEffect(() => {
     if (mode === 'idle') return;
     const prevOverflow = document.body.style.overflow;
@@ -221,7 +189,6 @@ export function RoomRecorderStudio({
     };
   }, [mode]);
 
-  // Escuchar giroscopio mientras mapeamos en vivo
   useEffect(() => {
     if (mode !== 'live') return;
     let receivedAny = false;
@@ -237,7 +204,7 @@ export function RoomRecorderStudio({
       if (typeof e.beta === 'number' && Number.isFinite(e.beta)) {
         receivedAny = true;
         poseRef.current.betaDeg = e.beta;
-        poseRef.current.pitchDownDeg = Math.max(6, Math.min(82, 90 - e.beta));
+        poseRef.current.pitchDownDeg = Math.max(-25, Math.min(72, 90 - e.beta));
       }
     };
     window.addEventListener('deviceorientation', onOrientation);
@@ -253,7 +220,7 @@ export function RoomRecorderStudio({
     };
   }, [mode]);
 
-  // Bucle principal 60fps: análisis piso-pared + detección IA + overlay semántico en vivo
+  // Bucle 60fps enfocado 100% en PAREDES (línea cielo-pared detrás de muebles + piso-pared despejado)
   useEffect(() => {
     if (mode !== 'live') return;
     const canvas = overlayCanvasRef.current;
@@ -272,7 +239,6 @@ export function RoomRecorderStudio({
     lastCvAtRef.current = 0;
     lastAiAtRef.current = 0;
 
-    // Inicializar Edge AI en segundo plano (dynamic import, nunca bloquea la cámara)
     setAiStatus('loading');
     detectorRef.current.init().then((st) => {
       setAiStatus(st);
@@ -299,7 +265,7 @@ export function RoomRecorderStudio({
       const screenW = canvas.width / dpr;
       const screenH = canvas.height / dpr;
 
-      // 1) Inferencia IA muebles (EfficientDet-Lite0) ~5-6 Hz
+      // 1) Inferencia IA para ENMASCARAR muebles y ver la pared detrás (~5-6 Hz)
       if (
         video &&
         video.readyState >= 2 &&
@@ -311,7 +277,7 @@ export function RoomRecorderStudio({
         detectionsRef.current = detectorRef.current.detect(video, now);
       }
 
-      // 2) Flujo óptico + análisis geométrico piso vs pared ~15 Hz
+      // 2) Flujo óptico + detección dual cielo-pared / piso-pared (~15 Hz)
       if (
         video &&
         video.readyState >= 2 &&
@@ -320,26 +286,31 @@ export function RoomRecorderStudio({
         now - lastCvAtRef.current >= 66
       ) {
         lastCvAtRef.current = now;
-        const { features, flow } = trackerRef.current.processFrame(video, 44);
+        const { features, flow } = trackerRef.current.processFrame(video, 40);
         featuresRef.current = features;
 
         if (!gyroActiveRef.current && flow.confidence > 0.08 && !dragRef.current?.active) {
           poseRef.current.yawDeg = normalizeDeg360(poseRef.current.yawDeg + flow.deltaYawDeg);
           poseRef.current.pitchDownDeg = Math.max(
-            6,
-            Math.min(78, poseRef.current.pitchDownDeg + flow.deltaPitchDeg)
+            -25,
+            Math.min(72, poseRef.current.pitchDownDeg + flow.deltaPitchDeg)
           );
         }
 
         const rgba = trackerRef.current.getLastRgba();
         if (rgba) {
+          const poseArg = {
+            yawDeg: poseRef.current.yawDeg,
+            pitchDownDeg: poseRef.current.pitchDownDeg,
+            ceilingHeightMm: ceilingHeightRef.current,
+          };
           const cols = analyzeFloorWallProfile(
             rgba,
             trackerRef.current.width,
             trackerRef.current.height,
             detectionsRef.current,
             cameraHeightCmRef.current * 10,
-            { yawDeg: poseRef.current.yawDeg, pitchDownDeg: poseRef.current.pitchDownDeg },
+            poseArg,
             24
           );
           columnsRef.current = cols;
@@ -347,7 +318,7 @@ export function RoomRecorderStudio({
             cols,
             detectionsRef.current,
             cameraHeightCmRef.current * 10,
-            { yawDeg: poseRef.current.yawDeg, pitchDownDeg: poseRef.current.pitchDownDeg },
+            poseArg,
             now
           );
         }
@@ -362,80 +333,88 @@ export function RoomRecorderStudio({
       const boxes = detectionsRef.current;
       const mapper = mapperRef.current;
 
-      // 3) Capa semántica: PISO (esmeralda translúcido) + frontera PISO-PARED
+      // 3) Línea de CIELO-PARED detectada (funciona incluso detrás de muebles)
       if (layersOn && cols.length >= 2) {
+        ctx.lineWidth = 2.4;
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.92)';
         ctx.beginPath();
-        ctx.moveTo(0, screenH);
+        let ceilStarted = false;
         for (let i = 0; i < cols.length; i++) {
           const c = cols[i];
-          ctx.lineTo(c.nx * screenW, c.boundaryNy * screenH);
-        }
-        ctx.lineTo(screenW, screenH);
-        ctx.closePath();
-        ctx.fillStyle = 'rgba(16, 185, 129, 0.14)';
-        ctx.fill();
-
-        // Línea de zócalo / pared detectada + rayos verticales de análisis
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = 'rgba(52, 211, 153, 0.9)';
-        ctx.beginPath();
-        let started = false;
-        for (let i = 0; i < cols.length; i++) {
-          const c = cols[i];
-          const x = c.nx * screenW;
-          const y = c.boundaryNy * screenH;
-          if (c.kind === 'wall') {
-            if (!started) {
+          if (typeof c.ceilingNy === 'number') {
+            const x = c.nx * screenW;
+            const y = c.ceilingNy * screenH;
+            if (!ceilStarted) {
               ctx.moveTo(x, y);
-              started = true;
+              ceilStarted = true;
             } else {
               ctx.lineTo(x, y);
             }
           } else {
-            started = false;
+            ceilStarted = false;
           }
         }
         ctx.stroke();
 
-        // Pequeños marcadores verticales cyan en cada columna clasificada como pared
-        ctx.lineWidth = 1.25;
+        // Pequeñas bajadas cyan indicando pared detectada (sólida = detrás de mueble)
         for (let i = 0; i < cols.length; i++) {
           const c = cols[i];
           const x = c.nx * screenW;
-          const y = c.boundaryNy * screenH;
-          if (c.kind === 'wall') {
-            ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+          if (typeof c.ceilingNy === 'number') {
+            const cy = c.ceilingNy * screenH;
+            ctx.fillStyle = c.kind === 'wall_behind_furniture' ? '#ffffff' : '#38bdf8';
             ctx.beginPath();
-            ctx.moveTo(x, Math.max(0, y - 34));
-            ctx.lineTo(x, y);
-            ctx.stroke();
+            ctx.arc(x, cy, c.kind === 'wall_behind_furniture' ? 3 : 2.3, 0, Math.PI * 2);
+            ctx.fill();
 
-            ctx.fillStyle = '#38bdf8';
+            ctx.strokeStyle =
+              c.kind === 'wall_behind_furniture'
+                ? 'rgba(255, 255, 255, 0.45)'
+                : 'rgba(56, 189, 248, 0.45)';
+            ctx.lineWidth = 1.1;
             ctx.beginPath();
-            ctx.arc(x, y, 2.5, 0, Math.PI * 2);
-            ctx.fill();
-          } else if (c.kind === 'furniture') {
-            ctx.fillStyle = 'rgba(245, 158, 11, 0.7)';
-            ctx.beginPath();
-            ctx.arc(x, y, 2.5, 0, Math.PI * 2);
-            ctx.fill();
+            ctx.moveTo(x, cy);
+            ctx.lineTo(x, Math.min(screenH, cy + 26));
+            ctx.stroke();
           }
         }
+
+        // Línea de PISO-PARED despejada (verde esmeralda sutil)
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.8)';
+        ctx.beginPath();
+        let floorStarted = false;
+        for (let i = 0; i < cols.length; i++) {
+          const c = cols[i];
+          if (c.kind === 'wall' && (c.source === 'floor' || c.source === 'both')) {
+            const x = c.nx * screenW;
+            const y = c.boundaryNy * screenH;
+            if (!floorStarted) {
+              ctx.moveTo(x, y);
+              floorStarted = true;
+            } else {
+              ctx.lineTo(x, y);
+            }
+          } else {
+            floorStarted = false;
+          }
+        }
+        ctx.stroke();
       }
 
-      // 4) Puntos característicos suaves para feedback de tracking visual
+      // 4) Puntos de tracking sutiles
       if (layersOn) {
         const feats = featuresRef.current;
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.32)';
         for (let i = 0; i < feats.length; i++) {
           const f = feats[i];
           ctx.beginPath();
-          ctx.arc(f.nx * screenW, f.ny * screenH, 1.5, 0, Math.PI * 2);
+          ctx.arc(f.nx * screenW, f.ny * screenH, 1.3, 0, Math.PI * 2);
           ctx.fill();
         }
       }
 
-      // 5) Wireframe 3D proyectado del polígono de paredes construido automáticamente
+      // 5) Wireframe 3D ortogonal de PAREDES proyectado en tiempo real
       if (mapper) {
         const snap = mapper.buildSnapshot(50);
         const poly = snap.autoPolygonWorld;
@@ -455,8 +434,8 @@ export function RoomRecorderStudio({
             projectWorldPointToScreen({ x: p.x, y: p.y, z: ceilMm }, pose, screenW, screenH)
           );
 
-          ctx.lineWidth = 2.4;
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+          ctx.lineWidth = 2.6;
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.94)';
           ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
@@ -479,7 +458,6 @@ export function RoomRecorderStudio({
                 const label = `${segM.toFixed(2)} m`;
                 const tw = ctx.measureText(label).width + 12;
                 ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
-                ctx.beginPath();
                 ctx.fillRect(mx - tw / 2, my - 9, tw, 18);
                 ctx.fillStyle = '#f8fafc';
                 ctx.fillText(label, mx, my);
@@ -487,8 +465,8 @@ export function RoomRecorderStudio({
             }
             if (floorProj[i].visible && ceilProj[i].visible) {
               ctx.save();
-              ctx.lineWidth = 1.25;
-              ctx.strokeStyle = 'rgba(56, 189, 248, 0.5)';
+              ctx.lineWidth = 1.4;
+              ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
               ctx.setLineDash([4, 4]);
               ctx.beginPath();
               ctx.moveTo(floorProj[i].x, floorProj[i].y);
@@ -496,15 +474,28 @@ export function RoomRecorderStudio({
               ctx.stroke();
               ctx.restore();
             }
+            if (ceilProj[i].visible && ceilProj[j].visible) {
+              ctx.save();
+              ctx.lineWidth = 1.4;
+              ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+              ctx.beginPath();
+              ctx.moveTo(ceilProj[i].x, ceilProj[i].y);
+              ctx.lineTo(ceilProj[j].x, ceilProj[j].y);
+              ctx.stroke();
+              ctx.restore();
+            }
           }
         }
       }
 
-      // 6) Capa semántica: MUEBLES (cajas ámbar estilo CAD + etiqueta "Excluido de muro")
+      // 6) Máscara sutil de muebles IGNORADOS (confirma visualmente que se lee la pared detrás)
       if (layersOn && boxes.length > 0) {
-        ctx.font = '700 11px system-ui, sans-serif';
+        ctx.save();
+        ctx.font = '600 10px system-ui, sans-serif';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
+        ctx.setLineDash([5, 5]);
+        ctx.lineWidth = 1.4;
 
         for (let i = 0; i < boxes.length; i++) {
           const b = boxes[i];
@@ -513,32 +504,31 @@ export function RoomRecorderStudio({
           const w = b.nw * screenW;
           const h = b.nh * screenH;
 
-          ctx.fillStyle = 'rgba(245, 158, 11, 0.14)';
-          ctx.fillRect(x, y, w, h);
-          drawCornerBrackets(ctx, x, y, w, h, '#f59e0b');
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
+          ctx.strokeRect(x, y, w, h);
 
-          const pct = Math.round(b.score * 100);
-          const tag = `MUEBLE · ${b.labelEs} ${pct}%`;
-          const tw = ctx.measureText(tag).width + 14;
-          const pillY = y >= 26 ? y - 22 : y + 6;
-          ctx.fillStyle = 'rgba(15, 15, 18, 0.88)';
-          ctx.fillRect(x, pillY, tw, 18);
-          ctx.fillStyle = '#fcd34d';
-          ctx.fillText(tag, x + 7, pillY + 9);
+          const tag = `Ignorado: ${b.labelEs}`;
+          const tw = ctx.measureText(tag).width + 10;
+          const pillY = y >= 22 ? y - 18 : y + 4;
+          ctx.fillStyle = 'rgba(12, 12, 14, 0.7)';
+          ctx.fillRect(x, pillY, tw, 15);
+          ctx.fillStyle = 'rgba(203, 213, 225, 0.9)';
+          ctx.fillText(tag, x + 5, pillY + 7.5);
         }
+        ctx.restore();
       }
 
       // 7) Retícula minimalista central
       const cx = screenW / 2;
       const cy = screenH / 2;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
-      ctx.arc(cx, cy, 18, 0, Math.PI * 2);
+      ctx.arc(cx, cy, 16, 0, Math.PI * 2);
       ctx.stroke();
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
-      ctx.arc(cx, cy, 2.2, 0, Math.PI * 2);
+      ctx.arc(cx, cy, 2, 0, Math.PI * 2);
       ctx.fill();
 
       ctx.restore();
@@ -546,7 +536,6 @@ export function RoomRecorderStudio({
 
     rafId = window.requestAnimationFrame(renderFrame);
 
-    // Actualizar métricas HUD en React solo a 4 Hz (cero lag en renderLoop)
     const hudTimer = window.setInterval(() => {
       if (mapperRef.current) {
         const snap = mapperRef.current.buildSnapshot(50);
@@ -580,7 +569,7 @@ export function RoomRecorderStudio({
   };
 
   const resetPoseAndMap = () => {
-    poseRef.current = { yawDeg: 0, pitchDownDeg: 28, betaDeg: 62 };
+    poseRef.current = { yawDeg: 0, pitchDownDeg: 10, betaDeg: 80 };
     mapperRef.current?.reset();
     detectionsRef.current = [];
     columnsRef.current = [];
@@ -590,7 +579,7 @@ export function RoomRecorderStudio({
   };
 
   const handleStartLiveMapping = async () => {
-    setStatusMsg('Activando cámara para mapeo en vivo...');
+    setStatusMsg('Activando cámara para mapear paredes...');
     await requestOrientationPermissionIfNeeded();
     if (!navigator.mediaDevices?.getUserMedia) {
       setStatusMsg('Tu navegador no permite acceso a la cámara. Usa medidas manuales o WebXR AR.');
@@ -666,37 +655,50 @@ export function RoomRecorderStudio({
     const thumb = captureThumbnail();
     stopCamera();
 
-    const a = snap.autoPolygonNormalized[0];
-    const b = snap.autoPolygonNormalized[1];
-    const estWall1M = Math.max(0.5, Math.hypot(b.x - a.x, b.y - a.y) / 1000);
+    const pts = snap.autoPolygonNormalized;
+    const estWall1M = Math.max(0.5, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) / 1000);
+    const estWall2M =
+      pts.length >= 3
+        ? Math.max(0.5, Math.hypot(pts[2].x - pts[1].x, pts[2].y - pts[1].y) / 1000)
+        : 3.0;
 
     setCalibSnapshot(snap);
     setCalibThumb(thumb);
     setCalibWall1M(estWall1M.toFixed(2));
+    setCalibWall2M(estWall2M.toFixed(2));
     setMode('calibrate');
   };
 
   const handleConfirmBuild3D = async () => {
     if (!calibSnapshot) return;
-    const parsedM = Number(calibWall1M.replace(',', '.'));
-    const targetWallMm = Number.isFinite(parsedM) && parsedM >= 0.4 ? parsedM * 1000 : 0;
+    const w1M = Number(calibWall1M.replace(',', '.'));
+    const w2M = Number(calibWall2M.replace(',', '.'));
 
-    const scaled =
-      targetWallMm > 0
-        ? scaleVerticesByReferenceWall(calibSnapshot.autoPolygonNormalized, 0, targetWallMm)
-        : { vertices: calibSnapshot.autoPolygonNormalized, scaleFactor: 1 };
+    let finalVertices: Point2D[];
+    if (
+      calibSnapshot.shapeKind === 'rect' &&
+      calibSnapshot.autoPolygonNormalized.length === 4 &&
+      Number.isFinite(w1M) &&
+      w1M >= 0.5 &&
+      Number.isFinite(w2M) &&
+      w2M >= 0.5
+    ) {
+      finalVertices = scaleRectRoomDimensions(
+        calibSnapshot.autoPolygonNormalized,
+        w1M * 1000,
+        w2M * 1000
+      );
+    } else if (Number.isFinite(w1M) && w1M >= 0.4) {
+      finalVertices = scaleVerticesByReferenceWall(
+        calibSnapshot.autoPolygonNormalized,
+        0,
+        w1M * 1000
+      ).vertices;
+    } else {
+      finalVertices = calibSnapshot.autoPolygonNormalized;
+    }
 
-    const areaM2 = computeFloorAreaM2(scaled.vertices);
-    const detectedModels = includeFurnitureIn3D
-      ? mappedFurnitureToCustomModels(
-          calibSnapshot.furniture,
-          scaled.vertices,
-          calibSnapshot.worldOffsetX,
-          calibSnapshot.worldOffsetY,
-          scaled.scaleFactor
-        )
-      : [];
-
+    const areaM2 = computeFloorAreaM2(finalVertices);
     const entry: RecordedSpaceCapture = {
       id: `map-${Date.now()}`,
       name: spaceName.trim() || 'Espacio mapeado',
@@ -716,7 +718,7 @@ export function RoomRecorderStudio({
             },
           ]
         : [],
-      vertices: scaled.vertices,
+      vertices: finalVertices,
       ceilingHeightMm,
       areaM2,
     };
@@ -734,11 +736,11 @@ export function RoomRecorderStudio({
     setCalibSnapshot(null);
     setMode('idle');
 
+    // Solo paredes limpias al 3D (cero cajas automáticas de muebles)
     onApplyCapturedRoom({
       name: entry.name,
       vertices: entry.vertices,
       ceilingHeightMm: entry.ceilingHeightMm,
-      detectedModels,
     });
   };
 
@@ -758,7 +760,6 @@ export function RoomRecorderStudio({
     }
   };
 
-  // Soporte táctil/mouse para girar manualmente cuando no hay giroscopio (PC)
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     dragRef.current = { active: true, x: e.clientX, y: e.clientY };
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -772,8 +773,8 @@ export function RoomRecorderStudio({
     dragRef.current.y = e.clientY;
     poseRef.current.yawDeg = normalizeDeg360(poseRef.current.yawDeg + dx * 0.25);
     poseRef.current.pitchDownDeg = Math.max(
-      6,
-      Math.min(78, poseRef.current.pitchDownDeg + dy * 0.18)
+      -25,
+      Math.min(72, poseRef.current.pitchDownDeg + dy * 0.18)
     );
   };
 
@@ -781,21 +782,14 @@ export function RoomRecorderStudio({
     dragRef.current = null;
   };
 
-  // Datos del radar 104x104 con muros + muebles ámbar + cono FOV
+  // Radar 104×104 enfocado 100% en paredes limpias (sin nube de puntos de muebles)
   const radarData = useMemo(() => {
     const size = 104;
     const cx = size / 2;
     const cy = size / 2;
     const maxR = 38;
-    const allPts = [
-      ...hudSnapshot.wallPointsWorld,
-      ...hudSnapshot.autoPolygonWorld,
-      ...hudSnapshot.furniture.map((f) => ({ x: f.xMm, y: f.yMm })),
-    ];
-    const maxDistMm = Math.max(
-      3200,
-      ...allPts.map((p) => Math.hypot(p.x, p.y))
-    );
+    const allPts = [...hudSnapshot.wallPointsWorld, ...hudSnapshot.autoPolygonWorld];
+    const maxDistMm = Math.max(3200, ...allPts.map((p) => Math.hypot(p.x, p.y)));
     const scale = maxR / maxDistMm;
 
     const polyPts = hudSnapshot.autoPolygonWorld.map((p) => ({
@@ -806,10 +800,6 @@ export function RoomRecorderStudio({
       x: cx + p.x * scale,
       y: cy + p.y * scale,
     }));
-    const furnDots = hudSnapshot.furniture.map((f) => ({
-      x: cx + f.xMm * scale,
-      y: cy + f.yMm * scale,
-    }));
 
     const a1 = ((hudHeadingDeg - 28) * Math.PI) / 180;
     const a2 = ((hudHeadingDeg + 28) * Math.PI) / 180;
@@ -817,19 +807,28 @@ export function RoomRecorderStudio({
       cy + Math.sin(a1) * 40
     } A 40 40 0 0 1 ${cx + Math.cos(a2) * 40} ${cy + Math.sin(a2) * 40} Z`;
 
-    return { size, cx, cy, polyPts, rawDots, furnDots, wedge };
+    return { size, cx, cy, polyPts, rawDots, wedge };
   }, [hudSnapshot, hudHeadingDeg]);
 
   const aiBadgeText =
     aiStatus === 'ready'
-      ? 'IA: Paredes + Muebles'
+      ? 'IA: Solo paredes'
       : aiStatus === 'loading'
         ? 'Cargando IA...'
-        : 'Modo Geométrico';
+        : 'Modo Cielo + Piso';
 
+  // Preview de calibración limpio con etiquetas M1..Mn en cada muro
   const calibPreviewData = useMemo(() => {
     if (!calibSnapshot || calibSnapshot.autoPolygonNormalized.length < 3) return null;
-    const pts = calibSnapshot.autoPolygonNormalized;
+    const isRect = calibSnapshot.shapeKind === 'rect' && calibSnapshot.autoPolygonNormalized.length === 4;
+    const w1M = Number(calibWall1M.replace(',', '.'));
+    const w2M = Number(calibWall2M.replace(',', '.'));
+
+    let pts = calibSnapshot.autoPolygonNormalized;
+    if (isRect && Number.isFinite(w1M) && w1M >= 0.5 && Number.isFinite(w2M) && w2M >= 0.5) {
+      pts = scaleRectRoomDimensions(pts, w1M * 1000, w2M * 1000);
+    }
+
     const xs = pts.map((p) => p.x);
     const ys = pts.map((p) => p.y);
     const minX = Math.min(...xs);
@@ -838,25 +837,26 @@ export function RoomRecorderStudio({
     const maxY = Math.max(...ys);
     const w = Math.max(500, maxX - minX);
     const h = Math.max(500, maxY - minY);
-    const pad = Math.max(400, Math.max(w, h) * 0.16);
-    const furn = calibSnapshot.furniture.map((f) => ({
-      x: f.xMm - calibSnapshot.worldOffsetX,
-      y: f.yMm - calibSnapshot.worldOffsetY,
-      label: f.labelEs,
-    }));
+    const pad = Math.max(480, Math.max(w, h) * 0.2);
+
+    const wallLabels = pts.map((a, i) => {
+      const b = pts[(i + 1) % pts.length];
+      const lenM = Math.hypot(b.x - a.x, b.y - a.y) / 1000;
+      return {
+        x: (a.x + b.x) / 2,
+        y: (a.y + b.y) / 2,
+        text: `M${i + 1}: ${lenM.toFixed(2)}m`,
+      };
+    });
+
     return {
       vb: `${minX - pad} ${minY - pad} ${w + pad * 2} ${h + pad * 2}`,
       pts,
-      furn,
+      wallLabels,
       strokeW: Math.max(35, Math.max(w, h) * 0.018),
-      dotR: Math.max(70, Math.max(w, h) * 0.03),
+      fontSize: Math.max(120, Math.max(w, h) * 0.06),
     };
-  }, [calibSnapshot]);
-
-  const presetFurnitureCount = useMemo(
-    () => (calibSnapshot ? calibSnapshot.furniture.filter((f) => f.suggestedPreset).length : 0),
-    [calibSnapshot]
-  );
+  }, [calibSnapshot, calibWall1M, calibWall2M]);
 
   return (
     <div className="recorder-hero">
@@ -865,19 +865,17 @@ export function RoomRecorderStudio({
           <div className="card-header">
             <ScanLine size={20} />
             <div>
-              <h2 className="panel-title">Mapeo 3D en vivo</h2>
+              <h2 className="panel-title">Mapeo de paredes en vivo</h2>
               <span className="muted-text">
-                Analiza la cámara en tiempo real, separa <strong>Piso</strong>,{' '}
-                <strong>Paredes</strong> y <strong>Muebles</strong> y construye el plano
-                automáticamente al girar.
+                Detecta las <strong>paredes incluso detrás de muebles</strong> usando el borde
+                cielo-pared. Los muebles se ignoran para darte un plano recto y limpio.
               </span>
             </div>
           </div>
 
           <div className="semantic-legend">
-            <span className="legend-chip floor">Piso</span>
-            <span className="legend-chip wall">Paredes</span>
-            <span className="legend-chip furniture">Muebles (IA)</span>
+            <span className="legend-chip wall">Paredes (detrás de muebles)</span>
+            <span className="legend-chip floor">Piso despejado</span>
           </div>
 
           <button
@@ -885,7 +883,7 @@ export function RoomRecorderStudio({
             className="btn-scanner-start full-width"
             onClick={handleStartLiveMapping}
           >
-            <ScanLine size={17} /> Iniciar mapeo en vivo
+            <ScanLine size={17} /> Iniciar mapeo de paredes
           </button>
 
           <div className="grid-2">
@@ -910,15 +908,15 @@ export function RoomRecorderStudio({
           </div>
 
           <p className="muted-text">
-            Tip: sin LiDAR/ARCore, la escala exacta se ajusta al final ingresando el largo de{' '}
-            <strong>1 solo muro</strong>.
+            Tip: apunta hacia el encuentro de la pared con el techo y gira 360°; el plano ignora
+            sillas, escritorios y cajas automáticamente.
           </p>
           {statusMsg && <p className="scanner-status-note">{statusMsg}</p>}
         </div>
       )}
 
       {mode === 'live' && (
-        <div className="measure-fullscreen-overlay" role="dialog" aria-label="Mapeo 3D en vivo">
+        <div className="measure-fullscreen-overlay" role="dialog" aria-label="Mapeo de paredes en vivo">
           <video
             ref={videoRef}
             className="measure-fullscreen-video"
@@ -936,30 +934,24 @@ export function RoomRecorderStudio({
             onPointerCancel={handlePointerUp}
           />
 
-          {/* Barra superior con estado IA, métricas y radar 104×104 */}
           <div className="measure-top-bar">
             <div className="measure-top-left">
               <div className="measure-pill-row">
                 <span className={`ai-status-pill ${aiStatus}`}>{aiBadgeText}</span>
                 <span className="measure-pill mono">{hudSnapshot.coveragePct}% 360°</span>
                 <span className="measure-pill mono">
-                  {hudSnapshot.autoPolygonNormalized.length} muros · {hudSnapshot.furniture.length}{' '}
-                  muebles
+                  {hudSnapshot.autoPolygonNormalized.length} muros
+                  {hudSnapshot.behindFurnitureCount > 0 ? ' · tras mueble ✓' : ''}
                 </span>
               </div>
               <div className="measure-hint-pill">{hudSnapshot.statusHint}</div>
-              <div className="semantic-legend compact">
-                <span className="legend-chip floor">Piso</span>
-                <span className="legend-chip wall">Pared</span>
-                <span className="legend-chip furniture">Mueble</span>
-              </div>
             </div>
 
             <div className="measure-top-right">
               <svg
                 className="measure-radar large"
                 viewBox={`0 0 ${radarData.size} ${radarData.size}`}
-                aria-label="Radar de paredes y muebles 360 grados"
+                aria-label="Radar de paredes 360 grados"
               >
                 <circle
                   cx={radarData.cx}
@@ -989,24 +981,18 @@ export function RoomRecorderStudio({
                   );
                 })}
                 <path d={radarData.wedge} fill="rgba(255,255,255,0.14)" />
-                {/* Muestras individuales de pared */}
                 {radarData.rawDots.map((d, i) => (
                   <circle key={`w-${i}`} cx={d.x} cy={d.y} r={1.3} fill="rgba(56,189,248,0.65)" />
                 ))}
-                {/* Polígono automático de paredes */}
                 {radarData.polyPts.length >= 3 && (
                   <polygon
                     points={radarData.polyPts.map((p) => `${p.x},${p.y}`).join(' ')}
-                    fill="rgba(16, 185, 129, 0.16)"
+                    fill="rgba(56, 189, 248, 0.14)"
                     stroke="#ffffff"
-                    strokeWidth={1.8}
+                    strokeWidth={2}
                     strokeLinejoin="round"
                   />
                 )}
-                {/* Muebles detectados en ámbar */}
-                {radarData.furnDots.map((f, i) => (
-                  <circle key={`f-${i}`} cx={f.x} cy={f.y} r={3.1} fill="#f59e0b" />
-                ))}
                 <circle cx={radarData.cx} cy={radarData.cy} r={2.2} fill="#ffffff" />
               </svg>
 
@@ -1021,7 +1007,6 @@ export function RoomRecorderStudio({
             </div>
           </div>
 
-          {/* Dock inferior minimalista */}
           <div className="measure-bottom-dock">
             {showControls && (
               <div className="measure-controls-popover">
@@ -1031,7 +1016,7 @@ export function RoomRecorderStudio({
                     type="text"
                     value={spaceName}
                     onChange={(e) => setSpaceName(e.target.value)}
-                    placeholder="Ej: Living"
+                    placeholder="Ej: Pieza"
                   />
                 </label>
                 <div className="grid-2">
@@ -1057,27 +1042,17 @@ export function RoomRecorderStudio({
                     Cielo: {(ceilingHeightMm / 1000).toFixed(2)} m
                   </button>
                 </div>
-                <div className="grid-2">
-                  <button
-                    type="button"
-                    className="measure-popover-btn"
-                    onClick={() => setShowAiLayers((v) => !v)}
-                  >
-                    {showAiLayers ? <Eye size={13} /> : <EyeOff size={13} />} Capas IA:{' '}
-                    {showAiLayers ? 'ON' : 'OFF'}
-                  </button>
-                  <button
-                    type="button"
-                    className="measure-popover-btn"
-                    onClick={() => setIncludeFurnitureIn3D((v) => !v)}
-                  >
-                    Muebles IA al 3D: {includeFurnitureIn3D ? 'Sí' : 'No'}
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  className="measure-popover-btn"
+                  onClick={() => setShowAiLayers((v) => !v)}
+                >
+                  {showAiLayers ? <Eye size={13} /> : <EyeOff size={13} />} Líneas de pared y
+                  máscara IA: {showAiLayers ? 'ON' : 'OFF'}
+                </button>
                 {!gyroActive && (
                   <p className="muted-text">
-                    Sin giroscopio: arrastra sobre la pantalla para simular giro o usa flujo óptico
-                    de la cámara.
+                    Sin giroscopio: arrastra sobre la pantalla para girar o usa el flujo óptico.
                   </p>
                 )}
               </div>
@@ -1140,12 +1115,12 @@ export function RoomRecorderStudio({
         </div>
       )}
 
-      {/* Modal rápido de calibración de escala (1 muro) */}
+      {/* Modal limpio de confirmación de paredes (sin cajas de muebles) */}
       {mode === 'calibrate' && calibSnapshot && (
-        <div className="calib-backdrop" role="dialog" aria-label="Calibrar plano mapeado">
+        <div className="calib-backdrop" role="dialog" aria-label="Confirmar plano de paredes">
           <div className="card calib-card">
             <div className="card-header between">
-              <h3 className="panel-title">Confirmar plano mapeado</h3>
+              <h3 className="panel-title">Confirmar plano de paredes</h3>
               <button
                 type="button"
                 className="measure-icon-btn small"
@@ -1160,30 +1135,33 @@ export function RoomRecorderStudio({
               <svg viewBox={calibPreviewData.vb} className="calib-preview-svg">
                 <polygon
                   points={calibPreviewData.pts.map((p) => `${p.x},${p.y}`).join(' ')}
-                  fill="rgba(16, 185, 129, 0.16)"
+                  fill="rgba(56, 189, 248, 0.14)"
                   stroke="#38bdf8"
                   strokeWidth={calibPreviewData.strokeW}
                   strokeLinejoin="round"
                 />
-                {/* Muro 1 resaltado para calibración */}
                 <line
                   x1={calibPreviewData.pts[0].x}
                   y1={calibPreviewData.pts[0].y}
                   x2={calibPreviewData.pts[1].x}
                   y2={calibPreviewData.pts[1].y}
                   stroke="#22c55e"
-                  strokeWidth={calibPreviewData.strokeW * 1.45}
+                  strokeWidth={calibPreviewData.strokeW * 1.4}
                   strokeLinecap="round"
                 />
-                {calibPreviewData.furn.map((f, i) => (
-                  <g key={i}>
-                    <circle
-                      cx={f.x}
-                      cy={f.y}
-                      r={calibPreviewData.dotR}
-                      fill="#f59e0b"
-                    />
-                  </g>
+                {calibPreviewData.wallLabels.map((wl, i) => (
+                  <text
+                    key={i}
+                    x={wl.x}
+                    y={wl.y}
+                    fill="#f8fafc"
+                    fontSize={calibPreviewData.fontSize}
+                    fontWeight="700"
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                  >
+                    {wl.text}
+                  </text>
                 ))}
               </svg>
             )}
@@ -1197,42 +1175,71 @@ export function RoomRecorderStudio({
               />
             </label>
 
-            <div className="grid-2">
-              <label className="field">
-                <span>Largo real Muro 1 verde (m)</span>
-                <input
-                  type="number"
-                  min={0.5}
-                  max={25}
-                  step={0.05}
-                  value={calibWall1M}
-                  onChange={(e) => setCalibWall1M(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Altura cielo (m)</span>
-                <input
-                  type="number"
-                  min={1.8}
-                  max={5}
-                  step={0.05}
-                  value={(ceilingHeightMm / 1000).toFixed(2)}
-                  onChange={(e) =>
-                    setCeilingHeightMm(Math.round((Number(e.target.value) || 2.4) * 1000))
-                  }
-                />
-              </label>
-            </div>
-
-            {presetFurnitureCount > 0 && (
-              <label className="checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={includeFurnitureIn3D}
-                  onChange={(e) => setIncludeFurnitureIn3D(e.target.checked)}
-                />
-                Agregar {presetFurnitureCount} mueble(s) detectado(s) por IA al 3D
-              </label>
+            {calibSnapshot.shapeKind === 'rect' ? (
+              <div className="grid-3">
+                <label className="field">
+                  <span>Ancho M1 (m)</span>
+                  <input
+                    type="number"
+                    min={0.5}
+                    max={25}
+                    step={0.05}
+                    value={calibWall1M}
+                    onChange={(e) => setCalibWall1M(e.target.value)}
+                  />
+                </label>
+                <label className="field">
+                  <span>Largo M2 (m)</span>
+                  <input
+                    type="number"
+                    min={0.5}
+                    max={25}
+                    step={0.05}
+                    value={calibWall2M}
+                    onChange={(e) => setCalibWall2M(e.target.value)}
+                  />
+                </label>
+                <label className="field">
+                  <span>Cielo (m)</span>
+                  <input
+                    type="number"
+                    min={1.8}
+                    max={5}
+                    step={0.05}
+                    value={(ceilingHeightMm / 1000).toFixed(2)}
+                    onChange={(e) =>
+                      setCeilingHeightMm(Math.round((Number(e.target.value) || 2.4) * 1000))
+                    }
+                  />
+                </label>
+              </div>
+            ) : (
+              <div className="grid-2">
+                <label className="field">
+                  <span>Largo real Muro 1 verde (m)</span>
+                  <input
+                    type="number"
+                    min={0.5}
+                    max={25}
+                    step={0.05}
+                    value={calibWall1M}
+                    onChange={(e) => setCalibWall1M(e.target.value)}
+                  />
+                </label>
+                <label className="field">
+                  <span>Altura cielo (m)</span>
+                  <input
+                    type="number"
+                    min={1.8}
+                    max={5}
+                    step={0.05}
+                    value={(ceilingHeightMm / 1000).toFixed(2)}
+                    onChange={(e) =>
+                      setCeilingHeightMm(Math.round((Number(e.target.value) || 2.4) * 1000))
+                    }
+                  />
+                </label>
+              </div>
             )}
 
             <div className="grid-2">
@@ -1247,7 +1254,6 @@ export function RoomRecorderStudio({
         </div>
       )}
 
-      {/* Biblioteca de espacios mapeados guardados en IndexedDB */}
       {savedCaptures.length > 0 && mode === 'idle' && (
         <div className="card">
           <div className="card-header between">

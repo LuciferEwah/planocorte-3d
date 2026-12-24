@@ -5,7 +5,6 @@ import { getRoomBounds } from '../core/sceneBuilder';
 import {
   DEFAULT_SCAN_TRANSFORM,
   ROOM_PRESETS,
-  type CustomModel,
   type OpeningKind,
   type Point2D,
   type RoomConfig,
@@ -24,7 +23,6 @@ interface CapturePanelProps {
   section?: 'record' | 'settings';
   room: RoomConfig;
   onChangeRoom: (room: RoomConfig, options?: { coalesce?: boolean }) => void;
-  onApplyDetectedModels?: (models: CustomModel[]) => void;
   onOpenPlan?: () => void;
   externalScanName: string | null;
   externalScanMeta: { boundsMm: { widthMm: number; heightMm: number; depthMm: number }; triangleCount: number } | null;
@@ -39,7 +37,6 @@ export function CapturePanel({
   section = 'settings',
   room,
   onChangeRoom,
-  onApplyDetectedModels,
   onOpenPlan,
   externalScanName,
   externalScanMeta,
@@ -108,7 +105,6 @@ export function CapturePanel({
     name: string;
     vertices: Point2D[];
     ceilingHeightMm: number;
-    detectedModels?: CustomModel[];
   }) => {
     onChangeRoom(
       {
@@ -120,9 +116,6 @@ export function CapturePanel({
       },
       { coalesce: false }
     );
-    if (payload.detectedModels && payload.detectedModels.length > 0) {
-      onApplyDetectedModels?.(payload.detectedModels);
-    }
     onOpenPlan?.();
   };
 

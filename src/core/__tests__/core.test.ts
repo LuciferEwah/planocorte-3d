@@ -37,8 +37,10 @@ import {
 import { mapCocoClassToSemantic } from '../semanticDetector';
 import {
   analyzeFloorWallProfile,
+  fitArchitecturalRoomPolygon,
   LiveRoomMapper,
   mappedFurnitureToCustomModels,
+  scaleRectRoomDimensions,
   scaleVerticesByReferenceWall,
 } from '../liveRoomMapper';
 import { analyzeModelPhysics } from '../physicsEngine';
@@ -957,16 +959,108 @@ describe('v0.5.0 live semantic mapper (Edge AI + floor-wall profiler + auto-poly
     );
 
     expect(cols).toHaveLength(20);
-    const wallCols = cols.filter((c) => c.kind === 'wall');
-    const furnCols = cols.filter((c) => c.kind === 'furniture');
+    const wallCols = cols.filter((c) => c.kind === 'wall' || c.kind === 'wall_behind_furniture');
+    const furnCols = cols.filter((c) => c.kind === 'furniture_occluded' || c.kind === 'wall_behind_furniture');
     expect(wallCols.length).toBeGreaterThanOrEqual(10);
     expect(furnCols.length).toBeGreaterThanOrEqual(4);
     expect(furnCols[0].furnitureLabel).toBe('Sofá');
-    for (const wc of wallCols) {
+    for (const wc of cols.filter((c) => c.kind === 'wall')) {
       expect(wc.boundaryNy).toBeGreaterThan(0.5);
       expect(wc.boundaryNy).toBeLessThan(0.75);
       expect(wc.distanceMm).toBeGreaterThan(700);
     }
+  });
+
+  it('detects walls behind furniture using the ceiling-wall junction', () => {
+    const w = 160;
+    const h = 120;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    const ceilLineY = Math.floor(h * 0.22); // Cielo en el 22% superior
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        if (y < ceilLineY) {
+          // Cielo gris claro
+          rgba[o] = 242; rgba[o + 1] = 244; rgba[o + 2] = 246; rgba[o + 3] = 255;
+        } else {
+          // Pared beige clara
+          rgba[o] = 175; rgba[o + 1] = 185; rgba[o + 2] = 195; rgba[o + 3] = 255;
+        }
+      }
+    }
+
+    // Un escritorio + silla tapan por completo la parte inferior del cuadro
+    const blockingFurniture = [
+      {
+        id: 'desk',
+        rawClass: 'chair',
+        labelEs: 'Silla',
+        category: 'furniture' as const,
+        score: 0.9,
+        nx: 0.2,
+        ny: 0.42,
+        nw: 0.6,
+        nh: 0.56,
+        suggestedPreset: null,
+        approxSizeMm: { w: 600, h: 900, d: 600 },
+      },
+    ];
+
+    const cols = analyzeFloorWallProfile(
+      rgba,
+      w,
+      h,
+      blockingFurniture,
+      1400,
+      { yawDeg: 0, pitchDownDeg: 4, ceilingHeightMm: 2400 },
+      20
+    );
+
+    const behind = cols.filter((c) => c.kind === 'wall_behind_furniture');
+    expect(behind.length).toBeGreaterThanOrEqual(8);
+    for (const c of behind) {
+      expect(c.source).toBe('ceiling');
+      expect(c.distanceMm).toBeGreaterThan(700);
+      expect(typeof c.ceilingNy).toBe('number');
+    }
+  });
+
+  it('fits noisy 360° wall rays with extreme spikes into a clean orthogonal rectangle', () => {
+    const halfW = 2000;
+    const halfD = 1500;
+    const pts: Array<{ x: number; y: number }> = [];
+    for (let deg = 0; deg < 360; deg += 10) {
+      const rad = (deg * Math.PI) / 180;
+      const cx = Math.cos(rad);
+      const sy = Math.sin(rad);
+      const rx = Math.abs(cx) > 1e-4 ? halfW / Math.abs(cx) : Infinity;
+      const ry = Math.abs(sy) > 1e-4 ? halfD / Math.abs(sy) : Infinity;
+      let r = Math.min(rx, ry);
+      // Introducir picos extremos falsos (muebles/espejos)
+      if (deg === 40) r = 800;
+      if (deg === 190) r = 7500;
+      pts.push({ x: Math.round(cx * r), y: Math.round(sy * r) });
+    }
+
+    const fit = fitArchitecturalRoomPolygon(pts, 50);
+    expect(fit.shapeKind).toBe('rect');
+    expect(fit.normalizedPolygon).toHaveLength(4);
+
+    const area = Math.abs(
+      (fit.normalizedPolygon[1].x - fit.normalizedPolygon[0].x) *
+        (fit.normalizedPolygon[2].y - fit.normalizedPolygon[1].y)
+    ) / 1_000_000;
+    expect(area).toBeGreaterThan(9);
+    expect(area).toBeLessThan(15);
+
+    const scaled = scaleRectRoomDimensions(fit.normalizedPolygon, 4200, 3100);
+    expect(scaled).toEqual([
+      { x: 0, y: 0 },
+      { x: 4200, y: 0 },
+      { x: 4200, y: 3100 },
+      { x: 0, y: 3100 },
+    ]);
   });
 
   it('automatically builds a room polygon from 360° frames, clusters furniture & scales Wall 1', () => {

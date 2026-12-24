@@ -5,14 +5,16 @@ import {
 } from './roomRecorder';
 import type { DetectedSemanticObject, SemanticCategory } from './semanticDetector';
 import { createModelPreset, type CustomModel, type ModelPresetType, type Point2D } from './types';
-import { simplifyPolygon2DWasm } from './wasmBridge';
 import { computeFloorAreaM2 } from './webxr';
 
-export type ColumnSampleKind = 'wall' | 'furniture' | 'unknown';
+export type ColumnSampleKind = 'wall' | 'wall_behind_furniture' | 'furniture_occluded' | 'unknown';
+export type RoomShapeKind = 'rect' | 'l_shape' | 'manual' | 'none';
 
 export interface WallColumnSample {
   nx: number;
   boundaryNy: number;
+  ceilingNy?: number;
+  source?: 'ceiling' | 'floor' | 'both';
   kind: ColumnSampleKind;
   distanceMm: number;
   worldXMm: number;
@@ -47,6 +49,8 @@ export interface LiveMapSnapshot {
   worldOffsetY: number;
   areaM2: number;
   furniture: MappedFurnitureItem[];
+  shapeKind: RoomShapeKind;
+  behindFurnitureCount: number;
   statusHint: string;
   isReadyToBuild: boolean;
 }
@@ -56,10 +60,12 @@ export interface PoseAngles {
   pitchDownDeg: number;
   fovHDeg?: number;
   fovVDeg?: number;
+  ceilingHeightMm?: number;
 }
 
 const DEFAULT_FOV_H = 62;
 const DEFAULT_FOV_V = 46;
+const DEFAULT_CEILING_MM = 2400;
 const BIN_COUNT = 72; // 5° por bin
 const SECTOR_COUNT = 12; // 30° por sector
 const MAX_BIN_SAMPLES = 9;
@@ -80,13 +86,22 @@ function median(values: number[]): number {
   return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
 }
 
+function percentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = clamp(p * (sorted.length - 1), 0, sorted.length - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  const frac = idx - lo;
+  return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+}
+
 function pointCoveredByFurniture(
   nx: number,
   furnitureBoxes: DetectedSemanticObject[]
 ): DetectedSemanticObject | null {
   for (let i = 0; i < furnitureBoxes.length; i++) {
     const b = furnitureBoxes[i];
-    if (b.ny + b.nh >= 0.48 && nx >= b.nx && nx <= b.nx + b.nw) {
+    if (b.ny + b.nh >= 0.45 && nx >= b.nx && nx <= b.nx + b.nw) {
       return b;
     }
   }
@@ -94,8 +109,10 @@ function pointCoveredByFurniture(
 }
 
 /**
- * Analiza columnas verticales de un frame RGBA pequeño (ej. 160x120) para detectar la
- * frontera piso-pared (zocalo) excluyendo columnas ocupadas por muebles detectados por IA.
+ * Detector dual de muros en vivo:
+ * 1) Escaneo CIELO -> PARED (arriba hacia abajo): ve la pared DETRÁS de sillas, mesas y estantes.
+ * 2) Escaneo PISO -> PARED (abajo hacia arriba): solo en columnas despejadas sin muebles.
+ * Los muebles detectados por IA nunca generan muros ni cajas en el plano: solo enmascaran la zona baja.
  */
 export function analyzeFloorWallProfile(
   rgba: Uint8ClampedArray,
@@ -113,126 +130,237 @@ export function analyzeFloorWallProfile(
   const fovH = pose.fovHDeg ?? DEFAULT_FOV_H;
   const fovV = pose.fovVDeg ?? DEFAULT_FOV_V;
   const safeHeight = clamp(cameraHeightMm, 400, 2600);
+  const safeCeiling = clamp(pose.ceilingHeightMm ?? DEFAULT_CEILING_MM, safeHeight + 350, 5000);
+  const headroomMm = safeCeiling - safeHeight;
 
-  // Estadística adaptativa del piso en el 16% inferior fuera de cajas de muebles
+  // Estadística adaptativa del CIELO (12% superior)
+  const ceilEndY = Math.max(4, Math.floor(height * 0.12));
+  let crSum = 0, cgSum = 0, cbSum = 0, clSum = 0, clSqSum = 0, cCount = 0;
+  for (let y = 2; y < ceilEndY; y += 2) {
+    const row = y * width * 4;
+    for (let x = 2; x < width - 2; x += 4) {
+      const o = row + x * 4;
+      const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
+      const lum = (r * 77 + g * 150 + b * 29) >> 8;
+      crSum += r; cgSum += g; cbSum += b;
+      clSum += lum; clSqSum += lum * lum;
+      cCount++;
+    }
+  }
+  const cMeanR = cCount > 0 ? crSum / cCount : 210;
+  const cMeanG = cCount > 0 ? cgSum / cCount : 210;
+  const cMeanB = cCount > 0 ? cbSum / cCount : 210;
+  const cMeanL = cCount > 0 ? clSum / cCount : 210;
+  const ceilStd = cCount > 0 ? Math.sqrt(Math.max(0, clSqSum / cCount - cMeanL * cMeanL)) : 10;
+  const ceilColorThresh = clamp(20 + ceilStd * 1.3, 22, 72);
+  const ceilGradThresh = clamp(12 + ceilStd * 0.55, 14, 44);
+
+  // Estadística adaptativa del PISO (16% inferior fuera de cajas de muebles)
   const floorStartY = Math.floor(height * 0.84);
-  let rSum = 0;
-  let gSum = 0;
-  let bSum = 0;
-  let lSum = 0;
-  let lSqSum = 0;
-  let floorCount = 0;
-
+  let rSum = 0, gSum = 0, bSum = 0, lSum = 0, lSqSum = 0, floorCount = 0;
   for (let y = floorStartY; y < height - 1; y += 2) {
     const row = y * width * 4;
     for (let x = 2; x < width - 2; x += 4) {
-      const nx = x / width;
-      if (pointCoveredByFurniture(nx, furnitureBoxes)) continue;
+      if (pointCoveredByFurniture(x / width, furnitureBoxes)) continue;
       const o = row + x * 4;
-      const r = rgba[o];
-      const g = rgba[o + 1];
-      const b = rgba[o + 2];
+      const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
       const lum = (r * 77 + g * 150 + b * 29) >> 8;
-      rSum += r;
-      gSum += g;
-      bSum += b;
-      lSum += lum;
-      lSqSum += lum * lum;
+      rSum += r; gSum += g; bSum += b;
+      lSum += lum; lSqSum += lum * lum;
       floorCount++;
     }
   }
-
   if (floorCount < 10) {
-    // Fallback si toda la franja inferior estaba tapada por muebles
     for (let y = floorStartY; y < height - 1; y += 2) {
       const row = y * width * 4;
       for (let x = 2; x < width - 2; x += 4) {
         const o = row + x * 4;
-        const r = rgba[o];
-        const g = rgba[o + 1];
-        const b = rgba[o + 2];
+        const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
         const lum = (r * 77 + g * 150 + b * 29) >> 8;
-        rSum += r;
-        gSum += g;
-        bSum += b;
-        lSum += lum;
-        lSqSum += lum * lum;
+        rSum += r; gSum += g; bSum += b;
+        lSum += lum; lSqSum += lum * lum;
         floorCount++;
       }
     }
   }
+  const fMeanR = floorCount > 0 ? rSum / floorCount : 120;
+  const fMeanG = floorCount > 0 ? gSum / floorCount : 120;
+  const fMeanB = floorCount > 0 ? bSum / floorCount : 120;
+  const fMeanL = floorCount > 0 ? lSum / floorCount : 120;
+  const floorStd = floorCount > 0 ? Math.sqrt(Math.max(0, lSqSum / floorCount - fMeanL * fMeanL)) : 12;
+  const floorColorThresh = clamp(28 + floorStd * 1.4, 30, 88);
+  const floorGradThresh = clamp(16 + floorStd * 0.6, 18, 52);
 
-  const meanR = floorCount > 0 ? rSum / floorCount : 120;
-  const meanG = floorCount > 0 ? gSum / floorCount : 120;
-  const meanB = floorCount > 0 ? bSum / floorCount : 120;
-  const meanL = floorCount > 0 ? lSum / floorCount : 120;
-  const floorStd = floorCount > 0 ? Math.sqrt(Math.max(0, lSqSum / floorCount - meanL * meanL)) : 12;
-  const colorThreshold = clamp(28 + floorStd * 1.4, 30, 88);
-  const gradThreshold = clamp(16 + floorStd * 0.6, 18, 52);
-
-  const minY = Math.floor(height * 0.22);
-  const maxY = height - 4;
+  const minFloorScanY = Math.floor(height * 0.35);
+  const maxFloorScanY = height - 4;
   const samples: WallColumnSample[] = [];
 
   for (let i = 0; i < columnCount; i++) {
     const nx = (i + 0.5) / columnCount;
+    const px = clamp(Math.floor(nx * width), 2, width - 3);
+    const rayYawDeg = pose.yawDeg + (nx - 0.5) * fovH;
     const hitFurniture = pointCoveredByFurniture(nx, furnitureBoxes);
-    if (hitFurniture) {
+
+    // 1) Escaneo CIELO -> PARED (siempre se intenta, incluso sobre muebles)
+    const furnTopPx = hitFurniture ? Math.floor(hitFurniture.ny * height) - 2 : height;
+    const maxCeilScanY = clamp(Math.min(Math.floor(height * 0.58), furnTopPx), 8, Math.floor(height * 0.58));
+    let ceilY = -1;
+    let ceilConf = 0;
+    let ceilDistMm = 0;
+
+    if (headroomMm >= 300) {
+      for (let y = 4; y <= maxCeilScanY; y += 2) {
+        const o = (y * width + px) * 4;
+        const cDist = Math.hypot(
+          rgba[o] - cMeanR,
+          rgba[o + 1] - cMeanG,
+          rgba[o + 2] - cMeanB
+        );
+        const oUp = (Math.max(0, y - 3) * width + px) * 4;
+        const oDn = (Math.min(height - 1, y + 3) * width + px) * 4;
+        const grad =
+          (Math.abs(rgba[oUp] - rgba[oDn]) +
+            Math.abs(rgba[oUp + 1] - rgba[oDn + 1]) +
+            Math.abs(rgba[oUp + 2] - rgba[oDn + 2])) /
+          3;
+
+        if (cDist > ceilColorThresh || grad > ceilGradThresh) {
+          const oBelow = (Math.min(height - 1, y + 5) * width + px) * 4;
+          const distBelow = Math.hypot(
+            rgba[oBelow] - cMeanR,
+            rgba[oBelow + 1] - cMeanG,
+            rgba[oBelow + 2] - cMeanB
+          );
+          if (distBelow > ceilColorThresh * 0.68 || grad > ceilGradThresh * 1.15) {
+            const cNy = y / height;
+            const rayUpDeg = -pose.pitchDownDeg + (0.5 - cNy) * fovV;
+            if (rayUpDeg > 3.5) {
+              const rad = (clamp(rayUpDeg, 3.5, 80) * Math.PI) / 180;
+              ceilDistMm = Math.round(clamp(headroomMm / Math.tan(rad), 700, 9000));
+              ceilY = y;
+              ceilConf = clamp(Math.max(cDist / 100, grad / 60), 0.3, 1);
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    // 2) Escaneo PISO -> PARED (solo si NO está tapado por muebles)
+    let floorY = -1;
+    let floorConf = 0;
+    let floorDistMm = 0;
+
+    if (!hitFurniture) {
+      for (let y = maxFloorScanY; y >= minFloorScanY; y -= 2) {
+        const o = (y * width + px) * 4;
+        const fDist = Math.hypot(
+          rgba[o] - fMeanR,
+          rgba[o + 1] - fMeanG,
+          rgba[o + 2] - fMeanB
+        );
+        const oUp = (Math.max(0, y - 3) * width + px) * 4;
+        const oDn = (Math.min(height - 1, y + 3) * width + px) * 4;
+        const grad =
+          (Math.abs(rgba[oUp] - rgba[oDn]) +
+            Math.abs(rgba[oUp + 1] - rgba[oDn + 1]) +
+            Math.abs(rgba[oUp + 2] - rgba[oDn + 2])) /
+          3;
+
+        if (fDist > floorColorThresh || grad > floorGradThresh) {
+          const oAbove = (Math.max(0, y - 6) * width + px) * 4;
+          const distAbove = Math.hypot(
+            rgba[oAbove] - fMeanR,
+            rgba[oAbove + 1] - fMeanG,
+            rgba[oAbove + 2] - fMeanB
+          );
+          if (distAbove > floorColorThresh * 0.72 || grad > floorGradThresh * 1.15) {
+            const fNy = y / height;
+            const rayPitchDeg = pose.pitchDownDeg + (fNy - 0.5) * fovV;
+            if (rayPitchDeg > 4) {
+              const rad = (clamp(rayPitchDeg, 4, 82) * Math.PI) / 180;
+              floorDistMm = Math.round(clamp(safeHeight / Math.tan(rad), 700, 9000));
+              floorY = y;
+              floorConf = clamp(Math.max(fDist / 120, grad / 70), 0.25, 1);
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    // 3) Fusión inteligente: cielo + piso (o pared detrás del mueble via cielo)
+    if (hitFurniture && ceilY >= 0) {
+      const worldPt = projectCornerPointMm(ceilDistMm, rayYawDeg);
+      samples.push({
+        nx,
+        boundaryNy: ceilY / height,
+        ceilingNy: ceilY / height,
+        source: 'ceiling',
+        kind: 'wall_behind_furniture',
+        distanceMm: ceilDistMm,
+        worldXMm: worldPt.x,
+        worldYMm: worldPt.y,
+        confidence: ceilConf,
+        furnitureLabel: hitFurniture.labelEs,
+      });
+    } else if (ceilY >= 0 && floorY >= 0) {
+      const relDiff = Math.abs(ceilDistMm - floorDistMm) / Math.max(ceilDistMm, floorDistMm);
+      const fusedDist =
+        relDiff < 0.45
+          ? Math.round(ceilDistMm * 0.55 + floorDistMm * 0.45)
+          : ceilConf >= floorConf
+            ? ceilDistMm
+            : floorDistMm;
+      const worldPt = projectCornerPointMm(fusedDist, rayYawDeg);
+      samples.push({
+        nx,
+        boundaryNy: floorY / height,
+        ceilingNy: ceilY / height,
+        source: 'both',
+        kind: 'wall',
+        distanceMm: fusedDist,
+        worldXMm: worldPt.x,
+        worldYMm: worldPt.y,
+        confidence: Math.max(ceilConf, floorConf),
+      });
+    } else if (ceilY >= 0) {
+      const worldPt = projectCornerPointMm(ceilDistMm, rayYawDeg);
+      samples.push({
+        nx,
+        boundaryNy: ceilY / height,
+        ceilingNy: ceilY / height,
+        source: 'ceiling',
+        kind: 'wall',
+        distanceMm: ceilDistMm,
+        worldXMm: worldPt.x,
+        worldYMm: worldPt.y,
+        confidence: ceilConf,
+      });
+    } else if (floorY >= 0) {
+      const worldPt = projectCornerPointMm(floorDistMm, rayYawDeg);
+      samples.push({
+        nx,
+        boundaryNy: floorY / height,
+        source: 'floor',
+        kind: 'wall',
+        distanceMm: floorDistMm,
+        worldXMm: worldPt.x,
+        worldYMm: worldPt.y,
+        confidence: floorConf,
+      });
+    } else if (hitFurniture) {
       samples.push({
         nx,
         boundaryNy: clamp(hitFurniture.ny + hitFurniture.nh, 0.25, 0.96),
-        kind: 'furniture',
+        kind: 'furniture_occluded',
         distanceMm: 0,
         worldXMm: 0,
         worldYMm: 0,
         confidence: hitFurniture.score,
         furnitureLabel: hitFurniture.labelEs,
       });
-      continue;
-    }
-
-    const px = clamp(Math.floor(nx * width), 2, width - 3);
-    let foundY = -1;
-    let bestScore = 0;
-
-    for (let y = maxY; y >= minY; y -= 2) {
-      const o = (y * width + px) * 4;
-      const r = rgba[o];
-      const g = rgba[o + 1];
-      const b = rgba[o + 2];
-
-      // Distancia cromática respecto al color medio del piso
-      const dr = r - meanR;
-      const dg = g - meanG;
-      const db = b - meanB;
-      const colorDist = Math.sqrt(dr * dr + dg * dg + db * db);
-
-      // Gradiente vertical en ventana de 3 px (borde nítido de zócalo/muro)
-      const oUp = (Math.max(0, y - 3) * width + px) * 4;
-      const oDn = (Math.min(height - 1, y + 3) * width + px) * 4;
-      const grad =
-        (Math.abs(rgba[oUp] - rgba[oDn]) +
-          Math.abs(rgba[oUp + 1] - rgba[oDn + 1]) +
-          Math.abs(rgba[oUp + 2] - rgba[oDn + 2])) /
-        3;
-
-      if (colorDist > colorThreshold || grad > gradThreshold) {
-        // Exigir consistencia arriba para no disparar con una sombra o raya del piso
-        const oAbove = (Math.max(0, y - 6) * width + px) * 4;
-        const distAbove = Math.hypot(
-          rgba[oAbove] - meanR,
-          rgba[oAbove + 1] - meanG,
-          rgba[oAbove + 2] - meanB
-        );
-        if (distAbove > colorThreshold * 0.72 || grad > gradThreshold * 1.15) {
-          foundY = y;
-          bestScore = clamp(Math.max(colorDist / 120, grad / 70), 0.25, 1);
-          break;
-        }
-      }
-    }
-
-    if (foundY < 0) {
+    } else {
       samples.push({
         nx,
         boundaryNy: 0.56,
@@ -242,39 +370,7 @@ export function analyzeFloorWallProfile(
         worldYMm: 0,
         confidence: 0,
       });
-      continue;
     }
-
-    const boundaryNy = foundY / height;
-    const rayYawDeg = pose.yawDeg + (nx - 0.5) * fovH;
-    const rayPitchDeg = pose.pitchDownDeg + (boundaryNy - 0.5) * fovV;
-
-    if (rayPitchDeg <= 4) {
-      samples.push({
-        nx,
-        boundaryNy,
-        kind: 'unknown',
-        distanceMm: 0,
-        worldXMm: 0,
-        worldYMm: 0,
-        confidence: 0,
-      });
-      continue;
-    }
-
-    const rad = (clamp(rayPitchDeg, 4, 82) * Math.PI) / 180;
-    const distanceMm = Math.round(clamp(safeHeight / Math.tan(rad), 700, 9000));
-    const worldPt = projectCornerPointMm(distanceMm, rayYawDeg);
-
-    samples.push({
-      nx,
-      boundaryNy,
-      kind: 'wall',
-      distanceMm,
-      worldXMm: worldPt.x,
-      worldYMm: worldPt.y,
-      confidence: bestScore,
-    });
   }
 
   return samples;
@@ -336,62 +432,269 @@ export function scaleVerticesByReferenceWall(
   };
 }
 
-function perpDistPointToSeg(p: Point2D, a: Point2D, b: Point2D): number {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq < 1e-6) return Math.hypot(p.x - a.x, p.y - a.y);
-  const t = clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq, 0, 1);
-  return Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
+/**
+ * Escala un plano rectangular (4 vértices) a exactamente `targetWidthMm × targetDepthMm`.
+ */
+export function scaleRectRoomDimensions(
+  vertices: Point2D[],
+  targetWidthMm: number,
+  targetDepthMm: number
+): Point2D[] {
+  if (vertices.length !== 4) return vertices.map((v) => ({ ...v }));
+  const w = Math.max(500, Math.round(targetWidthMm / 50) * 50);
+  const d = Math.max(500, Math.round(targetDepthMm / 50) * 50);
+  return [
+    { x: 0, y: 0 },
+    { x: w, y: 0 },
+    { x: w, y: d },
+    { x: 0, y: d },
+  ];
 }
 
-function simplifyClosedPolygonFallback(pts: Point2D[], toleranceMm: number): Point2D[] {
-  if (pts.length <= 4) return pts;
-  const keep = new Array<boolean>(pts.length).fill(false);
-  keep[0] = true;
-
-  let farIdx = 0;
-  let farDist = -1;
-  for (let i = 1; i < pts.length; i++) {
-    const d = Math.hypot(pts[i].x - pts[0].x, pts[i].y - pts[0].y);
-    if (d > farDist) {
-      farDist = d;
-      farIdx = i;
-    }
-  }
-  keep[farIdx] = true;
-
-  const mark = (start: number, end: number) => {
-    if (end <= start + 1) return;
-    let maxD = -1;
-    let idx = -1;
-    for (let i = start + 1; i < end; i++) {
-      const d = perpDistPointToSeg(pts[i], pts[start], pts[end % pts.length]);
-      if (d > maxD) {
-        maxD = d;
-        idx = i;
-      }
-    }
-    if (idx > 0 && maxD > toleranceMm) {
-      keep[idx] = true;
-      mark(start, idx);
-      mark(idx, end);
-    }
-  };
-
-  mark(0, farIdx);
-  mark(farIdx, pts.length);
-
-  const out: Point2D[] = [];
+function meanDistToPolygonEdges(pts: Point2D[], poly: Point2D[]): number {
+  let total = 0;
   for (let i = 0; i < pts.length; i++) {
-    if (keep[i]) out.push(pts[i]);
+    const p = pts[i];
+    let best = Infinity;
+    for (let j = 0; j < poly.length; j++) {
+      const a = poly[j];
+      const b = poly[(j + 1) % poly.length];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const lenSq = dx * dx + dy * dy;
+      const t = lenSq > 1e-6 ? clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq, 0, 1) : 0;
+      const d = Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
+      if (d < best) best = d;
+    }
+    total += best;
   }
-  return out.length >= 3 ? out : pts.slice(0, 3);
+  return pts.length > 0 ? total / pts.length : 0;
 }
 
 /**
- * Acumulador en vivo que separa paredes y muebles desde el flujo de cámara,
- * construye el polígono automáticamente al girar 360° y agrupa muebles repetidos.
+ * Ajusta un conjunto de puntos de pared ruidosos (con picos u oclusiones) a un plano
+ * arquitectónico ortogonal limpio: rectángulo de 4 muros o forma en L de 6 muros.
+ * Nunca genera estrellas ni auto-intersecciones.
+ */
+export function fitArchitecturalRoomPolygon(
+  wallPointsWorld: Point2D[],
+  snapMm = 50
+): {
+  worldPolygon: Point2D[];
+  normalizedPolygon: Point2D[];
+  shapeKind: 'rect' | 'l_shape';
+  dominantAngleRad: number;
+} {
+  if (wallPointsWorld.length < 3) {
+    const fallbackRect: Point2D[] = [
+      { x: 0, y: 0 },
+      { x: 3000, y: 0 },
+      { x: 3000, y: 2400 },
+      { x: 0, y: 2400 },
+    ];
+    return {
+      worldPolygon: fallbackRect.map((p) => ({ x: p.x - 1500, y: p.y - 1200 })),
+      normalizedPolygon: fallbackRect,
+      shapeKind: 'rect',
+      dominantAngleRad: 0,
+    };
+  }
+
+  // 1) Filtro circular de mediana radial (ventana de 5) para eliminar picos aislados
+  const n = wallPointsWorld.length;
+  const radii = wallPointsWorld.map((p) => Math.hypot(p.x, p.y));
+  const angles = wallPointsWorld.map((p) => Math.atan2(p.y, p.x));
+  const filtered: Point2D[] = [];
+  const halfWin = n >= 5 ? 2 : 1;
+
+  for (let i = 0; i < n; i++) {
+    const win: number[] = [];
+    for (let k = -halfWin; k <= halfWin; k++) {
+      win.push(radii[(i + k + n) % n]);
+    }
+    const rMed = median(win);
+    filtered.push({
+      x: Math.cos(angles[i]) * rMed,
+      y: Math.sin(angles[i]) * rMed,
+    });
+  }
+
+  // 2) Estimar orientación Manhattan dominante theta0 ∈ [0, π/2) por voto ponderado de tangentes
+  const votes = new Float64Array(90);
+  for (let i = 0; i < n; i++) {
+    const a = filtered[i];
+    const b = filtered[(i + 1) % n];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 40) continue;
+    let deg = ((Math.atan2(dy, dx) * 180) / Math.PI) % 90;
+    if (deg < 0) deg += 90;
+    const bin = Math.floor(deg) % 90;
+    votes[bin] += len;
+  }
+
+  let bestBin = 0;
+  let bestScore = -1;
+  for (let b = 0; b < 90; b++) {
+    const s = votes[(b + 89) % 90] * 0.5 + votes[b] + votes[(b + 1) % 90] * 0.5;
+    if (s > bestScore) {
+      bestScore = s;
+      bestBin = b;
+    }
+  }
+  const dominantAngleRad = (bestBin * Math.PI) / 180;
+  const cosA = Math.cos(-dominantAngleRad);
+  const sinA = Math.sin(-dominantAngleRad);
+
+  // 3) Rotar al marco Manhattan (u, v) y obtener límites robustos (percentil 12% - 88%)
+  const rotPts: Point2D[] = filtered.map((p) => ({
+    x: p.x * cosA - p.y * sinA,
+    y: p.x * sinA + p.y * cosA,
+  }));
+  const us = rotPts.map((p) => p.x).sort((a, b) => a - b);
+  const vs = rotPts.map((p) => p.y).sort((a, b) => a - b);
+
+  let minU = percentile(us, 0.12);
+  let maxU = percentile(us, 0.88);
+  let minV = percentile(vs, 0.12);
+  let maxV = percentile(vs, 0.88);
+
+  if (maxU - minU < 1200) {
+    const mid = (minU + maxU) / 2;
+    minU = mid - 600;
+    maxU = mid + 600;
+  }
+  if (maxV - minV < 1200) {
+    const mid = (minV + maxV) / 2;
+    minV = mid - 600;
+    maxV = mid + 600;
+  }
+
+  const width = maxU - minU;
+  const depth = maxV - minV;
+
+  // Rectángulo limpio (CCW en coordenadas de piso -> área con signo positiva)
+  let bestPoly: Point2D[] = [
+    { x: minU, y: minV },
+    { x: maxU, y: minV },
+    { x: maxU, y: maxV },
+    { x: minU, y: maxV },
+  ];
+  let bestShape: 'rect' | 'l_shape' = 'rect';
+  const rectErr = meanDistToPolygonEdges(rotPts, bestPoly);
+  let bestErr = rectErr;
+
+  // 4) Probar 4 posibles recortes en L; solo aceptar si la esquina está realmente vacía y mejora >= 35%
+  if (n >= 16 && rectErr > 120) {
+    const midU = (minU + maxU) / 2;
+    const midV = (minV + maxV) / 2;
+    const corners: Array<'TR' | 'BR' | 'BL' | 'TL'> = ['TR', 'BR', 'BL', 'TL'];
+
+    for (const corner of corners) {
+      let notchCount = 0;
+      for (const p of rotPts) {
+        const inRight = p.x > midU;
+        const inBottom = p.y > midV;
+        const inNotch =
+          (corner === 'TR' && inRight && !inBottom) ||
+          (corner === 'BR' && inRight && inBottom) ||
+          (corner === 'BL' && !inRight && inBottom) ||
+          (corner === 'TL' && !inRight && !inBottom);
+        if (inNotch) notchCount++;
+      }
+      if (notchCount / n >= 0.03) continue;
+
+      const uLegs = rotPts.filter((p) => (corner === 'TR' || corner === 'BR' ? p.x > minU + width * 0.25 : p.x < maxU - width * 0.25));
+      const vLegs = rotPts.filter((p) => (corner === 'BR' || corner === 'BL' ? p.y > minV + depth * 0.25 : p.y < maxV - depth * 0.25));
+      if (uLegs.length < 4 || vLegs.length < 4) continue;
+
+      const cutU = clamp(
+        corner === 'TR' || corner === 'BR' ? midU : midU,
+        minU + width * 0.25,
+        minU + width * 0.72
+      );
+      const cutV = clamp(
+        corner === 'BR' || corner === 'BL' ? midV : midV,
+        minV + depth * 0.25,
+        minV + depth * 0.72
+      );
+
+      let candidate: Point2D[];
+      if (corner === 'TR') {
+        candidate = [
+          { x: minU, y: minV },
+          { x: cutU, y: minV },
+          { x: cutU, y: cutV },
+          { x: maxU, y: cutV },
+          { x: maxU, y: maxV },
+          { x: minU, y: maxV },
+        ];
+      } else if (corner === 'BR') {
+        candidate = [
+          { x: minU, y: minV },
+          { x: maxU, y: minV },
+          { x: maxU, y: cutV },
+          { x: cutU, y: cutV },
+          { x: cutU, y: maxV },
+          { x: minU, y: maxV },
+        ];
+      } else if (corner === 'BL') {
+        candidate = [
+          { x: minU, y: minV },
+          { x: maxU, y: minV },
+          { x: maxU, y: maxV },
+          { x: cutU, y: maxV },
+          { x: cutU, y: cutV },
+          { x: minU, y: cutV },
+        ];
+      } else {
+        candidate = [
+          { x: cutU, y: minV },
+          { x: maxU, y: minV },
+          { x: maxU, y: maxV },
+          { x: minU, y: maxV },
+          { x: minU, y: cutV },
+          { x: cutU, y: cutV },
+        ];
+      }
+
+      const lErr = meanDistToPolygonEdges(rotPts, candidate);
+      if (lErr <= rectErr * 0.65 && lErr < bestErr) {
+        bestErr = lErr;
+        bestPoly = candidate;
+        bestShape = 'l_shape';
+      }
+    }
+  }
+
+  // Normalizar eje-alineado (minX=0, minY=0) y con snap
+  const nMinX = Math.min(...bestPoly.map((p) => p.x));
+  const nMinY = Math.min(...bestPoly.map((p) => p.y));
+  const normalizedPolygon = bestPoly.map((p) => ({
+    x: Math.round((p.x - nMinX) / snapMm) * snapMm,
+    y: Math.round((p.y - nMinY) / snapMm) * snapMm,
+  }));
+
+  // Rotar de vuelta al espacio de cámara para overlay 3D exacto
+  const cosB = Math.cos(dominantAngleRad);
+  const sinB = Math.sin(dominantAngleRad);
+  const worldPolygon = bestPoly.map((p) => ({
+    x: Math.round(p.x * cosB - p.y * sinB),
+    y: Math.round(p.x * sinB + p.y * cosB),
+  }));
+
+  return {
+    worldPolygon,
+    normalizedPolygon,
+    shapeKind: bestShape,
+    dominantAngleRad,
+  };
+}
+
+/**
+ * Acumulador en vivo enfocado 100% en paredes (incluso detrás de muebles vía línea de cielo).
+ * Ajusta los rayos filtrados a un plano arquitectónico recto (rectángulo o L).
  */
 export class LiveRoomMapper {
   private bins: number[][];
@@ -399,6 +702,7 @@ export class LiveRoomMapper {
   private furniture: MappedFurnitureItem[];
   private manualCorners: CapturedCorner[];
   private lastYawDeg = 0;
+  private behindFurnitureHits = 0;
 
   constructor() {
     this.bins = Array.from({ length: BIN_COUNT }, () => []);
@@ -413,6 +717,7 @@ export class LiveRoomMapper {
     this.furniture = [];
     this.manualCorners = [];
     this.lastYawDeg = 0;
+    this.behindFurnitureHits = 0;
   }
 
   addManualCorner(corner: CapturedCorner): void {
@@ -441,10 +746,13 @@ export class LiveRoomMapper {
 
     const fovH = pose.fovHDeg ?? DEFAULT_FOV_H;
 
-    // 1) Acumular solo muestras clasificadas como 'wall' (muebles excluidos)
+    // 1) Acumular paredes despejadas Y paredes detectadas detrás de muebles (via cielo)
     for (let i = 0; i < columns.length; i++) {
       const c = columns[i];
-      if (c.kind !== 'wall' || c.distanceMm <= 0) continue;
+      if ((c.kind !== 'wall' && c.kind !== 'wall_behind_furniture') || c.distanceMm <= 0) continue;
+      if (c.kind === 'wall_behind_furniture') {
+        this.behindFurnitureHits += 1;
+      }
       const rayYaw = normalizeDeg360(pose.yawDeg + (c.nx - 0.5) * fovH);
       const binIdx = Math.floor(rayYaw / (360 / BIN_COUNT)) % BIN_COUNT;
       const bucket = this.bins[binIdx];
@@ -456,7 +764,7 @@ export class LiveRoomMapper {
       this.sectors[raySec] = true;
     }
 
-    // 2) Agrupar muebles detectados por IA en el plano 2D
+    // 2) Seguimiento interno ligero de muebles enmascarados (NO se agregan al plano 3D)
     for (let i = 0; i < furnitureBoxes.length; i++) {
       const box = furnitureBoxes[i];
       const proj = projectFurnitureBoxToWorld(box, cameraHeightMm, pose);
@@ -514,7 +822,6 @@ export class LiveRoomMapper {
     const coveredCount = this.sectors.reduce((acc, v) => acc + (v ? 1 : 0), 0);
     const coveragePct = Math.round((coveredCount / SECTOR_COUNT) * 100);
 
-    // Determinar amplitud angular cubierta
     let angleSpanDeg = 0;
     if (activeBinAngles.length >= 2) {
       let maxGap = 0;
@@ -531,40 +838,21 @@ export class LiveRoomMapper {
     let autoPolygonNormalized: Point2D[] = [];
     let worldOffsetX = 0;
     let worldOffsetY = 0;
+    let shapeKind: RoomShapeKind = 'none';
 
     if (this.manualCorners.length >= 3) {
       autoPolygonWorld = this.manualCorners.map((c) => ({ x: c.pointMm.x, y: c.pointMm.y }));
       worldOffsetX = Math.min(...autoPolygonWorld.map((p) => p.x));
       worldOffsetY = Math.min(...autoPolygonWorld.map((p) => p.y));
       autoPolygonNormalized = buildRoomVerticesFromCaptures(this.manualCorners, snapMm);
+      shapeKind = 'manual';
     } else if (mappedBins >= 6 && angleSpanDeg >= 90) {
-      // Suavizado ligero circular de 3 vecinos para limpiar ruido de borde
-      const smoothed: Point2D[] = wallPointsWorld.map((pt, idx) => {
-        const prev = wallPointsWorld[(idx - 1 + mappedBins) % mappedBins];
-        const next = wallPointsWorld[(idx + 1) % mappedBins];
-        return {
-          x: Math.round(prev.x * 0.25 + pt.x * 0.5 + next.x * 0.25),
-          y: Math.round(prev.y * 0.25 + pt.y * 0.5 + next.y * 0.25),
-        };
-      });
-
-      let simplified = simplifyPolygon2DWasm(smoothed, 180) ?? simplifyClosedPolygonFallback(smoothed, 180);
-      if (simplified.length > 10) {
-        simplified = simplifyPolygon2DWasm(smoothed, 300) ?? simplifyClosedPolygonFallback(smoothed, 300);
-      }
-      if (simplified.length > 10) {
-        simplified = simplified.slice(0, 10);
-      }
-
-      if (simplified.length >= 3) {
-        autoPolygonWorld = simplified;
-        worldOffsetX = Math.min(...simplified.map((p) => p.x));
-        worldOffsetY = Math.min(...simplified.map((p) => p.y));
-        autoPolygonNormalized = simplified.map((p) => ({
-          x: Math.round((p.x - worldOffsetX) / snapMm) * snapMm,
-          y: Math.round((p.y - worldOffsetY) / snapMm) * snapMm,
-        }));
-      }
+      const fit = fitArchitecturalRoomPolygon(wallPointsWorld, snapMm);
+      autoPolygonWorld = fit.worldPolygon;
+      autoPolygonNormalized = fit.normalizedPolygon;
+      worldOffsetX = Math.min(...autoPolygonWorld.map((p) => p.x));
+      worldOffsetY = Math.min(...autoPolygonWorld.map((p) => p.y));
+      shapeKind = fit.shapeKind;
     }
 
     const areaM2 = autoPolygonNormalized.length >= 3 ? computeFloorAreaM2(autoPolygonNormalized) : 0;
@@ -573,7 +861,7 @@ export class LiveRoomMapper {
 
     let statusHint: string;
     if (!isReadyToBuild) {
-      statusHint = 'Gira despacio mostrando la unión piso-pared';
+      statusHint = 'Gira despacio mostrando el borde cielo-pared o piso-pared';
     } else if (coveredCount < SECTOR_COUNT) {
       let bestStart = 0;
       let bestLen = 0;
@@ -601,7 +889,8 @@ export class LiveRoomMapper {
       const gapDeg = bestLen * (360 / SECTOR_COUNT);
       statusHint = `Falta escanear ~${gapDeg}° ${dir}`;
     } else {
-      statusHint = `Mapeo 360° listo · ${autoPolygonNormalized.length} muros · ${confirmedFurniture.length} mueble(s)`;
+      const shapeLabel = shapeKind === 'l_shape' ? 'En L' : shapeKind === 'rect' ? 'Rectangular' : 'Manual';
+      statusHint = `Plano ${shapeLabel} listo · ${autoPolygonNormalized.length} muros (${areaM2} m²)`;
     }
 
     return {
@@ -616,6 +905,8 @@ export class LiveRoomMapper {
       worldOffsetY,
       areaM2,
       furniture: confirmedFurniture,
+      shapeKind,
+      behindFurnitureCount: this.behindFurnitureHits,
       statusHint,
       isReadyToBuild,
     };
@@ -623,8 +914,7 @@ export class LiveRoomMapper {
 }
 
 /**
- * Convierte los muebles detectados (observados >= 2 veces y con preset paramétrico)
- * en modelos 3D editables posicionados dentro del plano normalizado.
+ * Utilidad conservada para compatibilidad/tests.
  */
 export function mappedFurnitureToCustomModels(
   furniture: MappedFurnitureItem[],
