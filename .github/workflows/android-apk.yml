@@ -29,6 +29,34 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Setup Rust (Android ARM64 / ARMv7)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Test Rust native ARCore voxel engine
+        run: cargo test --manifest-path crates/planocorte-ar-native/Cargo.toml
+
+      - name: Build native Rust ARCore libraries (ARM64 + ARMv7)
+        run: |
+          NDK_DIR="${ANDROID_NDK_HOME:-}"
+          if [ -z "$NDK_DIR" ] && [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/ndk" ]; then
+            NDK_DIR="$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)"
+          fi
+          if [ -z "$NDK_DIR" ] && [ -d "/usr/local/lib/android/sdk/ndk" ]; then
+            NDK_DIR="$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -n 1)"
+          fi
+          echo "Using NDK: $NDK_DIR"
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
+          cargo build --manifest-path crates/planocorte-ar-native/Cargo.toml --release --target aarch64-linux-android
+          cargo build --manifest-path crates/planocorte-ar-native/Cargo.toml --release --target armv7-linux-androideabi
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/jniLibs/armeabi-v7a
+          cp crates/planocorte-ar-native/target/aarch64-linux-android/release/libplanocorte_ar.so android/app/src/main/jniLibs/arm64-v8a/
+          cp crates/planocorte-ar-native/target/armv7-linux-androideabi/release/libplanocorte_ar.so android/app/src/main/jniLibs/armeabi-v7a/
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libplanocorte_ar.so android/app/src/main/jniLibs/armeabi-v7a/libplanocorte_ar.so
+
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
@@ -67,5 +95,5 @@ jobs:
           else
             gh release create "$TAG" PlanoCorte3D-android.apk \
               --title "PlanoCorte 3D $TAG" \
-              --notes "Instalador Android (.apk) compilado automáticamente con Capacitor 6. También puedes usar e instalar la versión Web/PWA en https://luciferewah.github.io/planocorte-3d/"
+              --notes "Instalador Android (.apk) con Google ARCore Raw Depth 16-bit + motor nativo Rust 3D Voxel Mesh (ARM64/ARMv7). Web/PWA: https://luciferewah.github.io/planocorte-3d/"
           fi

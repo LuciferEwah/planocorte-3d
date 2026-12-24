@@ -1185,4 +1185,38 @@ describe('v0.6.0 native Google ARCore Depth result builder', () => {
     expect(built!.vertices).toHaveLength(4);
     expect(built!.areaM2).toBeCloseTo(12, 0);
   });
+
+  it('builds room from Rust ARM64 voxelWallCornersMm and preserves exported OBJ mesh', () => {
+    const sampleObj = 'o ARCore_Voxel_Scan\nv 0 0 0\nv 4 0 0\nv 4 2.4 0\nf 1 2 3\n';
+    const built = buildRoomFromARCoreResult(
+      {
+        ok: true,
+        depthUsed: true,
+        ceilingHeightMm: 2450,
+        voxelCount: 1840,
+        meshObjText: sampleObj,
+        source: 'voxels',
+        cornersMm: [],
+        voxelWallCornersMm: [
+          { x: -100, y: -200 },
+          { x: 3900, y: -200 },
+          { x: 3900, y: 2800 },
+          { x: -100, y: 2800 },
+        ],
+      },
+      10
+    );
+
+    expect(built).not.toBeNull();
+    expect(built!.source).toBe('voxels');
+    expect(built!.voxelCount).toBe(1840);
+    expect(built!.areaM2).toBe(12);
+    expect(built!.meshObjText).toBe(sampleObj);
+    expect(built!.vertices).toEqual([
+      { x: 0, y: 0 },
+      { x: 4000, y: 0 },
+      { x: 4000, y: 3000 },
+      { x: 0, y: 3000 },
+    ]);
+  });
 });

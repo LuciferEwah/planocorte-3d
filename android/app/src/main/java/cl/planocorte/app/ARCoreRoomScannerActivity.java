@@ -4,6 +4,7 @@ import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.Image;
 import android.opengl.GLES20;
 import android.opengl.GLSurfaceView;
 import android.opengl.Matrix;
@@ -11,7 +12,6 @@ import android.os.Bundle;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.Surface;
-import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -21,6 +21,7 @@ import androidx.appcompat.app.AppCompatActivity;
 import com.google.ar.core.Anchor;
 import com.google.ar.core.ArCoreApk;
 import com.google.ar.core.Camera;
+import com.google.ar.core.CameraIntrinsics;
 import com.google.ar.core.Config;
 import com.google.ar.core.DepthPoint;
 import com.google.ar.core.Frame;
@@ -33,7 +34,9 @@ import com.google.ar.core.Trackable;
 import com.google.ar.core.TrackingState;
 import com.google.ar.core.exceptions.CameraNotAvailableException;
 import com.google.ar.core.exceptions.DeadlineExceededException;
+import com.google.ar.core.exceptions.NotYetAvailableException;
 import com.google.ar.core.exceptions.UnavailableException;
+import java.io.File;
 import java.nio.FloatBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -47,10 +50,10 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Escáner nativo de habitaciones con Google ARCore:
- * - 6DoF SLAM + ARCore Depth API (profundidad real en milímetros)
- * - Detección en vivo de planos verticales (paredes) y piso
- * - Anclajes 3D en esquinas de techo/pared/piso (inmunes a muebles)
+ * Escáner nativo de habitaciones con Google ARCore + motor 3D Rust (ARM64/ARMv7):
+ * - 6DoF SLAM + ARCore Raw Depth 16-bit fusionado en vóxeles de 6 cm en vivo
+ * - Detección de planos verticales (paredes) y piso
+ * - Extracción automática de paredes desde rebanada alta (sobre muebles) + exportación .OBJ
  */
 public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSurfaceView.Renderer {
     public static final String EXTRA_RESULT_JSON = "arcore_result_json";
@@ -60,10 +63,17 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
     private TextView statusPill;
     private TextView metricsText;
     private TextView hintText;
+    private Button meshToggleButton;
     private Button finishButton;
     private Button undoButton;
 
     private final ARCoreBackgroundRenderer backgroundRenderer = new ARCoreBackgroundRenderer();
+    private final ARCoreVoxelMeshRenderer voxelRenderer = new ARCoreVoxelMeshRenderer();
+    private NativeVoxelEngine voxelEngine;
+    private volatile boolean showVoxelMesh = true;
+    private volatile int confirmedVoxels = 0;
+    private long lastDepthIngestMs = 0L;
+
     private Session session;
     private boolean userRequestedInstall = false;
     private boolean depthSupported = false;
@@ -88,6 +98,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
     private final float[] projMatrix = new float[16];
     private final float[] viewMatrix = new float[16];
     private final float[] viewProjMatrix = new float[16];
+    private final float[] camModelMatrix = new float[16];
     private final float[] tmpWorld = new float[4];
     private final float[] tmpClip = new float[4];
 
@@ -113,6 +124,10 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        if (NativeVoxelEngine.isAvailable()) {
+            voxelEngine = new NativeVoxelEngine();
+        }
 
         float d = getResources().getDisplayMetrics().density;
         FrameLayout root = new FrameLayout(this);
@@ -144,7 +159,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
         LinearLayout pillRow = new LinearLayout(this);
         pillRow.setOrientation(LinearLayout.HORIZONTAL);
         statusPill = makePillText("ARCore iniciando...", Color.argb(200, 12, 12, 16), Color.rgb(125, 211, 252), d);
-        metricsText = makePillText("0 paredes · 0 pts", Color.argb(190, 12, 12, 16), Color.WHITE, d);
+        metricsText = makePillText("0 vóx · 0 pts", Color.argb(190, 12, 12, 16), Color.WHITE, d);
         LinearLayout.LayoutParams mr = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         mr.leftMargin = Math.round(6 * d);
@@ -152,7 +167,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
         pillRow.addView(metricsText, mr);
 
         hintText = makePillText(
-            "Mueve lento para detectar paredes y apunta a cada esquina",
+            "Camina lento para pintar la malla 3D y detectar paredes",
             Color.argb(185, 12, 12, 16), Color.rgb(226, 232, 240), d);
         LinearLayout.LayoutParams ht = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -181,59 +196,77 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
         LinearLayout dock = new LinearLayout(this);
         dock.setOrientation(LinearLayout.HORIZONTAL);
         dock.setGravity(Gravity.CENTER);
-        dock.setPadding(pad, pad, pad, Math.round(28 * d));
+        dock.setPadding(Math.round(10 * d), pad, Math.round(10 * d), Math.round(28 * d));
 
         undoButton = new Button(this);
         undoButton.setText("↩");
         undoButton.setTextColor(Color.WHITE);
-        undoButton.setTextSize(18f);
-        undoButton.setBackground(roundRect(Color.argb(195, 12, 12, 16), Color.argb(85, 255, 255, 255), 24 * d, d));
+        undoButton.setTextSize(17f);
+        undoButton.setBackground(roundRect(Color.argb(195, 12, 12, 16), Color.argb(85, 255, 255, 255), 22 * d, d));
         undoButton.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             pendingUndo.set(true);
         });
-        LinearLayout.LayoutParams smallLp = new LinearLayout.LayoutParams(Math.round(48 * d), Math.round(48 * d));
-        smallLp.rightMargin = Math.round(10 * d);
+        LinearLayout.LayoutParams smallLp = new LinearLayout.LayoutParams(Math.round(44 * d), Math.round(44 * d));
+        smallLp.rightMargin = Math.round(8 * d);
         dock.addView(undoButton, smallLp);
+
+        meshToggleButton = new Button(this);
+        meshToggleButton.setText("Malla");
+        meshToggleButton.setAllCaps(false);
+        meshToggleButton.setTextColor(Color.rgb(125, 211, 252));
+        meshToggleButton.setTextSize(11.5f);
+        meshToggleButton.setBackground(roundRect(Color.argb(200, 14, 48, 72), Color.argb(160, 56, 189, 248), 22 * d, d));
+        meshToggleButton.setOnClickListener(v -> {
+            showVoxelMesh = !showVoxelMesh;
+            meshToggleButton.setTextColor(showVoxelMesh ? Color.rgb(125, 211, 252) : Color.WHITE);
+            meshToggleButton.setBackground(roundRect(
+                showVoxelMesh ? Color.argb(200, 14, 48, 72) : Color.argb(195, 12, 12, 16),
+                showVoxelMesh ? Color.argb(160, 56, 189, 248) : Color.argb(85, 255, 255, 255),
+                22 * d, d));
+        });
+        LinearLayout.LayoutParams meshLp = new LinearLayout.LayoutParams(Math.round(58 * d), Math.round(44 * d));
+        meshLp.rightMargin = Math.round(8 * d);
+        dock.addView(meshToggleButton, meshLp);
 
         Button ceilingBtn = new Button(this);
         ceilingBtn.setText("Cielo");
         ceilingBtn.setAllCaps(false);
         ceilingBtn.setTextColor(Color.WHITE);
-        ceilingBtn.setTextSize(12f);
-        ceilingBtn.setBackground(roundRect(Color.argb(195, 12, 12, 16), Color.argb(85, 255, 255, 255), 24 * d, d));
+        ceilingBtn.setTextSize(11.5f);
+        ceilingBtn.setBackground(roundRect(Color.argb(195, 12, 12, 16), Color.argb(85, 255, 255, 255), 22 * d, d));
         ceilingBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             pendingCeiling.set(true);
         });
-        LinearLayout.LayoutParams ceilLp = new LinearLayout.LayoutParams(Math.round(64 * d), Math.round(48 * d));
-        ceilLp.rightMargin = Math.round(12 * d);
+        LinearLayout.LayoutParams ceilLp = new LinearLayout.LayoutParams(Math.round(54 * d), Math.round(44 * d));
+        ceilLp.rightMargin = Math.round(10 * d);
         dock.addView(ceilingBtn, ceilLp);
 
         Button addBtn = new Button(this);
         addBtn.setText("+");
         addBtn.setTextColor(Color.rgb(9, 9, 11));
-        addBtn.setTextSize(30f);
+        addBtn.setTextSize(28f);
         addBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        addBtn.setBackground(roundRect(Color.WHITE, Color.argb(150, 255, 255, 255), 36 * d, d * 2));
+        addBtn.setBackground(roundRect(Color.WHITE, Color.argb(150, 255, 255, 255), 34 * d, d * 2));
         addBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             pendingCapture.set(true);
         });
-        LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(Math.round(70 * d), Math.round(70 * d));
-        addLp.rightMargin = Math.round(12 * d);
+        LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(Math.round(66 * d), Math.round(66 * d));
+        addLp.rightMargin = Math.round(10 * d);
         dock.addView(addBtn, addLp);
 
         finishButton = new Button(this);
         finishButton.setText("Escaneando...");
         finishButton.setAllCaps(false);
         finishButton.setTextColor(Color.WHITE);
-        finishButton.setTextSize(13f);
+        finishButton.setTextSize(12.5f);
         finishButton.setTypeface(Typeface.DEFAULT_BOLD);
         finishButton.setEnabled(false);
-        finishButton.setBackground(roundRect(Color.argb(180, 30, 34, 42), Color.argb(80, 255, 255, 255), 24 * d, d));
+        finishButton.setBackground(roundRect(Color.argb(180, 30, 34, 42), Color.argb(80, 255, 255, 255), 22 * d, d));
         finishButton.setOnClickListener(v -> finishWithSuccess());
-        LinearLayout.LayoutParams finLp = new LinearLayout.LayoutParams(Math.round(124 * d), Math.round(48 * d));
+        LinearLayout.LayoutParams finLp = new LinearLayout.LayoutParams(Math.round(108 * d), Math.round(46 * d));
         dock.addView(finishButton, finLp);
 
         root.addView(dock, new FrameLayout.LayoutParams(
@@ -246,9 +279,9 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(fg);
-        tv.setTextSize(11.5f);
+        tv.setTextSize(11f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setPadding(Math.round(10 * d), Math.round(5 * d), Math.round(10 * d), Math.round(5 * d));
+        tv.setPadding(Math.round(9 * d), Math.round(5 * d), Math.round(9 * d), Math.round(5 * d));
         tv.setBackground(roundRect(bg, Color.argb(50, 255, 255, 255), 16 * d, d));
         return tv;
     }
@@ -319,6 +352,10 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
             }
             anchors.clear();
         }
+        if (voxelEngine != null) {
+            voxelEngine.close();
+            voxelEngine = null;
+        }
         if (session != null) {
             session.close();
             session = null;
@@ -329,6 +366,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
         GLES20.glClearColor(0f, 0f, 0f, 1f);
         backgroundRenderer.createOnGlThread();
+        voxelRenderer.createOnGlThread();
     }
 
     @Override
@@ -377,7 +415,66 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 }
             }
 
-            // 1) Recolectar planos verticales (paredes) y piso
+            // 1) Fusión nativa Rust de Raw Depth 16-bit (~8 Hz) -> vóxeles 3D en vivo
+            long nowMs = System.currentTimeMillis();
+            if (depthSupported && voxelEngine != null && voxelEngine.isReady() && nowMs - lastDepthIngestMs >= 120L) {
+                lastDepthIngestMs = nowMs;
+                Image depthImg = null;
+                Image confImg = null;
+                try {
+                    depthImg = frame.acquireRawDepthImage16Bits();
+                    confImg = frame.acquireRawDepthConfidenceImage();
+                    if (depthImg != null && confImg != null) {
+                        int dw = depthImg.getWidth();
+                        int dh = depthImg.getHeight();
+                        CameraIntrinsics intr = camera.getImageIntrinsics();
+                        int[] dims = intr.getImageDimensions();
+                        float[] focal = intr.getFocalLength();
+                        float[] principal = intr.getPrincipalPoint();
+                        float scaleX = dims[0] > 0 ? ((float) dw / dims[0]) : 1f;
+                        float scaleY = dims[1] > 0 ? ((float) dh / dims[1]) : 1f;
+
+                        Image.Plane dPlane = depthImg.getPlanes()[0];
+                        Image.Plane cPlane = confImg.getPlanes()[0];
+                        camera.getPose().toMatrix(camModelMatrix, 0);
+
+                        confirmedVoxels = voxelEngine.ingestDepth(
+                            dPlane.getBuffer().slice(),
+                            dPlane.getRowStride(),
+                            dPlane.getPixelStride(),
+                            cPlane.getBuffer().slice(),
+                            cPlane.getRowStride(),
+                            cPlane.getPixelStride(),
+                            dw,
+                            dh,
+                            focal[0] * scaleX,
+                            focal[1] * scaleY,
+                            principal[0] * scaleX,
+                            principal[1] * scaleY,
+                            camModelMatrix
+                        );
+
+                        if (showVoxelMesh && confirmedVoxels > 0) {
+                            voxelRenderer.updatePoints(voxelEngine.getPreviewPoints(4500));
+                        }
+                    }
+                } catch (NotYetAvailableException ignored) {
+                    // Normal en los primeros cuadros mientras ARCore calcula paralaje
+                } catch (Throwable ignored) {
+                    // No interrumpir el stream de cámara
+                } finally {
+                    if (depthImg != null) depthImg.close();
+                    if (confImg != null) confImg.close();
+                }
+            }
+
+            // Dibujar nube/malla de vóxeles 3D alineada con la cámara real
+            if (showVoxelMesh) {
+                float refFloorY = hasFloorY ? floorYMeters : (camera.getPose().ty() - 1.45f);
+                voxelRenderer.draw(viewProjMatrix, refFloorY);
+            }
+
+            // 2) Recolectar planos verticales (paredes) y piso
             Collection<Plane> allPlanes = session.getAllTrackables(Plane.class);
             List<WallPlaneSnapshot> wallSnaps = new ArrayList<>();
             AROverlayView.OverlayState overlay = new AROverlayView.OverlayState();
@@ -398,7 +495,6 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                     float ez = plane.getExtentZ();
                     if (ex * ez < 0.25f) continue;
 
-                    // En ARCore, el eje +Y local del Plane es siempre su normal de superficie
                     float[] nAxis = pPose.getYAxis();
                     float nLen = (float) Math.hypot(nAxis[0], nAxis[2]);
                     if (nLen > 0.2f) {
@@ -441,13 +537,12 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 latestWallPlanes.addAll(wallSnaps);
             }
 
-            // 2) Hit-test central priorizando DepthPoint (profundidad real mm en paredes y techo)
+            // 3) Hit-test central priorizando DepthPoint
             HitResult bestHit = null;
             String hitLabel = "";
             List<HitResult> hits = frame.hitTest(viewWidth * 0.5f, viewHeight * 0.5f);
             for (HitResult hit : hits) {
-                Trackable t = hit.getTrackable();
-                if (t instanceof DepthPoint) {
+                if (hit.getTrackable() instanceof DepthPoint) {
                     bestHit = hit;
                     hitLabel = "Depth";
                     break;
@@ -494,7 +589,6 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
 
                 if (pendingCapture.getAndSet(false)) {
                     synchronized (lock) {
-                        // Si ya hay >= 3 puntos y apuntamos cerca de P1, cerramos el plano
                         if (anchors.size() >= 3) {
                             Pose p1 = anchors.get(0).getPose();
                             float dP1 = (float) Math.hypot(hitPose.tx() - p1.tx(), hitPose.tz() - p1.tz());
@@ -515,7 +609,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 pendingCeiling.set(false);
             }
 
-            // 3) Proyectar puntos anclados y distancias reales en metros
+            // 4) Proyectar puntos anclados P1..Pn
             int anchorCount;
             synchronized (lock) {
                 anchorCount = anchors.size();
@@ -554,12 +648,12 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
             String hint;
             if (overlay.snapToP1) {
                 hint = "¡Cerca de P1! Toca + para cerrar el plano exacto";
+            } else if (confirmedVoxels >= 120) {
+                hint = "Malla 3D capturada · sigue girando o toca Crear plano";
             } else if (anchorCount >= 3) {
                 hint = "Listo para crear plano o sigue marcando esquinas";
-            } else if (wallSnaps.size() >= 3) {
-                hint = "Paredes detectadas por ARCore · puedes Crear plano";
             } else {
-                hint = "Apunta a cada esquina del techo o pared y toca +";
+                hint = "Camina lento para pintar vóxeles o marca esquinas con +";
             }
             updateHudThrottled(wallSnaps.size(), anchorCount, hint);
 
@@ -594,15 +688,19 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
 
     private void updateHudThrottled(int wallCount, int anchorCount, String hint) {
         long now = System.currentTimeMillis();
-        if (now - lastHudUpdateMs < 200L) return;
+        if (now - lastHudUpdateMs < 220L) return;
         lastHudUpdateMs = now;
-        final boolean ready = anchorCount >= 3 || wallCount >= 3;
+        final int vox = confirmedVoxels;
+        final boolean ready = anchorCount >= 3 || wallCount >= 3 || vox >= 120;
         final int ceilMm = measuredCeilingMm;
+        final boolean rustActive = depthSupported && voxelEngine != null && voxelEngine.isReady();
 
         runOnUiThread(() -> {
-            statusPill.setText(depthSupported ? "ARCore Depth ✓" : "ARCore Planos ✓");
+            statusPill.setText(
+                rustActive ? "ARCore Depth + Rust 3D ✓" : (depthSupported ? "ARCore Depth ✓" : "ARCore Planos ✓")
+            );
             metricsText.setText(String.format(Locale.US,
-                "%d paredes · %d pts · Cielo %.2fm", wallCount, anchorCount, ceilMm / 1000f));
+                "%d vóx · %d par · %d pts · %.2fm", vox, wallCount, anchorCount, ceilMm / 1000f));
             hintText.setText(hint);
             undoButton.setEnabled(anchorCount > 0);
             finishButton.setEnabled(ready);
@@ -611,7 +709,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
             finishButton.setBackground(roundRect(
                 ready ? Color.rgb(22, 163, 74) : Color.argb(180, 30, 34, 42),
                 ready ? Color.rgb(34, 197, 94) : Color.argb(80, 255, 255, 255),
-                24 * d, d));
+                22 * d, d));
         });
     }
 
@@ -619,8 +717,35 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
         try {
             JSONObject out = new JSONObject();
             out.put("ok", true);
-            out.put("ceilingHeightMm", measuredCeilingMm);
             out.put("depthUsed", depthSupported);
+
+            int finalCeilingMm = measuredCeilingMm;
+            JSONArray voxelCorners = new JSONArray();
+            int voxelCount = 0;
+
+            if (voxelEngine != null && voxelEngine.isReady()) {
+                File objFile = new File(getCacheDir(), "arcore_voxel_mesh.obj");
+                String voxJson = voxelEngine.finalizeToJson(
+                    hasFloorY, floorYMeters, measuredCeilingMm, objFile.getAbsolutePath());
+                if (voxJson != null && !voxJson.isEmpty()) {
+                    JSONObject vObj = new JSONObject(voxJson);
+                    voxelCount = vObj.optInt("voxelCount", 0);
+                    if (vObj.optBoolean("meshWritten", false) && objFile.exists()) {
+                        out.put("meshObjPath", objFile.getAbsolutePath());
+                    }
+                    if (!hasCeilingMeasured && vObj.has("estimatedCeilingMm")) {
+                        finalCeilingMm = Math.max(1800, Math.min(5000, vObj.optInt("estimatedCeilingMm", measuredCeilingMm)));
+                    }
+                    JSONArray vc = vObj.optJSONArray("voxelWallCornersMm");
+                    if (vc != null) {
+                        voxelCorners = vc;
+                    }
+                }
+            }
+
+            out.put("ceilingHeightMm", finalCeilingMm);
+            out.put("voxelCount", voxelCount);
+            out.put("voxelWallCornersMm", voxelCorners);
 
             JSONArray cornersArr = new JSONArray();
             JSONArray planesArr = new JSONArray();
@@ -650,7 +775,8 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
 
             out.put("cornersMm", cornersArr);
             out.put("wallPlanes", planesArr);
-            out.put("source", anchorCount >= 3 ? "corners" : "planes");
+            String source = anchorCount >= 3 ? "corners" : (voxelCorners.length() >= 3 ? "voxels" : "planes");
+            out.put("source", source);
 
             Intent data = new Intent();
             data.putExtra(EXTRA_RESULT_JSON, out.toString());

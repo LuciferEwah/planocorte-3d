@@ -1,0 +1,17 @@
+[package]
+name = "planocorte_ar"
+version = "0.7.0"
+edition = "2021"
+
+[lib]
+name = "planocorte_ar"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

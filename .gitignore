@@ -33,3 +33,4 @@ android/captures/
 
 # Rust / Cargo build outputs
 crates/*/target/
+android/app/src/main/jniLibs/

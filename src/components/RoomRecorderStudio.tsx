@@ -63,6 +63,7 @@ interface RoomRecorderStudioProps {
     name: string;
     vertices: Point2D[];
     ceilingHeightMm: number;
+    meshObjText?: string;
   }) => void;
 }
 
@@ -207,9 +208,16 @@ export function RoomRecorderStudio({
       name: entry.name,
       vertices: entry.vertices,
       ceilingHeightMm: entry.ceilingHeightMm,
+      meshObjText: built.meshObjText,
     });
+    const srcLabel =
+      built.source === 'corners'
+        ? 'esquinas 6DoF'
+        : built.source === 'voxels'
+          ? `vóxeles Rust (${built.voxelCount})`
+          : 'planos verticales';
     setStatusMsg(
-      `Plano ARCore creado (${entry.areaM2} m² · ${built.source === 'corners' ? 'esquinas 6DoF' : 'planos verticales'}${built.depthUsed ? ' + Depth' : ''}).`
+      `Plano ARCore creado (${entry.areaM2} m² · ${srcLabel}${built.meshObjText ? ' + malla 3D .OBJ' : ''}).`
     );
   };
 
@@ -940,7 +948,7 @@ export function RoomRecorderStudio({
               className="btn-scanner-start full-width"
               onClick={handleStartNativeARCore}
             >
-              <Camera size={17} /> Escanear con ARCore Depth (Nativo · mm)
+              <Camera size={17} /> Escanear malla 3D ARCore + Rust (mm)
             </button>
           )}
 
@@ -955,9 +963,8 @@ export function RoomRecorderStudio({
 
           {!nativeAR?.available && (
             <p className="scanner-status-note">
-              ¿Usas Android? Para profundidad real en milímetros y detección de paredes con{' '}
-              <strong>Google ARCore Depth + 6DoF SLAM</strong>, instala el APK nativo desde{' '}
-              <strong>Releases v0.6.0</strong>.
+              ¿Usas Android? Para <strong>malla 3D real en vóxeles con Rust ARM64 + Google ARCore Raw Depth 16-bit</strong>,
+              instala el APK nativo desde <strong>Releases v0.7.0</strong>.
             </p>
           )}
 

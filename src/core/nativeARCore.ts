@@ -30,8 +30,11 @@ export interface ARCoreScanResult {
   message?: string;
   ceilingHeightMm?: number;
   depthUsed?: boolean;
-  source?: 'corners' | 'planes';
+  source?: 'corners' | 'voxels' | 'planes';
   cornersMm?: ARCoreCorner3DMm[];
+  voxelWallCornersMm?: Point2D[];
+  voxelCount?: number;
+  meshObjText?: string;
   wallPlanes?: ARCoreWallPlaneMm[];
 }
 
@@ -177,7 +180,7 @@ function buildPolygonFromWallPlanes(planes: ARCoreWallPlaneMm[], snapMm: number)
 }
 
 /**
- * Convierte el resultado nativo de Google ARCore (esquinas 6DoF y/o planos verticales)
+ * Convierte el resultado nativo de Google ARCore (esquinas 6DoF, vóxeles Rust Raw Depth o planos)
  * en un polígono limpio en milímetros listo para PlanoCorte 3D.
  */
 export function buildRoomFromARCoreResult(
@@ -187,8 +190,10 @@ export function buildRoomFromARCoreResult(
   vertices: Point2D[];
   ceilingHeightMm: number;
   areaM2: number;
-  source: 'corners' | 'planes';
+  source: 'corners' | 'voxels' | 'planes';
   depthUsed: boolean;
+  voxelCount: number;
+  meshObjText?: string;
 } | null {
   if (!res || !res.ok) return null;
 
@@ -197,6 +202,10 @@ export function buildRoomFromARCoreResult(
     Math.min(5000, Math.round(Number(res.ceilingHeightMm) || 2400))
   );
   const depthUsed = Boolean(res.depthUsed);
+  const voxelCount = Number.isFinite(res.voxelCount) ? Math.max(0, Math.floor(res.voxelCount!)) : 0;
+  const meshObjText = typeof res.meshObjText === 'string' && res.meshObjText.length > 0
+    ? res.meshObjText
+    : undefined;
 
   const rawCorners = Array.isArray(res.cornersMm) ? res.cornersMm : [];
   if (rawCorners.length >= 3) {
@@ -215,8 +224,24 @@ export function buildRoomFromARCoreResult(
         areaM2: computeFloorAreaM2(vertices),
         source: 'corners',
         depthUsed,
+        voxelCount,
+        meshObjText,
       };
     }
+  }
+
+  const voxelCorners = Array.isArray(res.voxelWallCornersMm) ? res.voxelWallCornersMm : [];
+  if (voxelCorners.length >= 3) {
+    const vertices = normalizeAndSnap(voxelCorners, snapMm);
+    return {
+      vertices,
+      ceilingHeightMm,
+      areaM2: computeFloorAreaM2(vertices),
+      source: 'voxels',
+      depthUsed,
+      voxelCount,
+      meshObjText,
+    };
   }
 
   const rawPlanes = Array.isArray(res.wallPlanes) ? res.wallPlanes : [];
@@ -229,6 +254,8 @@ export function buildRoomFromARCoreResult(
         areaM2: computeFloorAreaM2(vertices),
         source: 'planes',
         depthUsed,
+        voxelCount,
+        meshObjText,
       };
     }
   }

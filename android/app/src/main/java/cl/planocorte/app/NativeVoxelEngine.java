@@ -1,0 +1,136 @@
+package cl.planocorte.app;
+
+import java.nio.ByteBuffer;
+
+/**
+ * Puente JNI hacia el motor nativo Rust ARM64/ARMv7 (libplanocorte_ar.so).
+ * Fusiona mapas de profundidad ARCore Raw Depth 16-bit en vóxeles 3D de 6 cm,
+ * extrae paredes desde una rebanada alta (sobre muebles) y exporta una malla .OBJ.
+ */
+public class NativeVoxelEngine implements AutoCloseable {
+    private static final boolean LOADED;
+
+    static {
+        boolean ok = false;
+        try {
+            System.loadLibrary("planocorte_ar");
+            ok = true;
+        } catch (UnsatisfiedLinkError ignored) {
+            ok = false;
+        }
+        LOADED = ok;
+    }
+
+    public static boolean isAvailable() {
+        return LOADED;
+    }
+
+    private static native long nativeCreate();
+    private static native int nativeIngestDepth(
+        long handle,
+        ByteBuffer depthBuf,
+        int depthRowStride,
+        int depthPixelStride,
+        ByteBuffer confBuf,
+        int confRowStride,
+        int confPixelStride,
+        int width,
+        int height,
+        float fx,
+        float fy,
+        float cx,
+        float cy,
+        float[] camMatrixColMajor
+    );
+    private static native float[] nativeGetPreviewPoints(long handle, int maxPoints);
+    private static native String nativeFinalizeJson(
+        long handle,
+        boolean hasFloorY,
+        float floorY,
+        int ceilingHeightMm,
+        String objOutPath
+    );
+    private static native void nativeReset(long handle);
+    private static native void nativeDestroy(long handle);
+
+    private long handle = 0L;
+
+    public NativeVoxelEngine() {
+        if (LOADED) {
+            this.handle = nativeCreate();
+        }
+    }
+
+    public synchronized boolean isReady() {
+        return LOADED && handle != 0L;
+    }
+
+    public synchronized int ingestDepth(
+        ByteBuffer depthBuf,
+        int depthRowStride,
+        int depthPixelStride,
+        ByteBuffer confBuf,
+        int confRowStride,
+        int confPixelStride,
+        int width,
+        int height,
+        float fx,
+        float fy,
+        float cx,
+        float cy,
+        float[] camMatrixColMajor
+    ) {
+        if (handle == 0L || depthBuf == null || confBuf == null || camMatrixColMajor == null) {
+            return 0;
+        }
+        if (!depthBuf.isDirect() || !confBuf.isDirect()) {
+            return 0;
+        }
+        return nativeIngestDepth(
+            handle,
+            depthBuf,
+            depthRowStride,
+            depthPixelStride,
+            confBuf,
+            confRowStride,
+            confPixelStride,
+            width,
+            height,
+            fx,
+            fy,
+            cx,
+            cy,
+            camMatrixColMajor
+        );
+    }
+
+    public synchronized float[] getPreviewPoints(int maxPoints) {
+        if (handle == 0L) return new float[0];
+        float[] pts = nativeGetPreviewPoints(handle, maxPoints);
+        return pts != null ? pts : new float[0];
+    }
+
+    public synchronized String finalizeToJson(
+        boolean hasFloorY,
+        float floorY,
+        int ceilingHeightMm,
+        String objOutPath
+    ) {
+        if (handle == 0L) return null;
+        return nativeFinalizeJson(handle, hasFloorY, floorY, ceilingHeightMm, objOutPath != null ? objOutPath : "");
+    }
+
+    public synchronized void reset() {
+        if (handle != 0L) {
+            nativeReset(handle);
+        }
+    }
+
+    @Override
+    public synchronized void close() {
+        if (handle != 0L) {
+            nativeDestroy(handle);
+            handle = 0L;
+        }
+    }
+}

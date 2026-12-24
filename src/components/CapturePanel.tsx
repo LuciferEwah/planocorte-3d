@@ -105,6 +105,7 @@ export function CapturePanel({
     name: string;
     vertices: Point2D[];
     ceilingHeightMm: number;
+    meshObjText?: string;
   }) => {
     onChangeRoom(
       {
@@ -116,6 +117,14 @@ export function CapturePanel({
       },
       { coalesce: false }
     );
+    if (payload.meshObjText) {
+      const file = new File(
+        [payload.meshObjText],
+        `${payload.name.replace(/\s+/g, '_')}_arcore.obj`,
+        { type: 'text/plain' }
+      );
+      void onLoadExternalScan(file).catch(() => {});
+    }
     onOpenPlan?.();
   };
 
