@@ -70,12 +70,17 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
     private Button undoButton;
 
     private final ARCoreBackgroundRenderer backgroundRenderer = new ARCoreBackgroundRenderer();
+    private final ARCoreWallMeshRenderer wallMeshRenderer = new ARCoreWallMeshRenderer();
     private final ARCoreVoxelMeshRenderer voxelRenderer = new ARCoreVoxelMeshRenderer();
     private final ARCoreAnchorRenderer anchorRenderer = new ARCoreAnchorRenderer();
     private NativeVoxelEngine voxelEngine;
     private volatile boolean showVoxelMesh = true;
     private volatile int confirmedVoxels = 0;
+    private volatile int liveWallCount = 0;
     private long lastDepthIngestMs = 0L;
+    private long lastVrWallUpdateMs = 0L;
+    private float[] latestVrQuads = new float[0];
+    private final float[] planesFlatBuf = new float[64 * 8];
     private final int[] centerDepthSamples = new int[25];
     private int centerRawDepthMm = 0;
     private long centerRawDepthMs = 0L;
@@ -385,6 +390,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
         GLES20.glClearColor(0f, 0f, 0f, 1f);
         backgroundRenderer.createOnGlThread();
+        wallMeshRenderer.createOnGlThread(getResources().getDisplayMetrics().density);
         voxelRenderer.createOnGlThread();
         anchorRenderer.createOnGlThread(getResources().getDisplayMetrics().density);
     }
@@ -445,7 +451,10 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 if (voxelEngine != null) {
                     voxelEngine.reset();
                 }
+                wallMeshRenderer.clear();
                 voxelRenderer.clear();
+                latestVrQuads = new float[0];
+                liveWallCount = 0;
                 confirmedVoxels = 0;
                 hasCeilingY = false;
                 hasLockedCeilingAnchorY = false;
@@ -545,16 +554,19 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 }
             }
 
-            // Dibujar nube/malla de vóxeles 3D alineada con la cámara real
+            // Dibujar muros 3D VR (piso-a-cielo + puertas/ventanas) y nube de vóxeles alineados
+            wallMeshRenderer.draw(viewProjMatrix);
             if (showVoxelMesh) {
                 float refFloorY = hasFloorY ? floorYMeters : (camera.getPose().ty() - 1.45f);
                 voxelRenderer.draw(viewProjMatrix, refFloorY);
             }
 
-            // 2) Recolectar planos verticales (paredes) y piso
+            // 2) Recolectar planos verticales (paredes), cielo y piso para fusión híbrida VR
             Collection<Plane> allPlanes = session.getAllTrackables(Plane.class);
             List<WallPlaneSnapshot> wallSnaps = new ArrayList<>();
             AROverlayView.OverlayState overlay = new AROverlayView.OverlayState();
+            int planeFloatCount = 0;
+            boolean hideRawPlanePolys = liveWallCount > 0;
 
             for (Plane plane : allPlanes) {
                 if (plane.getTrackingState() != TrackingState.TRACKING || plane.getSubsumedBy() != null) {
@@ -584,12 +596,16 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
 
                     float[] nAxis = pPose.getYAxis();
                     float nLen = (float) Math.hypot(nAxis[0], nAxis[2]);
+                    float nx = 0f;
+                    float nz = 1f;
                     if (nLen > 0.2f) {
+                        nx = nAxis[0] / nLen;
+                        nz = nAxis[2] / nLen;
                         wallSnaps.add(new WallPlaneSnapshot(
                             pPose.tx() * 1000f,
                             pPose.tz() * 1000f,
-                            nAxis[0] / nLen,
-                            nAxis[2] / nLen,
+                            nx,
+                            nz,
                             ex * 1000f,
                             ez * 1000f
                         ));
@@ -598,7 +614,16 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                     FloatBuffer polyBuf = plane.getPolygon();
                     int vCount = polyBuf.limit() / 2;
                     if (vCount >= 3) {
-                        float[] screenPoly = new float[vCount * 2];
+                        float tx = -nz;
+                        float tz = nx;
+                        float tMin = Float.POSITIVE_INFINITY;
+                        float tMax = Float.NEGATIVE_INFINITY;
+                        float yMin = Float.POSITIVE_INFINITY;
+                        float yMax = Float.NEGATIVE_INFINITY;
+                        float cxW = pPose.tx();
+                        float czW = pPose.tz();
+
+                        float[] screenPoly = hideRawPlanePolys ? null : new float[vCount * 2];
                         boolean anyVisible = false;
                         float[] localPt = new float[3];
                         float[] worldPt = new float[3];
@@ -607,14 +632,87 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                             localPt[1] = 0f;
                             localPt[2] = polyBuf.get(i * 2 + 1);
                             pPose.transformPoint(localPt, 0, worldPt, 0);
-                            float[] proj = projectWorld(worldPt[0], worldPt[1], worldPt[2]);
-                            screenPoly[i * 2] = proj[0];
-                            screenPoly[i * 2 + 1] = proj[1];
-                            if (proj[2] > 0.5f) anyVisible = true;
+
+                            float tProj = (worldPt[0] - cxW) * tx + (worldPt[2] - czW) * tz;
+                            if (tProj < tMin) tMin = tProj;
+                            if (tProj > tMax) tMax = tProj;
+                            if (worldPt[1] < yMin) yMin = worldPt[1];
+                            if (worldPt[1] > yMax) yMax = worldPt[1];
+
+                            if (screenPoly != null) {
+                                float[] proj = projectWorld(worldPt[0], worldPt[1], worldPt[2]);
+                                screenPoly[i * 2] = proj[0];
+                                screenPoly[i * 2 + 1] = proj[1];
+                                if (proj[2] > 0.5f) anyVisible = true;
+                            }
                         }
-                        if (anyVisible) {
+                        if (nLen > 0.2f && planeFloatCount + 8 <= planesFlatBuf.length
+                            && (tMax - tMin) >= 0.35f) {
+                            planesFlatBuf[planeFloatCount++] = cxW + tx * tMin;
+                            planesFlatBuf[planeFloatCount++] = czW + tz * tMin;
+                            planesFlatBuf[planeFloatCount++] = cxW + tx * tMax;
+                            planesFlatBuf[planeFloatCount++] = czW + tz * tMax;
+                            planesFlatBuf[planeFloatCount++] = yMin;
+                            planesFlatBuf[planeFloatCount++] = yMax;
+                            planesFlatBuf[planeFloatCount++] = nx;
+                            planesFlatBuf[planeFloatCount++] = nz;
+                        }
+                        if (screenPoly != null && anyVisible) {
                             overlay.verticalPlanePolys.add(screenPoly);
                         }
+                    }
+                }
+            }
+
+            // 2b) Fusión automática VR en Rust (~2.2 Hz): planos ARCore + vóxeles -> muros/puertas/ventanas 3D
+            if (voxelEngine != null && voxelEngine.isReady() && (nowMs - lastVrWallUpdateMs) >= 450L) {
+                lastVrWallUpdateMs = nowMs;
+                try {
+                    voxelEngine.ingestVerticalPlanes(Arrays.copyOf(planesFlatBuf, planeFloatCount));
+                    float refFloorY = hasFloorY ? floorYMeters : (camera.getPose().ty() - 1.45f);
+                    float[] quads = voxelEngine.getLiveWalls(
+                        hasFloorY || planeFloatCount > 0,
+                        refFloorY,
+                        measuredCeilingMm
+                    );
+                    latestVrQuads = quads != null ? quads : new float[0];
+                    wallMeshRenderer.updateQuads(latestVrQuads);
+                    int wCnt = 0;
+                    for (int i = 6; i < latestVrQuads.length; i += 7) {
+                        if (Math.round(latestVrQuads[i]) == 0) wCnt++;
+                    }
+                    liveWallCount = wCnt;
+                } catch (Throwable ignored) {
+                    // Continuar escaneando sin interrumpir el renderizado
+                }
+            }
+
+            // Proyectar etiquetas flotantes de largo en metros y aberturas detectadas
+            for (int i = 0; i + 6 < latestVrQuads.length; i += 7) {
+                float x1 = latestVrQuads[i];
+                float z1 = latestVrQuads[i + 1];
+                float x2 = latestVrQuads[i + 2];
+                float z2 = latestVrQuads[i + 3];
+                float y0 = latestVrQuads[i + 4];
+                float y1 = latestVrQuads[i + 5];
+                int kind = Math.round(latestVrQuads[i + 6]);
+                float mx = (x1 + x2) * 0.5f;
+                float mz = (z1 + z2) * 0.5f;
+                float my = (y0 + y1) * 0.5f;
+                float[] proj = projectWorld(mx, my, mz);
+                if (proj[2] <= 0.5f || proj[0] < 40f || proj[0] > viewWidth - 40f
+                    || proj[1] < 80f || proj[1] > viewHeight - 100f) {
+                    continue;
+                }
+                if (kind == 1) {
+                    overlay.vrWallLabels.add(new AROverlayView.WallLabel(proj[0], proj[1], "Puerta", 1));
+                } else if (kind == 2) {
+                    overlay.vrWallLabels.add(new AROverlayView.WallLabel(proj[0], proj[1], "Ventana", 2));
+                } else {
+                    float lenM = (float) Math.hypot(x2 - x1, z2 - z1);
+                    if (lenM >= 0.5f) {
+                        overlay.vrWallLabels.add(new AROverlayView.WallLabel(
+                            proj[0], proj[1], String.format(Locale.US, "%.2f m", lenM), 0));
                     }
                 }
             }
@@ -894,14 +992,14 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
             String hint;
             if (overlay.snapToP1) {
                 hint = "¡Cerca de P1! Toca + para cerrar el plano exacto";
+            } else if (liveWallCount >= 3) {
+                hint = "Auto-VR detectó " + liveWallCount + " muros · sigue caminando o toca Crear plano";
             } else if (hitPose != null && !hitHighConf) {
-                hint = "Superficie aproximada · mueve un poco de lado para fijar profundidad";
+                hint = "Camina un poco de lado para fijar profundidad real";
             } else if (confirmedVoxels >= 120) {
-                hint = "Malla 3D capturada · sigue girando o toca Crear plano";
-            } else if (anchorCount >= 3) {
-                hint = "Listo para crear plano o sigue marcando esquinas";
+                hint = "Malla 3D lista · sigue girando para cerrar muros automáticamente";
             } else {
-                hint = "Apunta a esquinas de pared/cielo en verde y marca con +";
+                hint = "Solo camina despacio: los muros VR aparecen automáticamente (+ opcional)";
             }
             updateHudThrottled(wallSnaps.size(), anchorCount, hint);
 
@@ -939,16 +1037,17 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
         if (now - lastHudUpdateMs < 220L) return;
         lastHudUpdateMs = now;
         final int vox = confirmedVoxels;
-        final boolean ready = anchorCount >= 3 || wallCount >= 3 || vox >= 120;
+        final int vrWalls = liveWallCount;
+        final boolean ready = vrWalls >= 3 || anchorCount >= 3 || wallCount >= 3 || vox >= 120;
         final int ceilMm = measuredCeilingMm;
         final boolean rustActive = depthSupported && voxelEngine != null && voxelEngine.isReady();
 
         runOnUiThread(() -> {
             statusPill.setText(
-                rustActive ? "ARCore Depth + Rust 3D ✓" : (depthSupported ? "ARCore Depth ✓" : "ARCore Planos ✓")
+                rustActive ? "Modo Auto-VR · ARCore + Rust ✓" : (depthSupported ? "ARCore Depth ✓" : "ARCore Planos ✓")
             );
             metricsText.setText(String.format(Locale.US,
-                "%d vóx · %d par · %d pts · %.2fm", vox, wallCount, anchorCount, ceilMm / 1000f));
+                "%d muros VR · %d vóx · %.2fm", vrWalls, vox, ceilMm / 1000f));
             hintText.setText(hint);
             undoButton.setEnabled(anchorCount > 0);
             finishButton.setEnabled(ready);
@@ -969,6 +1068,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
 
             int finalCeilingMm = measuredCeilingMm;
             JSONArray voxelCorners = new JSONArray();
+            JSONArray detectedOpenings = new JSONArray();
             int voxelCount = 0;
 
             if (voxelEngine != null && voxelEngine.isReady()) {
@@ -988,12 +1088,17 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                     if (vc != null) {
                         voxelCorners = vc;
                     }
+                    JSONArray ops = vObj.optJSONArray("detectedOpenings");
+                    if (ops != null) {
+                        detectedOpenings = ops;
+                    }
                 }
             }
 
             out.put("ceilingHeightMm", finalCeilingMm);
             out.put("voxelCount", voxelCount);
             out.put("voxelWallCornersMm", voxelCorners);
+            out.put("detectedOpenings", detectedOpenings);
 
             JSONArray cornersArr = new JSONArray();
             JSONArray planesArr = new JSONArray();

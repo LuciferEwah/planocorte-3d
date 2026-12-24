@@ -1219,4 +1219,37 @@ describe('v0.6.0 native Google ARCore Depth result builder', () => {
       { x: 0, y: 3000 },
     ]);
   });
+
+  it('converts auto-detected VR door & window openings and filters invalid ones', () => {
+    const built = buildRoomFromARCoreResult(
+      {
+        ok: true,
+        depthUsed: true,
+        ceilingHeightMm: 2400,
+        voxelCount: 2500,
+        source: 'voxels',
+        voxelWallCornersMm: [
+          { x: 0, y: 0 },
+          { x: 6000, y: 0 },
+          { x: 6000, y: 4000 },
+          { x: 0, y: 4000 },
+        ],
+        detectedOpenings: [
+          { wallIndex: 0, kind: 'door', offsetMm: 1000, widthMm: 900, heightMm: 2100, sillHeightMm: 0 },
+          { wallIndex: 0, kind: 'window', offsetMm: 3500, widthMm: 1200, heightMm: 1200, sillHeightMm: 900 },
+          // Fuera de rango -> debe filtrarse
+          { wallIndex: 9, kind: 'door', offsetMm: 0, widthMm: 900, heightMm: 2100, sillHeightMm: 0 },
+          { wallIndex: 1, kind: 'window', offsetMm: 500, widthMm: 1200, heightMm: 2000, sillHeightMm: 900 },
+        ],
+      },
+      10
+    );
+
+    expect(built).not.toBeNull();
+    expect(built!.openings).toHaveLength(2);
+    expect(built!.openings[0].kind).toBe('door');
+    expect(built!.openings[0].widthMm).toBe(900);
+    expect(built!.openings[1].kind).toBe('window');
+    expect(built!.openings[1].sillHeightMm).toBe(900);
+  });
 });

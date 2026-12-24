@@ -52,6 +52,13 @@ public class NativeVoxelEngine implements AutoCloseable {
         float dy,
         float dz
     );
+    private static native int nativeIngestVerticalPlanes(long handle, float[] planesFlat);
+    private static native float[] nativeGetLiveWalls(
+        long handle,
+        boolean hasFloorY,
+        float floorY,
+        int ceilingHeightMm
+    );
     private static native String nativeFinalizeJson(
         long handle,
         boolean hasFloorY,
@@ -123,6 +130,19 @@ public class NativeVoxelEngine implements AutoCloseable {
     public synchronized float[] raycastVoxel(float ox, float oy, float oz, float dx, float dy, float dz) {
         if (handle == 0L) return null;
         return nativeRaycastVoxel(handle, ox, oy, oz, dx, dy, dz);
+    }
+
+    /** Inyecta planos verticales ARCore (8 floats por plano: [x1, z1, x2, z2, yMin, yMax, nx, nz]). */
+    public synchronized int ingestVerticalPlanes(float[] planesFlat) {
+        if (handle == 0L || planesFlat == null) return 0;
+        return nativeIngestVerticalPlanes(handle, planesFlat);
+    }
+
+    /** Devuelve muros 3D VR + puertas/ventanas en vivo (7 floats por quad: [x1, z1, x2, z2, yBot, yTop, kind]). */
+    public synchronized float[] getLiveWalls(boolean hasFloorY, float floorY, int ceilingHeightMm) {
+        if (handle == 0L) return new float[0];
+        float[] quads = nativeGetLiveWalls(handle, hasFloorY, floorY, ceilingHeightMm);
+        return quads != null ? quads : new float[0];
     }
 
     public synchronized String finalizeToJson(

@@ -19,8 +19,23 @@ import java.util.Locale;
  * - Retícula Measure-3D verde al enganchar profundidad real o pared
  */
 public class AROverlayView extends View {
+    public static class WallLabel {
+        public final float x;
+        public final float y;
+        public final String text;
+        public final int kind; // 0 = wall, 1 = door, 2 = window
+
+        public WallLabel(float x, float y, String text, int kind) {
+            this.x = x;
+            this.y = y;
+            this.text = text;
+            this.kind = kind;
+        }
+    }
+
     public static class OverlayState {
         public final List<float[]> verticalPlanePolys = new ArrayList<>();
+        public final List<WallLabel> vrWallLabels = new ArrayList<>();
         public final List<float[]> anchorScreenPts = new ArrayList<>();
         public final List<Float> segmentMeters = new ArrayList<>();
         public float[] aimScreenPt = null;
@@ -43,6 +58,7 @@ public class AROverlayView extends View {
     private final Paint anchorStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pillBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pillGreenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pillAmberPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint reticlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -87,6 +103,9 @@ public class AROverlayView extends View {
         pillGreenPaint.setColor(Color.argb(230, 22, 163, 74));
         pillGreenPaint.setStyle(Paint.Style.FILL);
 
+        pillAmberPaint.setColor(Color.argb(230, 217, 119, 6));
+        pillAmberPaint.setStyle(Paint.Style.FILL);
+
         textPaint.setColor(Color.WHITE);
         textPaint.setTextSize(12f * d);
         textPaint.setTextAlign(Paint.Align.CENTER);
@@ -123,6 +142,17 @@ public class AROverlayView extends View {
             tmpPath.close();
             canvas.drawPath(tmpPath, planeFillPaint);
             canvas.drawPath(tmpPath, planeStrokePaint);
+        }
+
+        // 1b) Etiquetas flotantes sobre muros 3D VR + puertas/ventanas detectadas
+        for (WallLabel wl : s.vrWallLabels) {
+            if (wl.kind == 1) {
+                drawPill(canvas, wl.x, wl.y, wl.text, 1, d);
+            } else if (wl.kind == 2) {
+                drawPill(canvas, wl.x, wl.y, wl.text, 2, d);
+            } else {
+                drawPill(canvas, wl.x, wl.y, wl.text, 0, d);
+            }
         }
 
         // 2) Etiquetas 2D de medidas (las líneas 3D se dibujan en OpenGL con cero lag)
@@ -188,10 +218,15 @@ public class AROverlayView extends View {
     }
 
     private void drawPill(Canvas canvas, float cx, float cy, String text, boolean green, float d) {
+        drawPill(canvas, cx, cy, text, green ? 1 : 0, d);
+    }
+
+    private void drawPill(Canvas canvas, float cx, float cy, String text, int style, float d) {
         float w = textPaint.measureText(text) + 16f * d;
         float h = 22f * d;
         tmpRect.set(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f);
-        canvas.drawRoundRect(tmpRect, h * 0.5f, h * 0.5f, green ? pillGreenPaint : pillBgPaint);
+        Paint bg = style == 1 ? pillGreenPaint : (style == 2 ? pillAmberPaint : pillBgPaint);
+        canvas.drawRoundRect(tmpRect, h * 0.5f, h * 0.5f, bg);
         Paint.FontMetrics fm = textPaint.getFontMetrics();
         float textY = cy - (fm.ascent + fm.descent) * 0.5f;
         canvas.drawText(text, cx, textY, textPaint);

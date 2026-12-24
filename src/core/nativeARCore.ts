@@ -1,6 +1,6 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { computeFloorAreaM2 } from './webxr';
-import type { Point2D } from './types';
+import type { OpeningKind, Point2D, WallOpening } from './types';
 
 export interface ARCoreAvailability {
   available: boolean;
@@ -24,6 +24,15 @@ export interface ARCoreWallPlaneMm {
   extentZMm: number;
 }
 
+export interface ARCoreDetectedOpening {
+  wallIndex: number;
+  kind: OpeningKind;
+  offsetMm: number;
+  widthMm: number;
+  heightMm: number;
+  sillHeightMm: number;
+}
+
 export interface ARCoreScanResult {
   ok: boolean;
   cancelled?: boolean;
@@ -33,6 +42,7 @@ export interface ARCoreScanResult {
   source?: 'corners' | 'voxels' | 'planes';
   cornersMm?: ARCoreCorner3DMm[];
   voxelWallCornersMm?: Point2D[];
+  detectedOpenings?: ARCoreDetectedOpening[];
   voxelCount?: number;
   meshObjText?: string;
   wallPlanes?: ARCoreWallPlaneMm[];
@@ -179,9 +189,48 @@ function buildPolygonFromWallPlanes(planes: ARCoreWallPlaneMm[], snapMm: number)
   return normalizeAndSnap(corners, snapMm);
 }
 
+function sanitizeDetectedOpenings(
+  raw: ARCoreDetectedOpening[] | undefined,
+  vertices: Point2D[],
+  ceilingHeightMm: number
+): WallOpening[] {
+  if (!Array.isArray(raw) || raw.length === 0 || vertices.length < 3) return [];
+  const out: WallOpening[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const o = raw[i];
+    if (!o || (o.kind !== 'door' && o.kind !== 'window')) continue;
+    const wi = Math.floor(Number(o.wallIndex));
+    if (!Number.isFinite(wi) || wi < 0 || wi >= vertices.length) continue;
+    const a = vertices[wi];
+    const b = vertices[(wi + 1) % vertices.length];
+    const wallLen = Math.hypot(b.x - a.x, b.y - a.y);
+    if (wallLen < 700) continue;
+
+    const widthMm = Math.round(Number(o.widthMm));
+    const offsetMm = Math.round(Number(o.offsetMm));
+    const heightMm = Math.round(Number(o.heightMm));
+    const sillHeightMm = Math.max(0, Math.round(Number(o.sillHeightMm) || 0));
+    if (!Number.isFinite(widthMm) || widthMm < 400 || widthMm >= wallLen) continue;
+    if (!Number.isFinite(offsetMm) || offsetMm < 0 || offsetMm + widthMm > wallLen + 50) continue;
+    if (!Number.isFinite(heightMm) || heightMm < 500 || sillHeightMm + heightMm > ceilingHeightMm) continue;
+
+    const clampedOffset = Math.min(offsetMm, Math.max(0, Math.round(wallLen - widthMm)));
+    out.push({
+      id: `vr-op-${wi}-${o.kind}-${i}`,
+      wallIndex: wi,
+      kind: o.kind,
+      offsetMm: clampedOffset,
+      widthMm,
+      heightMm,
+      sillHeightMm,
+    });
+  }
+  return out;
+}
+
 /**
  * Convierte el resultado nativo de Google ARCore (esquinas 6DoF, vóxeles Rust Raw Depth o planos)
- * en un polígono limpio en milímetros listo para PlanoCorte 3D.
+ * en un polígono limpio en milímetros listo para PlanoCorte 3D (incluyendo puertas/ventanas VR).
  */
 export function buildRoomFromARCoreResult(
   res: ARCoreScanResult,
@@ -193,6 +242,7 @@ export function buildRoomFromARCoreResult(
   source: 'corners' | 'voxels' | 'planes';
   depthUsed: boolean;
   voxelCount: number;
+  openings: WallOpening[];
   meshObjText?: string;
 } | null {
   if (!res || !res.ok) return null;
@@ -225,6 +275,7 @@ export function buildRoomFromARCoreResult(
         source: 'corners',
         depthUsed,
         voxelCount,
+        openings: [],
         meshObjText,
       };
     }
@@ -240,6 +291,7 @@ export function buildRoomFromARCoreResult(
       source: 'voxels',
       depthUsed,
       voxelCount,
+      openings: sanitizeDetectedOpenings(res.detectedOpenings, vertices, ceilingHeightMm),
       meshObjText,
     };
   }
@@ -255,6 +307,7 @@ export function buildRoomFromARCoreResult(
         source: 'planes',
         depthUsed,
         voxelCount,
+        openings: [],
         meshObjText,
       };
     }

@@ -52,7 +52,7 @@ import {
   type VisualFeature,
 } from '../core/visualTracker';
 import { computeFloorAreaM2 } from '../core/webxr';
-import type { Point2D } from '../core/types';
+import type { Point2D, WallOpening } from '../core/types';
 
 interface RoomRecorderStudioProps {
   currentRoomName: string;
@@ -63,6 +63,7 @@ interface RoomRecorderStudioProps {
     name: string;
     vertices: Point2D[];
     ceilingHeightMm: number;
+    openings?: WallOpening[];
     meshObjText?: string;
   }) => void;
 }
@@ -208,16 +209,18 @@ export function RoomRecorderStudio({
       name: entry.name,
       vertices: entry.vertices,
       ceilingHeightMm: entry.ceilingHeightMm,
+      openings: built.openings,
       meshObjText: built.meshObjText,
     });
     const srcLabel =
       built.source === 'corners'
         ? 'esquinas 6DoF'
         : built.source === 'voxels'
-          ? `vóxeles Rust (${built.voxelCount})`
+          ? `Auto-VR Rust (${built.voxelCount} vóx)`
           : 'planos verticales';
+    const opLabel = built.openings.length > 0 ? ` · ${built.openings.length} abertura(s)` : '';
     setStatusMsg(
-      `Plano ARCore creado (${entry.areaM2} m² · ${srcLabel}${built.meshObjText ? ' + malla 3D .OBJ' : ''}).`
+      `Plano ARCore creado (${entry.areaM2} m² · ${srcLabel}${opLabel}${built.meshObjText ? ' + malla 3D .OBJ' : ''}).`
     );
   };
 
@@ -948,7 +951,7 @@ export function RoomRecorderStudio({
               className="btn-scanner-start full-width"
               onClick={handleStartNativeARCore}
             >
-              <Camera size={17} /> Escanear malla 3D ARCore + Rust (mm)
+              <Camera size={17} /> Escaneo Automático VR (ARCore + Rust 3D)
             </button>
           )}
 
@@ -964,7 +967,7 @@ export function RoomRecorderStudio({
           {!nativeAR?.available && (
             <p className="scanner-status-note">
               ¿Usas Android? Para <strong>malla 3D real en vóxeles con Rust ARM64 + Google ARCore Raw Depth 16-bit</strong>,
-              instala el APK nativo desde <strong>Releases v0.7.4</strong>.
+              instala el APK nativo desde <strong>Releases v0.8.0</strong>.
             </p>
           )}
 

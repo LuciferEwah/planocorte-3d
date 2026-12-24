@@ -105,6 +105,7 @@ export function CapturePanel({
     name: string;
     vertices: Point2D[];
     ceilingHeightMm: number;
+    openings?: WallOpening[];
     meshObjText?: string;
   }) => {
     onChangeRoom(
@@ -113,7 +114,7 @@ export function CapturePanel({
         name: payload.name,
         vertices: payload.vertices,
         ceilingHeightMm: payload.ceilingHeightMm,
-        openings: [],
+        openings: payload.openings ?? [],
       },
       { coalesce: false }
     );

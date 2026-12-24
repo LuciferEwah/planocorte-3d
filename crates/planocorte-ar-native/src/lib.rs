@@ -85,8 +85,42 @@ impl VoxelCell {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ArVerticalPlane {
+    pub x1: f32,
+    pub z1: f32,
+    pub x2: f32,
+    pub z2: f32,
+    pub y_min: f32,
+    pub y_max: f32,
+    pub nx: f32,
+    pub nz: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LiveWallQuad {
+    pub x1: f32,
+    pub z1: f32,
+    pub x2: f32,
+    pub z2: f32,
+    pub y_bottom: f32,
+    pub y_top: f32,
+    pub kind: u8, // 0 = wall, 1 = door, 2 = window
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetectedOpening {
+    pub wall_index: usize,
+    pub kind: &'static str,
+    pub offset_mm: i32,
+    pub width_mm: i32,
+    pub height_mm: i32,
+    pub sill_height_mm: i32,
+}
+
 pub struct VoxelFusionEngine {
     voxels: FastMap<(i32, i32, i32), VoxelCell>,
+    arcore_planes: Vec<ArVerticalPlane>,
     min_y: f32,
     max_y: f32,
     has_bounds: bool,
@@ -104,6 +138,7 @@ impl VoxelFusionEngine {
     pub fn new() -> Self {
         Self {
             voxels: FastMap::with_capacity_and_hasher(8192, BuildHasherDefault::default()),
+            arcore_planes: Vec::new(),
             min_y: f32::INFINITY,
             max_y: f32::NEG_INFINITY,
             has_bounds: false,
@@ -114,11 +149,64 @@ impl VoxelFusionEngine {
 
     pub fn reset(&mut self) {
         self.voxels.clear();
+        self.arcore_planes.clear();
         self.min_y = f32::INFINITY;
         self.max_y = f32::NEG_INFINITY;
         self.has_bounds = false;
         self.frame_counter = 0;
         self.total_samples_fused = 0;
+    }
+
+    /// Reemplaza los planos verticales rastreados por Google ARCore para fusión híbrida tipo VR.
+    /// Cada plano ocupa 8 floats: `[x1, z1, x2, z2, y_min, y_max, nx, nz]`.
+    pub fn ingest_vertical_planes(&mut self, flat: &[f32]) -> usize {
+        self.arcore_planes.clear();
+        for chunk in flat.chunks_exact(8) {
+            if self.arcore_planes.len() >= 64 {
+                break;
+            }
+            let (x1, z1, x2, z2) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+            let (y_min, y_max, nx, nz) = (chunk[4], chunk[5], chunk[6], chunk[7]);
+            if !x1.is_finite()
+                || !z1.is_finite()
+                || !x2.is_finite()
+                || !z2.is_finite()
+                || !y_min.is_finite()
+                || !y_max.is_finite()
+                || !nx.is_finite()
+                || !nz.is_finite()
+            {
+                continue;
+            }
+            let len = ((x2 - x1).powi(2) + (z2 - z1).powi(2)).sqrt();
+            let n_len = (nx * nx + nz * nz).sqrt();
+            if len < 0.35 || n_len < 0.2 {
+                continue;
+            }
+            let (lo_y, hi_y) = if y_min <= y_max {
+                (y_min, y_max)
+            } else {
+                (y_max, y_min)
+            };
+            self.arcore_planes.push(ArVerticalPlane {
+                x1,
+                z1,
+                x2,
+                z2,
+                y_min: lo_y,
+                y_max: hi_y,
+                nx: nx / n_len,
+                nz: nz / n_len,
+            });
+            if lo_y < self.min_y {
+                self.min_y = lo_y;
+            }
+            if hi_y > self.max_y {
+                self.max_y = hi_y;
+            }
+            self.has_bounds = true;
+        }
+        self.arcore_planes.len()
     }
 
     /// Elimina ruido transitorio de un solo impacto (`count == 1`) antiguo para liberar
@@ -935,7 +1023,7 @@ impl VoxelFusionEngine {
             return (String::new(), false);
         }
 
-        let mut out = String::with_capacity(verts.len() * 24 + faces.len() * 24 + 64);
+        let mut out = String::with_capacity(verts.len() * 24 + faces.len() * 24 + 256);
         let _ = writeln!(out, "# PlanoCorte 3D - ARCore Raw Depth Voxel Mesh (Rust ARM64)");
         let _ = writeln!(out, "o ARCore_Voxel_Scan");
         for v in &verts {
@@ -944,7 +1032,781 @@ impl VoxelFusionEngine {
         for f in &faces {
             let _ = writeln!(out, "f {} {} {} {}", f[0], f[1], f[2], f[3]);
         }
+
+        // Adjuntar planos de muros VR limpios (1-indexed continuando después de verts.len())
+        let vr_walls = self.extract_live_wall_segments(floor_y_opt, None);
+        if !vr_walls.is_empty() {
+            let mut next_vid = verts.len() + 1;
+            let _ = writeln!(out, "o VR_Walls_Clean");
+            for w in &vr_walls {
+                let y0 = w.y_bottom - base_y;
+                let y1 = w.y_top - base_y;
+                let _ = writeln!(out, "v {:.3} {:.3} {:.3}", w.x1, y0, w.z1);
+                let _ = writeln!(out, "v {:.3} {:.3} {:.3}", w.x2, y0, w.z2);
+                let _ = writeln!(out, "v {:.3} {:.3} {:.3}", w.x2, y1, w.z2);
+                let _ = writeln!(out, "v {:.3} {:.3} {:.3}", w.x1, y1, w.z1);
+                let _ = writeln!(
+                    out,
+                    "f {} {} {} {}",
+                    next_vid,
+                    next_vid + 1,
+                    next_vid + 2,
+                    next_vid + 3
+                );
+                next_vid += 4;
+            }
+        }
         (out, truncated)
+    }
+
+    /// Fusiona planos verticales ARCore + rebanada alta de vóxeles confirmados en segmentos
+    /// de muro 3D limpios (soporta rectángulos, L, U, pasillos y múltiples habitaciones).
+    pub fn extract_live_wall_segments(
+        &self,
+        floor_y_opt: Option<f32>,
+        ceiling_y_opt: Option<f32>,
+    ) -> Vec<LiveWallQuad> {
+        let floor_y = floor_y_opt.unwrap_or_else(|| {
+            if self.has_bounds && self.min_y.is_finite() {
+                self.min_y
+            } else {
+                0.0
+            }
+        });
+        let ceil_y = ceiling_y_opt
+            .unwrap_or(floor_y + 2.4)
+            .max(floor_y + 1.8);
+
+        // 1) Deduplicar muestras 2D en grilla de 5 cm (evita que zonas muy escaneadas opaquen otras)
+        const CELL_M: f32 = 0.05;
+        let mut grid: FastMap<(i32, i32), (f32, f32, f32)> =
+            FastMap::with_capacity_and_hasher(1024, BuildHasherDefault::default());
+
+        let band1_min = floor_y + 1.25;
+        let band1_max = (ceil_y - 0.08).max(floor_y + 1.65);
+        let band2_min = floor_y + 0.90;
+
+        let mut push_sample = |x: f32, z: f32, w: f32| {
+            let gx = (x / CELL_M).floor() as i32;
+            let gz = (z / CELL_M).floor() as i32;
+            let entry = grid.entry((gx, gz)).or_insert((0.0, 0.0, 0.0));
+            let cap = 6.0f32;
+            if entry.2 < cap {
+                let add = w.min(cap - entry.2);
+                entry.0 += x * add;
+                entry.1 += z * add;
+                entry.2 += add;
+            }
+        };
+
+        let mut vox_added = 0usize;
+        for c in self.voxels.values() {
+            if c.count >= 2 && c.mean_y >= band1_min && c.mean_y <= band1_max {
+                push_sample(c.mean_x, c.mean_z, 1.0);
+                vox_added += 1;
+            }
+        }
+        if vox_added < 20 {
+            for c in self.voxels.values() {
+                if c.count >= 2 && c.mean_y >= band2_min && c.mean_y <= ceil_y {
+                    push_sample(c.mean_x, c.mean_z, 1.0);
+                    vox_added += 1;
+                }
+            }
+        }
+        if vox_added < 16 {
+            for c in self.voxels.values() {
+                if c.count >= 2 {
+                    push_sample(c.mean_x, c.mean_z, 1.0);
+                }
+            }
+        }
+
+        // Inyectar planos verticales ARCore con mayor peso (clave en paredes blancas lisas)
+        for p in &self.arcore_planes {
+            let dx = p.x2 - p.x1;
+            let dz = p.z2 - p.z1;
+            let len = (dx * dx + dz * dz).sqrt();
+            let steps = ((len / 0.08).ceil() as usize).max(2);
+            for i in 0..=steps {
+                let t = (i as f32) / (steps as f32);
+                push_sample(p.x1 + dx * t, p.z1 + dz * t, 4.0);
+            }
+        }
+
+        if grid.len() < 4 && self.arcore_planes.is_empty() {
+            return Vec::new();
+        }
+
+        // 2) Ángulo Manhattan dominante [0, 90°) con refinamiento parabólico sub-grado
+        let mut votes = [0.0f64; 90];
+        for p in &self.arcore_planes {
+            let len = ((p.x2 - p.x1).powi(2) + (p.z2 - p.z1).powi(2)).sqrt();
+            let deg = (p.z2 - p.z1).atan2(p.x2 - p.x1).to_degrees().rem_euclid(90.0);
+            let bin = (deg.floor() as usize).min(89);
+            votes[bin] += (len as f64) * 8.0;
+        }
+        for &(gx, gz) in grid.keys() {
+            for dx in -3i32..=3i32 {
+                for dz in -3i32..=3i32 {
+                    if dx < 0 || (dx == 0 && dz <= 0) {
+                        continue;
+                    }
+                    if grid.contains_key(&(gx + dx, gz + dz)) {
+                        let deg = (dz as f32).atan2(dx as f32).to_degrees().rem_euclid(90.0);
+                        let bin = (deg.floor() as usize).min(89);
+                        votes[bin] += 1.0;
+                    }
+                }
+            }
+        }
+
+        let mut best_bin = 0usize;
+        let mut best_score = -1.0f64;
+        for b in 0..90 {
+            let s = votes[(b + 89) % 90] * 0.5 + votes[b] + votes[(b + 1) % 90] * 0.5;
+            if s > best_score {
+                best_score = s;
+                best_bin = b;
+            }
+        }
+        let vl = votes[(best_bin + 89) % 90];
+        let vc = votes[best_bin];
+        let vr = votes[(best_bin + 1) % 90];
+        let denom = vl - 2.0 * vc + vr;
+        let sub_offset = if denom.abs() > 1e-6 {
+            (0.5 * (vl - vr) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let theta_deg = ((best_bin as f64) + sub_offset).rem_euclid(90.0) as f32;
+        let theta = theta_deg.to_radians();
+        let cos_n = (-theta).cos();
+        let sin_n = (-theta).sin();
+
+        // 3) Rotar muestras al marco Manhattan (u, v)
+        let mut samples_uv: Vec<(f32, f32, f32)> = Vec::with_capacity(grid.len());
+        let mut min_u = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        let mut total_w = 0.0f32;
+        for &(sx, sz, sw) in grid.values() {
+            if sw <= 0.0 {
+                continue;
+            }
+            let x = sx / sw;
+            let z = sz / sw;
+            let u = x * cos_n - z * sin_n;
+            let v = x * sin_n + z * cos_n;
+            samples_uv.push((u, v, sw));
+            if u < min_u { min_u = u; }
+            if u > max_u { max_u = u; }
+            if v < min_v { min_v = v; }
+            if v > max_v { max_v = v; }
+            total_w += sw;
+        }
+        if samples_uv.is_empty() {
+            return Vec::new();
+        }
+
+        // 4) Histograma 1D de 10 cm para encontrar planos U y V paralelos (múltiples muros)
+        const BIN_M: f32 = 0.10;
+        let find_peaks = |is_u: bool, lo: f32, hi: f32| -> Vec<f32> {
+            let nbins = (((hi - lo + 0.4) / BIN_M).ceil() as usize).clamp(1, 2000);
+            let mut hist = vec![0.0f32; nbins];
+            let base = lo - 0.2;
+            for &(u, v, w) in &samples_uv {
+                let val = if is_u { u } else { v };
+                let bi = (((val - base) / BIN_M).floor() as isize).clamp(0, nbins as isize - 1) as usize;
+                hist[bi] += w;
+            }
+            let mut smooth = vec![0.0f32; nbins];
+            for i in 0..nbins {
+                let l = if i > 0 { hist[i - 1] } else { 0.0 };
+                let r = if i + 1 < nbins { hist[i + 1] } else { 0.0 };
+                smooth[i] = l * 0.5 + hist[i] + r * 0.5;
+            }
+            let thresh = (total_w * 0.012).clamp(4.5, 16.0);
+            let mut cands: Vec<(usize, f32)> = Vec::new();
+            for i in 0..nbins {
+                let s = smooth[i];
+                if s < thresh {
+                    continue;
+                }
+                let l = if i > 0 { smooth[i - 1] } else { 0.0 };
+                let r = if i + 1 < nbins { smooth[i + 1] } else { 0.0 };
+                if s >= l && s >= r {
+                    cands.push((i, s));
+                }
+            }
+            cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let mut peaks: Vec<f32> = Vec::new();
+            for (bi, _) in cands {
+                let coord = base + (bi as f32 + 0.5) * BIN_M;
+                if peaks.iter().all(|&p| (p - coord).abs() >= 0.55) {
+                    peaks.push(coord);
+                }
+            }
+            peaks
+        };
+
+        let u_peaks = find_peaks(true, min_u, max_u);
+        let v_peaks = find_peaks(false, min_v, max_v);
+
+        #[derive(Clone, Copy)]
+        struct ManhSeg {
+            axis_coord: f32,
+            t1: f32,
+            t2: f32,
+        }
+
+        let extract_axis_segs = |is_u: bool, peaks: &[f32]| -> Vec<ManhSeg> {
+            let mut segs: Vec<ManhSeg> = Vec::new();
+            for &peak in peaks {
+                let mut inliers: Vec<(f32, f32, f32)> = samples_uv
+                    .iter()
+                    .filter(|&&(u, v, _)| {
+                        let a = if is_u { u } else { v };
+                        (a - peak).abs() <= 0.16
+                    })
+                    .copied()
+                    .collect();
+                if inliers.len() < 4 {
+                    continue;
+                }
+                // Ordenar por coordenada ortogonal
+                inliers.sort_by(|a, b| {
+                    let ta = if is_u { a.1 } else { a.0 };
+                    let tb = if is_u { b.1 } else { b.0 };
+                    ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
+                });
+
+                let mut run_start = 0usize;
+                for i in 1..=inliers.len() {
+                    let split = if i == inliers.len() {
+                        true
+                    } else {
+                        let t_prev = if is_u { inliers[i - 1].1 } else { inliers[i - 1].0 };
+                        let t_cur = if is_u { inliers[i].1 } else { inliers[i].0 };
+                        (t_cur - t_prev) > 0.55
+                    };
+                    if split {
+                        let slice = &inliers[run_start..i];
+                        if slice.len() >= 3 {
+                            let t1 = if is_u { slice[0].1 } else { slice[0].0 };
+                            let t2 = if is_u {
+                                slice[slice.len() - 1].1
+                            } else {
+                                slice[slice.len() - 1].0
+                            };
+                            if t2 - t1 >= 0.50 {
+                                // Mediana ponderada sobre el eje fijo
+                                let mut vals: Vec<(f32, f32)> = slice
+                                    .iter()
+                                    .map(|&(u, v, w)| (if is_u { u } else { v }, w))
+                                    .collect();
+                                vals.sort_by(|a, b| {
+                                    a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+                                });
+                                let w_sum: f32 = vals.iter().map(|p| p.1).sum();
+                                let mut acc = 0.0f32;
+                                let mut med = peak;
+                                for &(val, w) in &vals {
+                                    acc += w;
+                                    if acc >= w_sum * 0.5 {
+                                        med = val;
+                                        break;
+                                    }
+                                }
+                                segs.push(ManhSeg {
+                                    axis_coord: med,
+                                    t1,
+                                    t2,
+                                });
+                            }
+                        }
+                        run_start = i;
+                    }
+                }
+            }
+            segs
+        };
+
+        let mut u_segs = extract_axis_segs(true, &u_peaks);
+        let mut v_segs = extract_axis_segs(false, &v_peaks);
+
+        // 5) Snap de esquinas y uniones en T entre muros ortogonales (tolerancia 0.65 m)
+        const SNAP_DIST: f32 = 0.65;
+        for us in &mut u_segs {
+            let u_val = us.axis_coord;
+            for vs in &mut v_segs {
+                let v_val = vs.axis_coord;
+                let u_t1_d = (us.t1 - v_val).abs();
+                let u_t2_d = (us.t2 - v_val).abs();
+                let v_t1_d = (vs.t1 - u_val).abs();
+                let v_t2_d = (vs.t2 - u_val).abs();
+
+                let u_end_near = u_t1_d <= SNAP_DIST || u_t2_d <= SNAP_DIST;
+                let v_end_near = v_t1_d <= SNAP_DIST || v_t2_d <= SNAP_DIST;
+                let u_inside_v = u_val >= vs.t1 - SNAP_DIST && u_val <= vs.t2 + SNAP_DIST;
+                let v_inside_u = v_val >= us.t1 - SNAP_DIST && v_val <= us.t2 + SNAP_DIST;
+
+                if u_end_near && v_end_near {
+                    if u_t1_d <= u_t2_d && u_t1_d <= SNAP_DIST {
+                        us.t1 = v_val;
+                    } else if u_t2_d <= SNAP_DIST {
+                        us.t2 = v_val;
+                    }
+                    if v_t1_d <= v_t2_d && v_t1_d <= SNAP_DIST {
+                        vs.t1 = u_val;
+                    } else if v_t2_d <= SNAP_DIST {
+                        vs.t2 = u_val;
+                    }
+                } else if u_end_near && u_inside_v {
+                    if u_t1_d <= u_t2_d && u_t1_d <= SNAP_DIST {
+                        us.t1 = v_val;
+                    } else if u_t2_d <= SNAP_DIST {
+                        us.t2 = v_val;
+                    }
+                } else if v_end_near && v_inside_u {
+                    if v_t1_d <= v_t2_d && v_t1_d <= SNAP_DIST {
+                        vs.t1 = u_val;
+                    } else if v_t2_d <= SNAP_DIST {
+                        vs.t2 = u_val;
+                    }
+                }
+            }
+        }
+
+        // 6) Rotar de vuelta a coordenadas mundo ARCore
+        let cos_p = theta.cos();
+        let sin_p = theta.sin();
+        let uv_to_world = |u: f32, v: f32| -> (f32, f32) {
+            (u * cos_p - v * sin_p, u * sin_p + v * cos_p)
+        };
+
+        let mut out: Vec<LiveWallQuad> = Vec::with_capacity(u_segs.len() + v_segs.len() + 4);
+        for s in u_segs {
+            if (s.t2 - s.t1) < 0.45 {
+                continue;
+            }
+            let (x1, z1) = uv_to_world(s.axis_coord, s.t1);
+            let (x2, z2) = uv_to_world(s.axis_coord, s.t2);
+            out.push(LiveWallQuad {
+                x1,
+                z1,
+                x2,
+                z2,
+                y_bottom: floor_y,
+                y_top: ceil_y,
+                kind: 0,
+            });
+        }
+        for s in v_segs {
+            if (s.t2 - s.t1) < 0.45 {
+                continue;
+            }
+            let (x1, z1) = uv_to_world(s.t1, s.axis_coord);
+            let (x2, z2) = uv_to_world(s.t2, s.axis_coord);
+            out.push(LiveWallQuad {
+                x1,
+                z1,
+                x2,
+                z2,
+                y_bottom: floor_y,
+                y_top: ceil_y,
+                kind: 0,
+            });
+        }
+
+        // Conservar planos diagonales ARCore fuertes (> 15° del marco Manhattan, >= 0.70 m)
+        for p in &self.arcore_planes {
+            let len = ((p.x2 - p.x1).powi(2) + (p.z2 - p.z1).powi(2)).sqrt();
+            if len < 0.70 {
+                continue;
+            }
+            let ang = (p.z2 - p.z1).atan2(p.x2 - p.x1).to_degrees();
+            let rel = (ang - theta_deg).rem_euclid(90.0);
+            let off_axis = rel.min(90.0 - rel);
+            if off_axis > 15.0 {
+                out.push(LiveWallQuad {
+                    x1: p.x1,
+                    z1: p.z1,
+                    x2: p.x2,
+                    z2: p.z2,
+                    y_bottom: floor_y,
+                    y_top: ceil_y,
+                    kind: 0,
+                });
+            }
+        }
+        out
+    }
+
+    /// Reconstruye el perímetro cerrado más grande desde el grafo de muros detectados
+    /// (soporta rectángulo, L, U, T y pasillos); si aún no cierra ciclo, cae al contorno alto.
+    pub fn extract_closed_perimeter_mm(
+        &self,
+        floor_y_opt: Option<f32>,
+        ceiling_y_opt: Option<f32>,
+    ) -> Vec<(i32, i32)> {
+        let segs = self.extract_live_wall_segments(floor_y_opt, ceiling_y_opt);
+        if segs.len() >= 3 {
+            // Clusterizar esquinas dentro de 0.25 m
+            let mut nodes: Vec<(f32, f32, usize)> = Vec::new();
+            let mut get_node = |x: f32, z: f32| -> usize {
+                for (idx, n) in nodes.iter_mut().enumerate() {
+                    let cx = n.0 / n.2 as f32;
+                    let cz = n.1 / n.2 as f32;
+                    if ((x - cx).powi(2) + (z - cz).powi(2)).sqrt() <= 0.25 {
+                        n.0 += x;
+                        n.1 += z;
+                        n.2 += 1;
+                        return idx;
+                    }
+                }
+                nodes.push((x, z, 1));
+                nodes.len() - 1
+            };
+
+            let mut raw_edges: Vec<(usize, usize)> = Vec::with_capacity(segs.len());
+            for s in &segs {
+                let a = get_node(s.x1, s.z1);
+                let b = get_node(s.x2, s.z2);
+                if a != b {
+                    raw_edges.push((a, b));
+                }
+            }
+
+            let n_nodes = nodes.len();
+            if n_nodes >= 3 {
+                let pts: Vec<(f32, f32)> = nodes
+                    .iter()
+                    .map(|&(sx, sz, c)| (sx / c as f32, sz / c as f32))
+                    .collect();
+
+                let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+                for (a, b) in raw_edges {
+                    if !adj[a].contains(&b) {
+                        adj[a].push(b);
+                    }
+                    if !adj[b].contains(&a) {
+                        adj[b].push(a);
+                    }
+                }
+
+                // Buscar el ciclo simple de mayor área (hasta 16 nodos)
+                let poly_area = |cycle: &[usize]| -> f32 {
+                    let mut sum = 0.0f32;
+                    for i in 0..cycle.len() {
+                        let a = pts[cycle[i]];
+                        let b = pts[cycle[(i + 1) % cycle.len()]];
+                        sum += a.0 * b.1 - b.0 * a.1;
+                    }
+                    sum * 0.5
+                };
+
+                let mut best_cycle: Vec<usize> = Vec::new();
+                let mut best_abs_area = 0.0f32;
+                let mut visited = vec![false; n_nodes];
+                let mut stack: Vec<usize> = Vec::with_capacity(16);
+
+                #[allow(clippy::too_many_arguments)]
+                fn dfs_cycle(
+                    start: usize,
+                    curr: usize,
+                    adj: &[Vec<usize>],
+                    visited: &mut [bool],
+                    stack: &mut Vec<usize>,
+                    best_cycle: &mut Vec<usize>,
+                    best_abs_area: &mut f32,
+                    budget: &mut usize,
+                    pts: &[(f32, f32)],
+                ) {
+                    if *budget == 0 || stack.len() > 16 {
+                        return;
+                    }
+                    *budget -= 1;
+                    for &nxt in &adj[curr] {
+                        if nxt == start && stack.len() >= 3 {
+                            let mut sum = 0.0f32;
+                            for i in 0..stack.len() {
+                                let a = pts[stack[i]];
+                                let b = pts[stack[(i + 1) % stack.len()]];
+                                sum += a.0 * b.1 - b.0 * a.1;
+                            }
+                            let abs_area = (sum * 0.5).abs();
+                            if abs_area > *best_abs_area {
+                                *best_abs_area = abs_area;
+                                *best_cycle = stack.clone();
+                            }
+                        } else if nxt > start && !visited[nxt] && adj[nxt].len() >= 2 {
+                            visited[nxt] = true;
+                            stack.push(nxt);
+                            dfs_cycle(
+                                start,
+                                nxt,
+                                adj,
+                                visited,
+                                stack,
+                                best_cycle,
+                                best_abs_area,
+                                budget,
+                                pts,
+                            );
+                            stack.pop();
+                            visited[nxt] = false;
+                        }
+                    }
+                }
+
+                let mut budget = 2500usize;
+                for start in 0..n_nodes {
+                    if adj[start].len() < 2 {
+                        continue;
+                    }
+                    visited[start] = true;
+                    stack.clear();
+                    stack.push(start);
+                    dfs_cycle(
+                        start,
+                        start,
+                        &adj,
+                        &mut visited,
+                        &mut stack,
+                        &mut best_cycle,
+                        &mut best_abs_area,
+                        &mut budget,
+                        &pts,
+                    );
+                    visited[start] = false;
+                    if budget == 0 {
+                        break;
+                    }
+                }
+
+                if best_cycle.len() >= 3 && best_abs_area >= 1.0 {
+                    // Orientación consistente CCW
+                    let mut poly: Vec<(f32, f32)> = best_cycle.iter().map(|&i| pts[i]).collect();
+                    if poly_area(&best_cycle) < 0.0 {
+                        poly.reverse();
+                    }
+                    // Eliminar vértices casi colineales (< 4°)
+                    let mut clean: Vec<(f32, f32)> = Vec::with_capacity(poly.len());
+                    let pn = poly.len();
+                    for i in 0..pn {
+                        let prev = poly[(i + pn - 1) % pn];
+                        let curr = poly[i];
+                        let next = poly[(i + 1) % pn];
+                        let d1x = curr.0 - prev.0;
+                        let d1z = curr.1 - prev.1;
+                        let d2x = next.0 - curr.0;
+                        let d2z = next.1 - curr.1;
+                        let l1 = (d1x * d1x + d1z * d1z).sqrt();
+                        let l2 = (d2x * d2x + d2z * d2z).sqrt();
+                        if l1 < 0.05 || l2 < 0.05 {
+                            continue;
+                        }
+                        let cos_a = ((d1x * d2x + d1z * d2z) / (l1 * l2)).clamp(-1.0, 1.0);
+                        if cos_a < 0.9975 {
+                            clean.push(curr);
+                        }
+                    }
+                    if clean.len() >= 3 {
+                        return clean
+                            .into_iter()
+                            .map(|(x, z)| ((x * 1000.0).round() as i32, (z * 1000.0).round() as i32))
+                            .collect();
+                    }
+                }
+            }
+        }
+
+        self.extract_high_slice_walls(floor_y_opt, ceiling_y_opt)
+    }
+
+    /// Detecta automáticamente puertas y ventanas en cada muro del polígono analizando
+    /// bandas verticales de vóxeles confirmados (bajo / medio / dintel).
+    pub fn detect_wall_openings(
+        &self,
+        polygon_mm: &[(i32, i32)],
+        floor_y: f32,
+        ceil_y: f32,
+    ) -> Vec<DetectedOpening> {
+        let mut openings = Vec::new();
+        if polygon_mm.len() < 3 || self.voxels.is_empty() {
+            return openings;
+        }
+        let wall_h_m = (ceil_y - floor_y).max(2.0);
+        let door_h_mm = ((wall_h_m * 1000.0) - 300.0).round().clamp(1900.0, 2200.0) as i32;
+        const BIN_M: f32 = 0.10;
+
+        for wall_idx in 0..polygon_mm.len() {
+            let a = polygon_mm[wall_idx];
+            let b = polygon_mm[(wall_idx + 1) % polygon_mm.len()];
+            let ax = a.0 as f32 * 0.001;
+            let az = a.1 as f32 * 0.001;
+            let bx = b.0 as f32 * 0.001;
+            let bz = b.1 as f32 * 0.001;
+            let dx = bx - ax;
+            let dz = bz - az;
+            let len_m = (dx * dx + dz * dz).sqrt();
+            if len_m < 1.2 {
+                continue;
+            }
+            let tx = dx / len_m;
+            let tz = dz / len_m;
+            let nx = -tz;
+            let nz = tx;
+
+            let nbins = ((len_m / BIN_M).ceil() as usize).max(1);
+            let mut low = vec![0u16; nbins];
+            let mut mid = vec![0u16; nbins];
+            let mut lintel = vec![0u16; nbins];
+
+            for c in self.voxels.values() {
+                if c.count < 2 {
+                    continue;
+                }
+                let rx = c.mean_x - ax;
+                let rz = c.mean_z - az;
+                let d = rx * nx + rz * nz;
+                if d.abs() > 0.28 {
+                    continue;
+                }
+                let s = rx * tx + rz * tz;
+                if s < 0.0 || s > len_m {
+                    continue;
+                }
+                let bi = ((s / BIN_M).floor() as usize).min(nbins - 1);
+                let h = c.mean_y - floor_y;
+                if (0.25..=0.90).contains(&h) {
+                    low[bi] = low[bi].saturating_add(1);
+                } else if (0.95..=1.85).contains(&h) {
+                    mid[bi] = mid[bi].saturating_add(1);
+                } else if h >= 1.95 && h <= (wall_h_m - 0.05).max(2.05) {
+                    lintel[bi] = lintel[bi].saturating_add(1);
+                }
+            }
+
+            let is_solid_wall_bin = |i: usize| -> bool { mid[i] > 0 || (low[i] > 0 && lintel[i] > 0) };
+
+            let mut i = 0usize;
+            while i < nbins {
+                if low[i] == 0 && mid[i] == 0 {
+                    let start = i;
+                    while i < nbins && low[i] == 0 && mid[i] == 0 {
+                        i += 1;
+                    }
+                    let end = i;
+                    let width_m = (end - start) as f32 * BIN_M;
+                    let has_lintel = (start..end).any(|k| lintel[k] > 0);
+                    let left_solid = (start.saturating_sub(3)..start).any(is_solid_wall_bin);
+                    let right_solid = (end..(end + 3).min(nbins)).any(is_solid_wall_bin);
+                    if (0.65..=1.60).contains(&width_m) && left_solid && right_solid && has_lintel {
+                        openings.push(DetectedOpening {
+                            wall_index: wall_idx,
+                            kind: "door",
+                            offset_mm: ((start as f32 * BIN_M) * 1000.0).round() as i32,
+                            width_mm: (width_m * 1000.0).round() as i32,
+                            height_mm: door_h_mm,
+                            sill_height_mm: 0,
+                        });
+                    }
+                } else if mid[i] == 0 && low[i] > 0 {
+                    let start = i;
+                    while i < nbins && mid[i] == 0 && low[i] > 0 {
+                        i += 1;
+                    }
+                    let end = i;
+                    let width_m = (end - start) as f32 * BIN_M;
+                    let left_solid = (start.saturating_sub(3)..start).any(|k| mid[k] > 0);
+                    let right_solid = (end..(end + 3).min(nbins)).any(|k| mid[k] > 0);
+                    if (0.55..=2.80).contains(&width_m) && left_solid && right_solid {
+                        openings.push(DetectedOpening {
+                            wall_index: wall_idx,
+                            kind: "window",
+                            offset_mm: ((start as f32 * BIN_M) * 1000.0).round() as i32,
+                            width_mm: (width_m * 1000.0).round() as i32,
+                            height_mm: 1200,
+                            sill_height_mm: 900,
+                        });
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        openings
+    }
+
+    /// Exporta muros 3D VR + puertas/ventanas detectadas en un array plano
+    /// (7 floats por quad: `[x1, z1, x2, z2, y_bot, y_top, kind]`).
+    pub fn export_live_vr_quads(
+        &self,
+        floor_y_opt: Option<f32>,
+        ceiling_y_opt: Option<f32>,
+    ) -> Vec<f32> {
+        let floor_y = floor_y_opt.unwrap_or_else(|| {
+            if self.has_bounds && self.min_y.is_finite() {
+                self.min_y
+            } else {
+                0.0
+            }
+        });
+        let ceil_y = ceiling_y_opt
+            .unwrap_or(floor_y + 2.4)
+            .max(floor_y + 1.8);
+
+        let walls = self.extract_live_wall_segments(Some(floor_y), Some(ceil_y));
+        let poly = self.extract_closed_perimeter_mm(Some(floor_y), Some(ceil_y));
+        let openings = self.detect_wall_openings(&poly, floor_y, ceil_y);
+
+        let mut out = Vec::with_capacity((walls.len() + openings.len()) * 7);
+        for w in walls {
+            out.push(w.x1);
+            out.push(w.z1);
+            out.push(w.x2);
+            out.push(w.z2);
+            out.push(w.y_bottom);
+            out.push(w.y_top);
+            out.push(w.kind as f32);
+        }
+
+        for op in openings {
+            if op.wall_index >= poly.len() {
+                continue;
+            }
+            let a = poly[op.wall_index];
+            let b = poly[(op.wall_index + 1) % poly.len()];
+            let ax = a.0 as f32 * 0.001;
+            let az = a.1 as f32 * 0.001;
+            let bx = b.0 as f32 * 0.001;
+            let bz = b.1 as f32 * 0.001;
+            let len_m = ((bx - ax).powi(2) + (bz - az).powi(2)).sqrt();
+            if len_m < 0.1 {
+                continue;
+            }
+            let tx = (bx - ax) / len_m;
+            let tz = (bz - az) / len_m;
+            let nx = -tz * 0.02;
+            let nz = tx * 0.02;
+            let s0 = op.offset_mm as f32 * 0.001;
+            let s1 = (op.offset_mm + op.width_mm) as f32 * 0.001;
+            let y0 = floor_y + op.sill_height_mm as f32 * 0.001;
+            let y1 = y0 + op.height_mm as f32 * 0.001;
+            let kind = if op.kind == "door" { 1.0 } else { 2.0 };
+
+            out.push(ax + tx * s0 + nx);
+            out.push(az + tz * s0 + nz);
+            out.push(ax + tx * s1 + nx);
+            out.push(az + tz * s1 + nz);
+            out.push(y0);
+            out.push(y1);
+            out.push(kind);
+        }
+        out
     }
 }
 
@@ -1202,6 +2064,91 @@ pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeRaycastVox
 }
 
 #[no_mangle]
+pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeIngestVerticalPlanes(
+    env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    planes_arr: JFloatArray,
+) -> jint {
+    if handle <= 0 {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let eng_arc = match get_engine(handle) {
+            Some(e) => e,
+            None => return 0,
+        };
+        let len = match env.get_array_length(&planes_arr) {
+            Ok(l) if l > 0 => l as usize,
+            _ => {
+                if let Ok(mut eng) = eng_arc.lock() {
+                    eng.ingest_vertical_planes(&[]);
+                }
+                return 0;
+            }
+        };
+        let capped = len.min(64 * 8);
+        let mut buf = vec![0.0f32; capped];
+        if env.get_float_array_region(&planes_arr, 0, &mut buf).is_err() {
+            return 0;
+        }
+        let mut engine = match eng_arc.lock() {
+            Ok(g) => g,
+            Err(_) => return 0,
+        };
+        engine.ingest_vertical_planes(&buf) as jint
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeGetLiveWalls(
+    env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    has_floor_y: jboolean,
+    floor_y: jfloat,
+    ceiling_height_mm: jint,
+) -> jfloatArray {
+    if handle <= 0 {
+        return std::ptr::null_mut();
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let eng_arc = match get_engine(handle) {
+            Some(e) => e,
+            None => return std::ptr::null_mut(),
+        };
+        let packed = {
+            let engine = match eng_arc.lock() {
+                Ok(g) => g,
+                Err(_) => return std::ptr::null_mut(),
+            };
+            let floor_opt = if has_floor_y == JNI_TRUE && floor_y.is_finite() {
+                Some(floor_y)
+            } else {
+                None
+            };
+            let ceil_opt = floor_opt.map(|fy| fy + (ceiling_height_mm.max(1800) as f32) * 0.001);
+            engine.export_live_vr_quads(floor_opt, ceil_opt)
+        };
+        if packed.is_empty() {
+            return std::ptr::null_mut();
+        }
+        match env.new_float_array(packed.len() as i32) {
+            Ok(arr) => {
+                if env.set_float_array_region(&arr, 0, &packed).is_ok() {
+                    arr.into_raw()
+                } else {
+                    std::ptr::null_mut()
+                }
+            }
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeFinalizeJson(
     mut env: JNIEnv,
     _cls: JClass,
@@ -1226,7 +2173,7 @@ pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeFinalizeJs
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let (voxel_count, est_ceiling_mm, corners, mesh_written, truncated) = {
+        let (voxel_count, est_ceiling_mm, corners, openings, live_wall_count, mesh_written, truncated) = {
             let engine = match eng_arc.lock() {
                 Ok(g) => g,
                 Err(_) => return std::ptr::null_mut(),
@@ -1240,31 +2187,58 @@ pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeFinalizeJs
 
             let count = engine.confirmed_voxel_count();
             let est_ceil = engine.estimated_ceiling_mm(floor_opt);
-            let wall_corners = engine.extract_high_slice_walls(floor_opt, ceil_y_opt);
+            let live_walls = engine.extract_live_wall_segments(floor_opt, ceil_y_opt);
+            let wall_corners = engine.extract_closed_perimeter_mm(floor_opt, ceil_y_opt);
+            let fy = floor_opt.unwrap_or(if engine.has_bounds && engine.min_y.is_finite() {
+                engine.min_y
+            } else {
+                0.0
+            });
+            let cy = ceil_y_opt.unwrap_or(fy + (est_ceil as f32) * 0.001);
+            let detected_ops = engine.detect_wall_openings(&wall_corners, fy, cy);
 
             let mut written = false;
             let mut trunc = false;
-            if !path_str.is_empty() && count >= 20 {
+            if !path_str.is_empty() && (count >= 20 || !live_walls.is_empty()) {
                 let (obj, is_trunc) = engine.export_culled_voxel_mesh_obj(OBJ_MAX_FACES, floor_opt);
                 trunc = is_trunc;
                 if !obj.is_empty() && std::fs::write(&path_str, obj.as_bytes()).is_ok() {
                     written = true;
                 }
             }
-            (count, est_ceil, wall_corners, written, trunc)
+            (
+                count,
+                est_ceil,
+                wall_corners,
+                detected_ops,
+                live_walls.len(),
+                written,
+                trunc,
+            )
         };
 
-        let mut json = String::with_capacity(280 + corners.len() * 24);
+        let mut json = String::with_capacity(320 + corners.len() * 24 + openings.len() * 88);
         let _ = write!(
             json,
-            "{{\"voxelCount\":{},\"meshWritten\":{},\"meshTruncated\":{},\"estimatedCeilingMm\":{},\"voxelWallCornersMm\":[",
-            voxel_count, mesh_written, truncated, est_ceiling_mm
+            "{{\"voxelCount\":{},\"liveWallCount\":{},\"meshWritten\":{},\"meshTruncated\":{},\"estimatedCeilingMm\":{},\"voxelWallCornersMm\":[",
+            voxel_count, live_wall_count, mesh_written, truncated, est_ceiling_mm
         );
         for (i, (x, y)) in corners.iter().enumerate() {
             if i > 0 {
                 json.push(',');
             }
             let _ = write!(json, "{{\"x\":{},\"y\":{}}}", x, y);
+        }
+        json.push_str("],\"detectedOpenings\":[");
+        for (i, op) in openings.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            let _ = write!(
+                json,
+                "{{\"wallIndex\":{},\"kind\":\"{}\",\"offsetMm\":{},\"widthMm\":{},\"heightMm\":{},\"sillHeightMm\":{}}}",
+                op.wall_index, op.kind, op.offset_mm, op.width_mm, op.height_mm, op.sill_height_mm
+            );
         }
         json.push_str("]}");
 
@@ -1603,5 +2577,72 @@ mod tests {
         assert!(eng
             .raycast_confirmed_voxel(0.0, 1.5, 0.0, 1.0, 0.0, 0.0, 0.30, 12.0)
             .is_none());
+    }
+
+    #[test]
+    fn vr_auto_walls_fuses_arcore_planes_and_detects_l_shape() {
+        let mut eng = VoxelFusionEngine::new();
+        // Habitación en forma de L definida con planos verticales ARCore (8 floats por plano)
+        // Vértices: (0,0) -> (5,0) -> (5,2) -> (2,2) -> (2,4) -> (0,4) -> (0,0)
+        let planes: [f32; 48] = [
+            0.0, 0.0, 5.0, 0.0, 0.0, 2.4, 0.0, 1.0,
+            5.0, 0.0, 5.0, 2.0, 0.0, 2.4, -1.0, 0.0,
+            5.0, 2.0, 2.0, 2.0, 0.0, 2.4, 0.0, -1.0,
+            2.0, 2.0, 2.0, 4.0, 0.0, 2.4, -1.0, 0.0,
+            2.0, 4.0, 0.0, 4.0, 0.0, 2.4, 0.0, -1.0,
+            0.0, 4.0, 0.0, 0.0, 0.0, 2.4, 1.0, 0.0,
+        ];
+        assert_eq!(eng.ingest_vertical_planes(&planes), 6);
+
+        let walls = eng.extract_live_wall_segments(Some(0.0), Some(2.4));
+        assert!(walls.len() >= 6, "walls={}", walls.len());
+
+        let poly = eng.extract_closed_perimeter_mm(Some(0.0), Some(2.4));
+        assert_eq!(poly.len(), 6, "poly={poly:?}");
+    }
+
+    #[test]
+    fn vr_auto_detects_door_and_window_openings_in_scanned_wall() {
+        let mut eng = VoxelFusionEngine::new();
+        let insert_vox = |e: &mut VoxelFusionEngine, x: f32, y: f32, z: f32| {
+            let key = VoxelFusionEngine::world_to_voxel(x, y, z);
+            e.voxels.insert(
+                key,
+                VoxelCell {
+                    mean_x: x,
+                    mean_y: y,
+                    mean_z: z,
+                    count: 3,
+                    last_frame: 5,
+                },
+            );
+            if y < e.min_y { e.min_y = y; }
+            if y > e.max_y { e.max_y = y; }
+            e.has_bounds = true;
+        };
+
+        // Muro norte de 6.0 m (z=0.0), alto 2.4 m:
+        // - Puerta entre x=1.0..1.9 m (hueco en y=0..1.9, dintel en y=2.0..2.3)
+        // - Ventana entre x=3.5..4.7 m (antepecho sólido en y=0.3..0.8, hueco en y=1.0..1.8)
+        for xi in 0..=60 {
+            let x = xi as f32 * 0.10;
+            let in_door = (1.05..=1.85).contains(&x);
+            let in_win = (3.55..=4.65).contains(&x);
+            for yi in 3..=23 {
+                let y = yi as f32 * 0.10;
+                if in_door && y < 1.95 {
+                    continue;
+                }
+                if in_win && (0.95..=1.85).contains(&y) {
+                    continue;
+                }
+                insert_vox(&mut eng, x, y, 0.0);
+            }
+        }
+
+        let poly = vec![(0, 0), (6000, 0), (6000, 4000), (0, 4000)];
+        let ops = eng.detect_wall_openings(&poly, 0.0, 2.4);
+        assert!(ops.iter().any(|o| o.kind == "door" && o.wall_index == 0), "ops={ops:?}");
+        assert!(ops.iter().any(|o| o.kind == "window" && o.wall_index == 0), "ops={ops:?}");
     }
 }
