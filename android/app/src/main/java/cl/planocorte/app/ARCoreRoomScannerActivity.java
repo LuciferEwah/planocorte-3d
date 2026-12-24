@@ -51,7 +51,7 @@ import org.json.JSONObject;
 
 /**
  * Escáner nativo de habitaciones con Google ARCore + motor 3D Rust (ARM64/ARMv7):
- * - 6DoF SLAM + ARCore Raw Depth 16-bit fusionado en vóxeles de 6 cm en vivo
+ * - 6DoF SLAM + ARCore Raw Depth 16-bit fusionado en vóxeles de 10 cm en vivo (200+ m²)
  * - Detección de planos verticales (paredes) y piso
  * - Extracción automática de paredes desde rebanada alta (sobre muebles) + exportación .OBJ
  */
@@ -408,7 +408,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 return;
             }
 
-            camera.getProjectionMatrix(projMatrix, 0, 0.1f, 50.0f);
+            camera.getProjectionMatrix(projMatrix, 0, 0.1f, 80.0f);
             camera.getViewMatrix(viewMatrix, 0);
             Matrix.multiplyMM(viewProjMatrix, 0, projMatrix, 0, viewMatrix, 0);
 
@@ -475,7 +475,10 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                         );
 
                         if (showVoxelMesh && confirmedVoxels > 0) {
-                            voxelRenderer.updatePoints(voxelEngine.getPreviewPoints(16000));
+                            Pose camPose = camera.getPose();
+                            voxelRenderer.updatePoints(
+                                voxelEngine.getPreviewPoints(28000, camPose.tx(), camPose.tz())
+                            );
                         }
                     }
                 } catch (NotYetAvailableException ignored) {

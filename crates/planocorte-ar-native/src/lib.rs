@@ -1,10 +1,10 @@
 //! Motor nativo Rust (ARM64 / ARMv7) de fusión 3D para Google ARCore Raw Depth 16-bit.
 //! Hardened tras auditoría Kimi 3.1 Pro:
 //! - Registry seguro de handles generacionales en Mutex (cero UAF / double-free / aliasing UB).
+//! - Welford online mean (20 bytes/vóxel) para escalar cómodamente a 200–400 m² en RAM móvil.
 //! - FastFxHasher (0 dependencias, 3-5× más rápido que SipHash en ARM64) + single-lookup entry().
-//! - Acumulación f64/u64 para centroides sin pérdida de precisión ni saturación.
 //! - Rebanada alta escalonada (nunca mezcla piso/muebles salvo ausencia total de puntos altos).
-//! - Refinamiento sub-grado del ángulo Manhattan + exportación OBJ determinista apoyada en y = 0.
+//! - Refinamiento sub-grado del ángulo Manhattan + exportación OBJ adaptativa 1×/2×/3× en y = 0.
 
 use jni::objects::{JByteBuffer, JClass, JFloatArray, JString};
 use jni::sys::{jboolean, jfloat, jfloatArray, jint, jlong, jstring, JNI_TRUE};
@@ -16,15 +16,16 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub const VOXEL_SIZE_M: f32 = 0.08;
-pub const MAX_VOXELS: usize = 220_000;
-const PRUNE_TRIGGER_VOXELS: usize = 160_000;
+pub const VOXEL_SIZE_M: f32 = 0.10;
+pub const MAX_VOXELS: usize = 500_000;
+const PRUNE_TRIGGER_VOXELS: usize = 350_000;
 const MIN_DEPTH_MM: u16 = 250;
 const MAX_DEPTH_MM: u16 = 7_500;
 const MIN_CONFIDENCE: u8 = 95;
 const DEFAULT_SAMPLE_STEP: usize = 2;
-const OBJ_MAX_FACES: usize = 18_000;
-const OBJ_MACRO_THRESHOLD: usize = 4_500;
+const OBJ_MAX_FACES: usize = 28_000;
+const OBJ_MACRO_2X_THRESHOLD: usize = 5_000;
+const OBJ_MACRO_3X_THRESHOLD: usize = 25_000;
 
 /// Hasher no-criptográfico rápido (estilo FxHash) sin dependencias externas para ARM64.
 #[derive(Default)]
@@ -58,22 +59,29 @@ type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 #[derive(Clone, Copy, Debug)]
 struct VoxelCell {
-    sum_x: f64,
-    sum_y: f64,
-    sum_z: f64,
-    count: u64,
+    mean_x: f32,
+    mean_y: f32,
+    mean_z: f32,
+    count: u32,
     last_frame: u32,
 }
 
 impl VoxelCell {
     #[inline]
     fn centroid(self) -> (f32, f32, f32) {
-        let inv = 1.0 / (self.count.max(1) as f64);
-        (
-            (self.sum_x * inv) as f32,
-            (self.sum_y * inv) as f32,
-            (self.sum_z * inv) as f32,
-        )
+        (self.mean_x, self.mean_y, self.mean_z)
+    }
+
+    #[inline]
+    fn push(&mut self, x: f32, y: f32, z: f32, frame: u32) {
+        if self.count < u32::MAX {
+            self.count += 1;
+            let inv = 1.0 / (self.count as f32);
+            self.mean_x += (x - self.mean_x) * inv;
+            self.mean_y += (y - self.mean_y) * inv;
+            self.mean_z += (z - self.mean_z) * inv;
+        }
+        self.last_frame = frame;
     }
 }
 
@@ -256,23 +264,16 @@ impl VoxelFusionEngine {
                 let len_before = self.voxels.len();
                 match self.voxels.entry(key) {
                     std::collections::hash_map::Entry::Occupied(mut e) => {
-                        let cell = e.get_mut();
-                        if cell.count < u64::MAX {
-                            cell.sum_x += wx as f64;
-                            cell.sum_y += wy as f64;
-                            cell.sum_z += wz as f64;
-                            cell.count += 1;
-                        }
-                        cell.last_frame = current_frame;
+                        e.get_mut().push(wx, wy, wz, current_frame);
                     }
                     std::collections::hash_map::Entry::Vacant(e) => {
                         if len_before >= MAX_VOXELS {
                             continue;
                         }
                         e.insert(VoxelCell {
-                            sum_x: wx as f64,
-                            sum_y: wy as f64,
-                            sum_z: wz as f64,
+                            mean_x: wx,
+                            mean_y: wy,
+                            mean_z: wz,
                             count: 1,
                             last_frame: current_frame,
                         });
@@ -319,39 +320,108 @@ impl VoxelFusionEngine {
         span_mm.clamp(1900, 4800)
     }
 
-    /// Exporta hasta `max_points` vóxeles distribuidos por TODA la habitación (sin truncar
-    /// la mitad nueva): incluye vóxeles confirmados (`count >= 2`) y frontera recién escaneada
-    /// (`last_frame` <= 4 cuadros) usando división techo `div_ceil`.
+    /// Exporta hasta `max_points` vóxeles distribuidos por toda la planta (200+ m²).
     pub fn export_preview_points(&self, max_points: usize) -> Vec<f32> {
+        self.export_preview_points_near(max_points, 0.0, 0.0)
+    }
+
+    /// Exporta hasta `max_points` vóxeles priorizando hasta el 50% para el entorno cercano
+    /// (`<= 7.5 m` de la cámara) + frontera recién escaneada (`<= 4` cuadros), y reparte el
+    /// resto con `div_ceil` en todo el espacio recorrido para caminar 200–400 m² sin cortes.
+    pub fn export_preview_points_near(
+        &self,
+        max_points: usize,
+        cam_x: f32,
+        cam_z: f32,
+    ) -> Vec<f32> {
         if max_points == 0 {
             return Vec::new();
         }
+        const NEAR_RADIUS_SQ: f32 = 7.5 * 7.5;
         let now_frame = self.frame_counter;
+        let valid_cam = cam_x.is_finite() && cam_z.is_finite();
         let is_visible = |c: &VoxelCell| -> bool {
             c.count >= 2 || now_frame.saturating_sub(c.last_frame) <= 4
         };
-        let total = self.voxels.values().filter(|c| is_visible(c)).count();
+        let is_near_or_fresh = |c: &VoxelCell| -> bool {
+            if now_frame.saturating_sub(c.last_frame) <= 4 {
+                return true;
+            }
+            if !valid_cam {
+                return false;
+            }
+            let dx = c.mean_x - cam_x;
+            let dz = c.mean_z - cam_z;
+            dx * dx + dz * dz <= NEAR_RADIUS_SQ
+        };
+
+        let mut near_total = 0usize;
+        let mut far_total = 0usize;
+        for cell in self.voxels.values() {
+            if !is_visible(cell) {
+                continue;
+            }
+            if is_near_or_fresh(cell) {
+                near_total += 1;
+            } else {
+                far_total += 1;
+            }
+        }
+
+        let total = near_total + far_total;
         if total == 0 {
             return Vec::new();
         }
-        let stride = total.div_ceil(max_points).max(1);
+
+        let near_budget = if far_total == 0 {
+            max_points
+        } else {
+            (max_points / 2).max(max_points.saturating_sub(far_total))
+        };
+        let near_planned = near_total.min(near_budget);
+        let far_budget = max_points.saturating_sub(near_planned);
+
+        let near_stride = if near_total == 0 {
+            1
+        } else {
+            near_total.div_ceil(near_budget.max(1)).max(1)
+        };
+        let far_stride = if far_total == 0 {
+            1
+        } else {
+            far_total.div_ceil(far_budget.max(1)).max(1)
+        };
+
         let mut out = Vec::with_capacity(total.min(max_points) * 3);
-        let mut idx = 0usize;
+        let mut near_idx = 0usize;
+        let mut far_idx = 0usize;
+        let mut near_written = 0usize;
+        let mut far_written = 0usize;
 
         for cell in self.voxels.values() {
             if !is_visible(cell) {
                 continue;
             }
-            if idx % stride == 0 {
-                let (cx, cy, cz) = cell.centroid();
-                out.push(cx);
-                out.push(cy);
-                out.push(cz);
-                if out.len() >= max_points * 3 {
-                    break;
+            if is_near_or_fresh(cell) {
+                if near_written < near_budget && near_idx % near_stride == 0 {
+                    out.push(cell.mean_x);
+                    out.push(cell.mean_y);
+                    out.push(cell.mean_z);
+                    near_written += 1;
                 }
+                near_idx += 1;
+            } else {
+                if far_written < far_budget && far_idx % far_stride == 0 {
+                    out.push(cell.mean_x);
+                    out.push(cell.mean_y);
+                    out.push(cell.mean_z);
+                    far_written += 1;
+                }
+                far_idx += 1;
             }
-            idx += 1;
+            if near_written + far_written >= max_points {
+                break;
+            }
         }
         out
     }
@@ -420,7 +490,7 @@ impl VoxelFusionEngine {
             let dx = px - cx;
             let dz = pz - cz;
             let r = (dx * dx + dz * dz).sqrt();
-            if !(0.35..=8.5).contains(&r) {
+            if !(0.35..=25.0).contains(&r) {
                 continue;
             }
             let mut ang = dz.atan2(dx).to_degrees();
@@ -648,14 +718,28 @@ impl VoxelFusionEngine {
             return (String::new(), false);
         }
 
-        // Si la pieza es muy grande, agrupar a macro-vóxeles 2x (16 cm) para exportar
-        // piso + 4 muros + cielo completos sin truncar el piso primero.
-        let use_macro = confirmed_keys.len() > OBJ_MACRO_THRESHOLD;
-        let mesh_voxel_size = if use_macro { VOXEL_SIZE_M * 2.0 } else { VOXEL_SIZE_M };
-        let solid_set: FastMap<(i32, i32, i32), ()> = if use_macro {
-            let mut m = FastMap::with_capacity_and_hasher(confirmed_keys.len() / 2, BuildHasherDefault::default());
+        // Agrupamiento adaptativo multi-nivel (1x=10cm, 2x=20cm, 3x=30cm) para exportar
+        // espacios grandes de 200+ m² completos sin truncar el piso ni las paredes lejanas.
+        let macro_factor: i32 = if confirmed_keys.len() > OBJ_MACRO_3X_THRESHOLD {
+            3
+        } else if confirmed_keys.len() > OBJ_MACRO_2X_THRESHOLD {
+            2
+        } else {
+            1
+        };
+        let mesh_voxel_size = VOXEL_SIZE_M * macro_factor as f32;
+        let solid_set: FastMap<(i32, i32, i32), ()> = if macro_factor > 1 {
+            let cap = (confirmed_keys.len() / (macro_factor as usize)).max(64);
+            let mut m = FastMap::with_capacity_and_hasher(cap, BuildHasherDefault::default());
             for &(x, y, z) in &confirmed_keys {
-                m.insert((x.div_euclid(2), y.div_euclid(2), z.div_euclid(2)), ());
+                m.insert(
+                    (
+                        x.div_euclid(macro_factor),
+                        y.div_euclid(macro_factor),
+                        z.div_euclid(macro_factor),
+                    ),
+                    (),
+                );
             }
             confirmed_keys = m.keys().copied().collect();
             m
@@ -906,6 +990,8 @@ pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeGetPreview
     _cls: JClass,
     handle: jlong,
     max_points: jint,
+    cam_x: jfloat,
+    cam_z: jfloat,
 ) -> jfloatArray {
     if handle <= 0 || max_points <= 0 {
         return std::ptr::null_mut();
@@ -921,7 +1007,7 @@ pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeGetPreview
                 Ok(g) => g,
                 Err(_) => return std::ptr::null_mut(),
             };
-            engine.export_preview_points(max_points as usize)
+            engine.export_preview_points_near(max_points as usize, cam_x, cam_z)
         };
         match env.new_float_array(pts.len() as i32) {
             Ok(arr) => {
@@ -1096,16 +1182,13 @@ mod tests {
         let add_pt = |e: &mut VoxelFusionEngine, x: f32, y: f32, z: f32| {
             let key = VoxelFusionEngine::world_to_voxel(x, y, z);
             let cell = e.voxels.entry(key).or_insert(VoxelCell {
-                sum_x: 0.0,
-                sum_y: 0.0,
-                sum_z: 0.0,
+                mean_x: 0.0,
+                mean_y: 0.0,
+                mean_z: 0.0,
                 count: 0,
                 last_frame: 0,
             });
-            cell.sum_x += x as f64;
-            cell.sum_y += y as f64;
-            cell.sum_z += z as f64;
-            cell.count += 1;
+            cell.push(x, y, z, 0);
             if y < e.min_y { e.min_y = y; }
             if y > e.max_y { e.max_y = y; }
             e.has_bounds = true;
@@ -1167,9 +1250,9 @@ mod tests {
             eng.voxels.insert(
                 (i, 0, 0),
                 VoxelCell {
-                    sum_x: i as f64 * VOXEL_SIZE_M as f64,
-                    sum_y: 0.0,
-                    sum_z: 0.0,
+                    mean_x: i as f32 * VOXEL_SIZE_M,
+                    mean_y: 0.0,
+                    mean_z: 0.0,
                     count: 1,
                     last_frame: 0,
                 },
@@ -1179,9 +1262,9 @@ mod tests {
         eng.voxels.insert(
             (0, 1, 0),
             VoxelCell {
-                sum_x: 0.0,
-                sum_y: VOXEL_SIZE_M as f64,
-                sum_z: 0.0,
+                mean_x: 0.0,
+                mean_y: VOXEL_SIZE_M,
+                mean_z: 0.0,
                 count: 3,
                 last_frame: 0,
             },
@@ -1195,15 +1278,15 @@ mod tests {
     #[test]
     fn preview_points_use_ceil_stride_across_full_room_and_macro_obj_avoids_truncation() {
         let mut eng = VoxelFusionEngine::new();
-        // Crear 6000 vóxeles confirmados distribuidos de x=0..60 (0..4.8 m) y z=0..100
+        // Crear 6000 vóxeles confirmados distribuidos de x=0..60 (0..6.0 m) y z=0..100
         for z in 0..100 {
             for x in 0..60 {
                 eng.voxels.insert(
                     (x, 0, z),
                     VoxelCell {
-                        sum_x: x as f64 * VOXEL_SIZE_M as f64 * 2.0,
-                        sum_y: 0.0,
-                        sum_z: z as f64 * VOXEL_SIZE_M as f64 * 2.0,
+                        mean_x: x as f32 * VOXEL_SIZE_M,
+                        mean_y: 0.0,
+                        mean_z: z as f32 * VOXEL_SIZE_M,
                         count: 2,
                         last_frame: 10,
                     },
@@ -1218,11 +1301,89 @@ mod tests {
         let min_x = pts.iter().step_by(3).copied().fold(f32::INFINITY, f32::min);
         let max_x = pts.iter().step_by(3).copied().fold(f32::NEG_INFINITY, f32::max);
         assert!(min_x < 0.8);
-        assert!(max_x > 4.2);
+        assert!(max_x > 5.0);
 
-        // Con > 4500 vóxeles confirmados, se activa macro-voxel 2x para exportar la sala completa
+        // Con > 5000 vóxeles confirmados, se activa macro-voxel 2x para exportar la sala completa
         let (obj, _truncated) = eng.export_culled_voxel_mesh_obj(OBJ_MAX_FACES, Some(0.0));
         assert!(obj.contains("v "));
         assert!(obj.contains("f "));
+    }
+
+    #[test]
+    fn supports_200m2_walking_scan_with_near_camera_preview_and_3x_obj() {
+        assert_eq!(std::mem::size_of::<VoxelCell>(), 20);
+        let mut eng = VoxelFusionEngine::new();
+
+        let insert_confirmed = |e: &mut VoxelFusionEngine, x: f32, y: f32, z: f32| {
+            let key = VoxelFusionEngine::world_to_voxel(x, y, z);
+            e.voxels.insert(
+                key,
+                VoxelCell {
+                    mean_x: x,
+                    mean_y: y,
+                    mean_z: z,
+                    count: 2,
+                    last_frame: 1,
+                },
+            );
+            if y < e.min_y { e.min_y = y; }
+            if y > e.max_y { e.max_y = y; }
+            e.has_bounds = true;
+        };
+
+        // Planta de 200 m² (20 m x 10 m) + paredes de 2.4 m de alto
+        for xi in 0..200 {
+            let x = xi as f32 * VOXEL_SIZE_M;
+            for zi in 0..100 {
+                insert_confirmed(&mut eng, x, 0.0, zi as f32 * VOXEL_SIZE_M);
+            }
+            for yi in 1..24 {
+                let y = yi as f32 * VOXEL_SIZE_M;
+                insert_confirmed(&mut eng, x, y, 0.0);
+                insert_confirmed(&mut eng, x, y, 10.0);
+            }
+        }
+        for zi in 0..100 {
+            let z = zi as f32 * VOXEL_SIZE_M;
+            for yi in 1..24 {
+                let y = yi as f32 * VOXEL_SIZE_M;
+                insert_confirmed(&mut eng, 0.0, y, z);
+                insert_confirmed(&mut eng, 20.0, y, z);
+            }
+        }
+        eng.frame_counter = 20;
+        assert!(eng.confirmed_voxel_count() > OBJ_MACRO_3X_THRESHOLD);
+
+        // Recuperar contorno de paredes completo ~20,000 x 10,000 mm
+        let corners = eng.extract_high_slice_walls(Some(0.0), Some(2.4));
+        assert_eq!(corners.len(), 4);
+        let min_x_mm = corners.iter().map(|c| c.0).min().unwrap();
+        let max_x_mm = corners.iter().map(|c| c.0).max().unwrap();
+        let min_y_mm = corners.iter().map(|c| c.1).min().unwrap();
+        let max_y_mm = corners.iter().map(|c| c.1).max().unwrap();
+        assert!((max_x_mm - min_x_mm - 20_000).abs() < 800, "span_x={}", max_x_mm - min_x_mm);
+        assert!((max_y_mm - min_y_mm - 10_000).abs() < 800, "span_y={}", max_y_mm - min_y_mm);
+
+        // Preview centrado en cámara al final del recorrido (x=18, z=5) con presupuesto 28k
+        let pts = eng.export_preview_points_near(28_000, 18.0, 5.0);
+        let pt_count = pts.len() / 3;
+        assert!(pt_count <= 28_000 && pt_count >= 15_000, "pt_count={}", pt_count);
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut near_cnt = 0usize;
+        let mut far_cnt = 0usize;
+        for chunk in pts.chunks_exact(3) {
+            min_x = min_x.min(chunk[0]);
+            max_x = max_x.max(chunk[0]);
+            if chunk[0] >= 12.0 { near_cnt += 1; }
+            if chunk[0] <= 6.0 { far_cnt += 1; }
+        }
+        assert!(min_x < 1.0 && max_x > 19.0, "range={min_x}..{max_x}");
+        assert!(near_cnt > far_cnt, "near_cnt={near_cnt} far_cnt={far_cnt}");
+
+        // OBJ con agrupamiento adaptativo 3x (30 cm) exporta los 200 m² sin truncar
+        let (obj, truncated) = eng.export_culled_voxel_mesh_obj(OBJ_MAX_FACES, Some(0.0));
+        assert!(!truncated, "200 m² OBJ no debe truncarse");
+        assert!(obj.contains("v ") && obj.contains("f "));
     }
 }

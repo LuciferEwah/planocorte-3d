@@ -168,7 +168,7 @@ function buildPolygonFromWallPlanes(planes: ARCoreWallPlaneMm[], snapMm: number)
     if (Math.abs(det) >= 0.25) {
       const ix = (d1 * b.nz - d2 * a.nz) / det;
       const iz = (a.nx * d2 - b.nx * d1) / det;
-      if (Math.hypot(ix - roomCx, iz - roomCz) <= 15000) {
+      if (Math.hypot(ix - roomCx, iz - roomCz) <= 35000) {
         corners.push({ x: ix, y: iz });
         continue;
       }

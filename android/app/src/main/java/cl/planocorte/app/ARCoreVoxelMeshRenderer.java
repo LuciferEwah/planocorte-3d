@@ -44,6 +44,7 @@ public class ARCoreVoxelMeshRenderer {
 
     private final Object bufLock = new Object();
     private FloatBuffer pointBuffer = null;
+    private int pointCapacityFloats = 0;
     private int pointCount = 0;
 
     public void createOnGlThread() {
@@ -67,14 +68,17 @@ public class ARCoreVoxelMeshRenderer {
             return;
         }
         int floats = (xyz.length / 3) * 3;
-        FloatBuffer fb = ByteBuffer.allocateDirect(floats * 4)
-            .order(ByteOrder.nativeOrder())
-            .asFloatBuffer();
-        fb.put(xyz, 0, floats);
-        fb.position(0);
-
         synchronized (bufLock) {
-            pointBuffer = fb;
+            if (pointBuffer == null || floats > pointCapacityFloats) {
+                int newCap = Math.max(floats, 28000 * 3);
+                pointBuffer = ByteBuffer.allocateDirect(newCap * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer();
+                pointCapacityFloats = newCap;
+            }
+            pointBuffer.clear();
+            pointBuffer.put(xyz, 0, floats);
+            pointBuffer.position(0);
             pointCount = floats / 3;
         }
     }
@@ -87,30 +91,26 @@ public class ARCoreVoxelMeshRenderer {
 
     public void draw(float[] viewProjMatrix, float floorYMeters) {
         if (program == 0) return;
-        FloatBuffer fb;
-        int count;
         synchronized (bufLock) {
-            fb = pointBuffer;
-            count = pointCount;
+            if (pointBuffer == null || pointCount == 0) return;
+
+            GLES20.glEnable(GLES20.GL_BLEND);
+            GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+            GLES20.glDisable(GLES20.GL_DEPTH_TEST);
+
+            GLES20.glUseProgram(program);
+            GLES20.glUniformMatrix4fv(viewProjUniform, 1, false, viewProjMatrix, 0);
+            GLES20.glUniform1f(floorYUniform, floorYMeters);
+
+            pointBuffer.position(0);
+            GLES20.glVertexAttribPointer(posAttrib, 3, GLES20.GL_FLOAT, false, 0, pointBuffer);
+            GLES20.glEnableVertexAttribArray(posAttrib);
+
+            GLES20.glDrawArrays(GLES20.GL_POINTS, 0, pointCount);
+
+            GLES20.glDisableVertexAttribArray(posAttrib);
+            GLES20.glDisable(GLES20.GL_BLEND);
         }
-        if (fb == null || count == 0) return;
-
-        GLES20.glEnable(GLES20.GL_BLEND);
-        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
-        GLES20.glDisable(GLES20.GL_DEPTH_TEST);
-
-        GLES20.glUseProgram(program);
-        GLES20.glUniformMatrix4fv(viewProjUniform, 1, false, viewProjMatrix, 0);
-        GLES20.glUniform1f(floorYUniform, floorYMeters);
-
-        fb.position(0);
-        GLES20.glVertexAttribPointer(posAttrib, 3, GLES20.GL_FLOAT, false, 0, fb);
-        GLES20.glEnableVertexAttribArray(posAttrib);
-
-        GLES20.glDrawArrays(GLES20.GL_POINTS, 0, count);
-
-        GLES20.glDisableVertexAttribArray(posAttrib);
-        GLES20.glDisable(GLES20.GL_BLEND);
     }
 
     private static int compile(int type, String code) {

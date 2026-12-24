@@ -52,7 +52,7 @@ interface OrbitCameraState {
 const MIN_PHI = 0.08;
 const MAX_PHI = Math.PI / 2 - 0.03;
 const MIN_RADIUS = 0.6;
-const MAX_RADIUS = 32;
+const MAX_RADIUS = 65;
 const SMOOTH_SPEED = 26;
 
 function isSoftwareWebGL(gl: WebGLRenderingContext | WebGL2RenderingContext): boolean {
@@ -245,7 +245,7 @@ function Viewport3DInner({
 
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
-    const camera = new THREE.PerspectiveCamera(45, width / height, 0.05, 100);
+    const camera = new THREE.PerspectiveCamera(45, width / height, 0.05, 160);
     cameraRef.current = camera;
 
     const isCoarsePointer =
@@ -703,6 +703,9 @@ function Viewport3DInner({
 
     if (gridRef.current) {
       const bounds = getRoomBounds(room);
+      const maxSpanM = Math.max(bounds.widthMm, bounds.depthMm) * MM_TO_M;
+      const gridScale = Math.max(1, maxSpanM / 10);
+      gridRef.current.scale.set(gridScale, 1, gridScale);
       gridRef.current.position.set(bounds.centerX * MM_TO_M, -0.005, bounds.centerY * MM_TO_M);
     }
 

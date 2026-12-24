@@ -4,7 +4,7 @@ import java.nio.ByteBuffer;
 
 /**
  * Puente JNI hacia el motor nativo Rust ARM64/ARMv7 (libplanocorte_ar.so).
- * Fusiona mapas de profundidad ARCore Raw Depth 16-bit en vóxeles 3D de 6 cm,
+ * Fusiona mapas de profundidad ARCore Raw Depth 16-bit en vóxeles 3D de 10 cm (200+ m²),
  * extrae paredes desde una rebanada alta (sobre muebles) y exporta una malla .OBJ.
  */
 public class NativeVoxelEngine implements AutoCloseable {
@@ -42,7 +42,7 @@ public class NativeVoxelEngine implements AutoCloseable {
         float cy,
         float[] camMatrixColMajor
     );
-    private static native float[] nativeGetPreviewPoints(long handle, int maxPoints);
+    private static native float[] nativeGetPreviewPoints(long handle, int maxPoints, float camX, float camZ);
     private static native String nativeFinalizeJson(
         long handle,
         boolean hasFloorY,
@@ -104,9 +104,9 @@ public class NativeVoxelEngine implements AutoCloseable {
         );
     }
 
-    public synchronized float[] getPreviewPoints(int maxPoints) {
+    public synchronized float[] getPreviewPoints(int maxPoints, float camX, float camZ) {
         if (handle == 0L) return new float[0];
-        float[] pts = nativeGetPreviewPoints(handle, maxPoints);
+        float[] pts = nativeGetPreviewPoints(handle, maxPoints, camX, camZ);
         return pts != null ? pts : new float[0];
     }
 

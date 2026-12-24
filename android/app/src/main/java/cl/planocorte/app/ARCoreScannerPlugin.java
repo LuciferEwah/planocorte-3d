@@ -30,7 +30,7 @@ import org.json.JSONException;
     }
 )
 public class ARCoreScannerPlugin extends Plugin {
-    private static final long MAX_OBJ_BYTES = 4L * 1024L * 1024L;
+    private static final long MAX_OBJ_BYTES = 8L * 1024L * 1024L;
 
     @PluginMethod
     public void checkAvailability(PluginCall call) {
