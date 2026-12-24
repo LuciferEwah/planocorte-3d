@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Shaded translucent isometric faces for subtle 3D depth -->
+    <path
+        android:fillColor="#2638BDF8"
+        android:pathData="M54,28 L76.5,41 L54,54 L31.5,41 Z" />
+    <path
+        android:fillColor="#1438BDF8"
+        android:pathData="M31.5,41 L54,54 L54,80 L31.5,67 Z" />
+    <path
+        android:fillColor="#0D38BDF8"
+        android:pathData="M76.5,41 L76.5,67 L54,80 L54,54 Z" />
+
+    <!-- Outer isometric room/cube wireframe -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,28 L76.5,41 L76.5,67 L54,80 L31.5,67 L31.5,41 Z"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.4" />
+
+    <!-- Inner Y edges (lower stem stops cleanly at the amber panel) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M31.5,41 L54,54 L76.5,41 M54,68.8 L54,80"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.8" />
+
+    <!-- Amber architectural dashed cut-line across the top face (explicit segments) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M43.4,47.1 L48.2,44.3 M51.6,42.4 L56.4,39.6 M59.8,37.7 L64.6,34.9"
+        android:strokeColor="#F59E0B"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.4" />
+
+    <!-- Warm amber furniture/cut panel centered inside lower cube -->
+    <path
+        android:fillColor="#40F59E0B"
+        android:pathData="M46.8,55.5 L61.2,55.5 C62.2,55.5 63.0,56.3 63.0,57.3 L63.0,66.7 C63.0,67.7 62.2,68.5 61.2,68.5 L46.8,68.5 C45.8,68.5 45.0,67.7 45.0,66.7 L45.0,57.3 C45.0,56.3 45.8,55.5 46.8,55.5 Z"
+        android:strokeColor="#F59E0B"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.0" />
+
+    <!-- Subtle glowing corner nodes at key cube vertices -->
+    <path
+        android:fillColor="#7DD3FC"
+        android:pathData="M54,26.1 A1.9,1.9 0 1,1 53.99,26.1 Z M76.5,39.1 A1.9,1.9 0 1,1 76.49,39.1 Z M31.5,39.1 A1.9,1.9 0 1,1 31.49,39.1 Z M54,52.1 A1.9,1.9 0 1,1 53.99,52.1 Z" />
+</vector>

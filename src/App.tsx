@@ -430,7 +430,7 @@ export function App() {
           <img src="./icon.svg" alt="PlanoCorte 3D" className="brand-icon" />
           <div>
             <h1>PlanoCorte 3D</h1>
-            <span className="brand-sub">{project.room.name} · v0.7.2</span>
+            <span className="brand-sub">{project.room.name} · v0.7.3</span>
           </div>
         </div>
         <div className="hud-actions">
