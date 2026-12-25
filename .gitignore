@@ -34,3 +34,4 @@ android/captures/
 # Rust / Cargo build outputs
 crates/*/target/
 android/app/src/main/jniLibs/
+android/app/src/main/assets/ai_models/

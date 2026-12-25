@@ -44,6 +44,8 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
@@ -74,6 +76,20 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
     private final ARCoreVoxelMeshRenderer voxelRenderer = new ARCoreVoxelMeshRenderer();
     private final ARCoreAnchorRenderer anchorRenderer = new ARCoreAnchorRenderer();
     private NativeVoxelEngine voxelEngine;
+    private ARCoreNeuralEngine neuralEngine;
+    private ExecutorService neuralExecutor;
+    private final AtomicBoolean neuralBusy = new AtomicBoolean(false);
+    private long lastNeuralDispatchMs = 0L;
+    private static final int NEURAL_RGB_SIZE = 256;
+    private final byte[] tmpUprightRgb = new byte[NEURAL_RGB_SIZE * NEURAL_RGB_SIZE * 3];
+    private volatile byte[] lastRawDepthCopy = null;
+    private volatile byte[] lastRawConfCopy = null;
+    private volatile int lastRawW = 0;
+    private volatile int lastRawH = 0;
+    private volatile int lastRawDepthRowStride = 0;
+    private volatile int lastRawDepthPixStride = 0;
+    private volatile int lastRawConfRowStride = 0;
+    private volatile int lastRawConfPixStride = 0;
     private volatile boolean showVoxelMesh = true;
     private volatile int confirmedVoxels = 0;
     private volatile int liveWallCount = 0;
@@ -147,6 +163,9 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
         if (NativeVoxelEngine.isAvailable()) {
             voxelEngine = new NativeVoxelEngine();
         }
+        neuralExecutor = Executors.newSingleThreadExecutor();
+        neuralEngine = new ARCoreNeuralEngine(this);
+        neuralEngine.startAsyncInit();
 
         float d = getResources().getDisplayMetrics().density;
         FrameLayout root = new FrameLayout(this);
@@ -376,6 +395,14 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
             }
             anchors.clear();
         }
+        if (neuralExecutor != null) {
+            neuralExecutor.shutdownNow();
+            neuralExecutor = null;
+        }
+        if (neuralEngine != null) {
+            neuralEngine.close();
+            neuralEngine = null;
+        }
         if (voxelEngine != null) {
             voxelEngine.close();
             voxelEngine = null;
@@ -521,6 +548,29 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                             centerRawDepthMs = nowMs;
                         }
 
+                        // Guardar copia compacta de Raw Depth para calibrar CNN Depth Anything V2 en segundo plano
+                        if (neuralEngine != null && neuralEngine.isReady() && !neuralBusy.get()) {
+                            int dLen = dBuf.capacity();
+                            int cLen = cBuf.capacity();
+                            if (dLen > 0 && cLen > 0 && dLen <= 400_000 && cLen <= 200_000) {
+                                byte[] dCopy = new byte[dLen];
+                                byte[] cCopy = new byte[cLen];
+                                dBuf.position(0);
+                                dBuf.get(dCopy);
+                                dBuf.position(0);
+                                cBuf.position(0);
+                                cBuf.get(cCopy);
+                                lastRawDepthCopy = dCopy;
+                                lastRawConfCopy = cCopy;
+                                lastRawW = dw;
+                                lastRawH = dh;
+                                lastRawDepthRowStride = dRowStride;
+                                lastRawDepthPixStride = dPixStride;
+                                lastRawConfRowStride = cRowStride;
+                                lastRawConfPixStride = cPixStride;
+                            }
+                        }
+
                         confirmedVoxels = voxelEngine.ingestDepth(
                             dBuf,
                             dRowStride,
@@ -551,6 +601,79 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 } finally {
                     if (depthImg != null) depthImg.close();
                     if (confImg != null) confImg.close();
+                }
+            }
+
+            // 1b) Inferencia neuronal offline (Depth Anything V2 + SegFormer ADE20K) fuera del hilo OpenGL (~2 Hz)
+            if (neuralEngine != null && neuralEngine.isReady() && neuralExecutor != null
+                && !neuralBusy.get() && (nowMs - lastNeuralDispatchMs) >= 420L) {
+                lastNeuralDispatchMs = nowMs;
+                Image camImg = null;
+                try {
+                    camImg = frame.acquireCameraImage();
+                    if (camImg != null && camImg.getPlanes().length >= 3) {
+                        final int rotCw = 90;
+                        fillUprightRgbFromYuv(camImg, tmpUprightRgb, NEURAL_RGB_SIZE, NEURAL_RGB_SIZE, rotCw);
+                        final byte[] rgbSnap = Arrays.copyOf(tmpUprightRgb, tmpUprightRgb.length);
+                        final byte[] dSnap = lastRawDepthCopy;
+                        final byte[] cSnap = lastRawConfCopy;
+                        final int snapRawW = lastRawW;
+                        final int snapRawH = lastRawH;
+                        final int snapDw = snapRawW > 0 ? snapRawW : NEURAL_RGB_SIZE;
+                        final int snapDh = snapRawH > 0 ? snapRawH : NEURAL_RGB_SIZE;
+                        final int snapDRow = lastRawDepthRowStride;
+                        final int snapDPix = lastRawDepthPixStride;
+                        final int snapCRow = lastRawConfRowStride;
+                        final int snapCPix = lastRawConfPixStride;
+
+                        CameraIntrinsics intr = camera.getImageIntrinsics();
+                        int[] dims = intr.getImageDimensions();
+                        float[] focal = intr.getFocalLength();
+                        float[] principal = intr.getPrincipalPoint();
+                        float sX = dims[0] > 0 ? ((float) snapDw / dims[0]) : 1f;
+                        float sY = dims[1] > 0 ? ((float) snapDh / dims[1]) : 1f;
+                        final float nFx = focal[0] * sX;
+                        final float nFy = focal[1] * sY;
+                        final float nCx = principal[0] * sX;
+                        final float nCy = principal[1] * sY;
+                        final float[] matSnap = new float[16];
+                        camera.getPose().toMatrix(matSnap, 0);
+
+                        if (neuralBusy.compareAndSet(false, true)) {
+                            neuralExecutor.execute(() -> {
+                                try {
+                                    ARCoreNeuralEngine ne = neuralEngine;
+                                    NativeVoxelEngine ve = voxelEngine;
+                                    if (ne != null && ve != null && ve.isReady()) {
+                                        ARCoreNeuralEngine.NeuralResult nr = ne.runInference(
+                                            rgbSnap, NEURAL_RGB_SIZE, NEURAL_RGB_SIZE, rotCw);
+                                        if (nr != null) {
+                                            int fused = ve.ingestNeuralFrame(
+                                                dSnap, snapDRow, snapDPix,
+                                                cSnap, snapCRow, snapCPix,
+                                                snapRawW, snapRawH,
+                                                nr.depthSensorUv, nr.ndW, nr.ndH,
+                                                nr.semSensorUv, nr.semW, nr.semH,
+                                                nFx, nFy, nCx, nCy,
+                                                matSnap
+                                            );
+                                            if (fused > confirmedVoxels) {
+                                                confirmedVoxels = fused;
+                                            }
+                                        }
+                                    }
+                                } catch (Throwable ignored) {
+                                } finally {
+                                    neuralBusy.set(false);
+                                }
+                            });
+                        }
+                    }
+                } catch (NotYetAvailableException ignored) {
+                    // Normal mientras el stream de cámara calienta
+                } catch (Throwable ignored) {
+                } finally {
+                    if (camImg != null) camImg.close();
                 }
             }
 
@@ -1041,11 +1164,14 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
         final boolean ready = vrWalls >= 3 || anchorCount >= 3 || wallCount >= 3 || vox >= 120;
         final int ceilMm = measuredCeilingMm;
         final boolean rustActive = depthSupported && voxelEngine != null && voxelEngine.isReady();
+        final String aiLabel = neuralEngine != null ? neuralEngine.getStatusLabel() : "";
 
         runOnUiThread(() -> {
-            statusPill.setText(
-                rustActive ? "Modo Auto-VR · ARCore + Rust ✓" : (depthSupported ? "ARCore Depth ✓" : "ARCore Planos ✓")
-            );
+            if (rustActive) {
+                statusPill.setText(aiLabel.isEmpty() ? "Auto-VR · ARCore + Rust ✓" : "Auto-VR · " + aiLabel);
+            } else {
+                statusPill.setText(depthSupported ? "ARCore Depth ✓" : "ARCore Planos ✓");
+            }
             metricsText.setText(String.format(Locale.US,
                 "%d muros VR · %d vóx · %.2fm", vrWalls, vox, ceilMm / 1000f));
             hintText.setText(hint);
@@ -1137,6 +1263,65 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
             finish();
         } catch (JSONException e) {
             finishWithError("Error generando plano ARCore: " + e.getMessage(), false);
+        }
+    }
+
+    /** Convierte YUV_420_888 landscape de ARCore a RGB vertical (portrait) con cero asignaciones. */
+    private static void fillUprightRgbFromYuv(Image img, byte[] dstRgb, int dstW, int dstH, int rotCw) {
+        int srcW = img.getWidth();
+        int srcH = img.getHeight();
+        Image.Plane yp = img.getPlanes()[0];
+        Image.Plane up = img.getPlanes()[1];
+        Image.Plane vp = img.getPlanes()[2];
+        ByteBuffer yBuf = yp.getBuffer();
+        ByteBuffer uBuf = up.getBuffer();
+        ByteBuffer vBuf = vp.getBuffer();
+        int yRow = yp.getRowStride();
+        int yPix = yp.getPixelStride();
+        int uRow = up.getRowStride();
+        int uPix = up.getPixelStride();
+        int vRow = vp.getRowStride();
+        int vPix = vp.getPixelStride();
+        int yCap = yBuf.capacity();
+        int uCap = uBuf.capacity();
+        int vCap = vBuf.capacity();
+
+        int out = 0;
+        for (int uy = 0; uy < dstH; uy++) {
+            float upV = (uy + 0.5f) / dstH;
+            for (int ux = 0; ux < dstW; ux++) {
+                float upU = (ux + 0.5f) / dstW;
+                float su = upU;
+                float sv = upV;
+                if (rotCw == 90) {
+                    su = upV;
+                    sv = 1.0f - upU;
+                } else if (rotCw == 270) {
+                    su = 1.0f - upV;
+                    sv = upU;
+                } else if (rotCw == 180) {
+                    su = 1.0f - upU;
+                    sv = 1.0f - upV;
+                }
+                int sx = Math.min(srcW - 1, Math.max(0, (int) (su * srcW)));
+                int sy = Math.min(srcH - 1, Math.max(0, (int) (sv * srcH)));
+                int cx = sx >> 1;
+                int cy = sy >> 1;
+
+                int yOff = sy * yRow + sx * yPix;
+                int uOff = cy * uRow + cx * uPix;
+                int vOff = cy * vRow + cx * vPix;
+                int y = (yOff >= 0 && yOff < yCap) ? (yBuf.get(yOff) & 0xFF) : 0;
+                int u = (uOff >= 0 && uOff < uCap) ? ((uBuf.get(uOff) & 0xFF) - 128) : 0;
+                int v = (vOff >= 0 && vOff < vCap) ? ((vBuf.get(vOff) & 0xFF) - 128) : 0;
+
+                int r = (int) (y + 1.370705f * v);
+                int g = (int) (y - 0.337633f * u - 0.698001f * v);
+                int b = (int) (y + 1.732446f * u);
+                dstRgb[out++] = (byte) (r < 0 ? 0 : (r > 255 ? 255 : r));
+                dstRgb[out++] = (byte) (g < 0 ? 0 : (g > 255 ? 255 : g));
+                dstRgb[out++] = (byte) (b < 0 ? 0 : (b > 255 ? 255 : b));
+            }
         }
     }
 

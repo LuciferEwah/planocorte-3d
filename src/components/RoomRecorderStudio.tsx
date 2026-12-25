@@ -951,7 +951,7 @@ export function RoomRecorderStudio({
               className="btn-scanner-start full-width"
               onClick={handleStartNativeARCore}
             >
-              <Camera size={17} /> Escaneo Automático VR (ARCore + Rust 3D)
+              <Camera size={17} /> Escaneo Auto-VR + IA (Depth/Seg)
             </button>
           )}
 
@@ -967,7 +967,7 @@ export function RoomRecorderStudio({
           {!nativeAR?.available && (
             <p className="scanner-status-note">
               ¿Usas Android? Para <strong>malla 3D real en vóxeles con Rust ARM64 + Google ARCore Raw Depth 16-bit</strong>,
-              instala el APK nativo desde <strong>Releases v0.8.0</strong>.
+              instala el APK nativo desde <strong>Releases v0.9.0</strong>.
             </p>
           )}
 

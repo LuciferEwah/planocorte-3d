@@ -69,6 +69,17 @@ jobs:
       - name: Sync Capacitor Android
         run: bunx cap sync android
 
+      - name: Bundle quantized ONNX neural models (Depth Anything V2 + SegFormer ADE20K)
+        run: |
+          mkdir -p android/app/src/main/assets/ai_models
+          curl -fL --retry 3 --retry-delay 2 \
+            -o android/app/src/main/assets/ai_models/segformer_b0_ade_q.onnx \
+            "https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512/resolve/main/onnx/model_quantized.onnx"
+          curl -fL --retry 3 --retry-delay 2 \
+            -o android/app/src/main/assets/ai_models/depth_anything_v2_small_int8.onnx \
+            "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_int8.onnx"
+          ls -lh android/app/src/main/assets/ai_models/
+
       - name: Build Debug APK
         working-directory: android
         run: |

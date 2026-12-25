@@ -6,7 +6,7 @@
 //! - Rebanada alta escalonada (nunca mezcla piso/muebles salvo ausencia total de puntos altos).
 //! - Refinamiento sub-grado del ángulo Manhattan + exportación OBJ adaptativa 1×/2×/3× en y = 0.
 
-use jni::objects::{JByteBuffer, JClass, JFloatArray, JString};
+use jni::objects::{JByteArray, JByteBuffer, JClass, JFloatArray, JString};
 use jni::sys::{jboolean, jfloat, jfloatArray, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use std::collections::HashMap;
@@ -57,6 +57,14 @@ impl Hasher for FastHasher {
 
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
+pub const SEM_UNKNOWN: u8 = 0;
+pub const SEM_WALL: u8 = 1;
+pub const SEM_FLOOR: u8 = 2;
+pub const SEM_CEILING: u8 = 3;
+pub const SEM_DOOR: u8 = 4;
+pub const SEM_WINDOW: u8 = 5;
+pub const SEM_OBSTACLE: u8 = 6;
+
 #[derive(Clone, Copy, Debug)]
 struct VoxelCell {
     mean_x: f32,
@@ -64,6 +72,9 @@ struct VoxelCell {
     mean_z: f32,
     count: u32,
     last_frame: u32,
+    sem_class: u8,
+    sem_votes: u8,
+    _pad: u16,
 }
 
 impl VoxelCell {
@@ -82,6 +93,22 @@ impl VoxelCell {
             self.mean_z += (z - self.mean_z) * inv;
         }
         self.last_frame = frame;
+    }
+
+    /// Votación de mayoría Boyer-Moore en O(1) para consenso semántico multi-cuadro.
+    #[inline]
+    fn vote_semantic(&mut self, cls: u8) {
+        if cls == SEM_UNKNOWN || cls > SEM_OBSTACLE {
+            return;
+        }
+        if self.sem_votes == 0 {
+            self.sem_class = cls;
+            self.sem_votes = 1;
+        } else if self.sem_class == cls {
+            self.sem_votes = self.sem_votes.saturating_add(1);
+        } else {
+            self.sem_votes -= 1;
+        }
     }
 }
 
@@ -125,6 +152,8 @@ pub struct VoxelFusionEngine {
     max_y: f32,
     has_bounds: bool,
     frame_counter: u32,
+    last_neural_calib: Option<(f32, f32)>,
+    pub neural_frames_fused: u32,
     pub total_samples_fused: u64,
 }
 
@@ -143,6 +172,8 @@ impl VoxelFusionEngine {
             max_y: f32::NEG_INFINITY,
             has_bounds: false,
             frame_counter: 0,
+            last_neural_calib: None,
+            neural_frames_fused: 0,
             total_samples_fused: 0,
         }
     }
@@ -154,6 +185,8 @@ impl VoxelFusionEngine {
         self.max_y = f32::NEG_INFINITY;
         self.has_bounds = false;
         self.frame_counter = 0;
+        self.last_neural_calib = None;
+        self.neural_frames_fused = 0;
         self.total_samples_fused = 0;
     }
 
@@ -364,6 +397,9 @@ impl VoxelFusionEngine {
                             mean_z: wz,
                             count: 1,
                             last_frame: current_frame,
+                            sem_class: SEM_UNKNOWN,
+                            sem_votes: 0,
+                            _pad: 0,
                         });
                     }
                 }
@@ -381,6 +417,390 @@ impl VoxelFusionEngine {
 
         self.total_samples_fused = self.total_samples_fused.saturating_add(added as u64);
         added
+    }
+
+    /// Calibra la escala métrica de profundidad neuronal inversa (`1/z = a * pred + b`)
+    /// usando mínimos cuadrados recortados en 2 pasadas (robusto ante outliers).
+    pub fn calibrate_inverse_depth_affine(pairs: &[(f32, f32)]) -> Option<(f32, f32)> {
+        if pairs.len() < 12 {
+            return None;
+        }
+        let ols = |pts: &[(f32, f32)]| -> Option<(f32, f32, f32)> {
+            let n = pts.len() as f64;
+            if n < 8.0 {
+                return None;
+            }
+            let mut sx = 0.0f64;
+            let mut sy = 0.0f64;
+            let mut sxx = 0.0f64;
+            let mut sxy = 0.0f64;
+            for &(x, y) in pts {
+                if !x.is_finite() || !y.is_finite() {
+                    continue;
+                }
+                let xd = x as f64;
+                let yd = y as f64;
+                sx += xd;
+                sy += yd;
+                sxx += xd * xd;
+                sxy += xd * yd;
+            }
+            let mx = sx / n;
+            let my = sy / n;
+            let var_x = (sxx / n) - mx * mx;
+            if var_x <= 1e-8 {
+                return None;
+            }
+            let cov = (sxy / n) - mx * my;
+            let a = cov / var_x;
+            let b = my - a * mx;
+            if !a.is_finite() || !b.is_finite() || a <= 1e-6 {
+                return None;
+            }
+            let mut ss_res = 0.0f64;
+            let mut ss_tot = 0.0f64;
+            for &(x, y) in pts {
+                let err = (y as f64) - (a * (x as f64) + b);
+                ss_res += err * err;
+                let dt = (y as f64) - my;
+                ss_tot += dt * dt;
+            }
+            let r2 = if ss_tot > 1e-9 { 1.0 - (ss_res / ss_tot) } else { 0.0 };
+            Some((a as f32, b as f32, r2 as f32))
+        };
+
+        // Inicialización robusta Theil-Sen (mediana de pendientes, inmune a outliers extremos)
+        let stride = (pairs.len() / 24).max(1);
+        let sub: Vec<(f32, f32)> = pairs
+            .iter()
+            .copied()
+            .step_by(stride)
+            .filter(|&(x, y)| x.is_finite() && y.is_finite())
+            .collect();
+        if sub.len() < 8 {
+            return None;
+        }
+        let mut slopes: Vec<f32> = Vec::with_capacity(sub.len() * (sub.len() - 1) / 2);
+        for i in 0..sub.len() {
+            for j in (i + 1)..sub.len() {
+                let dx = sub[j].0 - sub[i].0;
+                if dx.abs() > 1e-4 {
+                    let s = (sub[j].1 - sub[i].1) / dx;
+                    if s.is_finite() {
+                        slopes.push(s);
+                    }
+                }
+            }
+        }
+        if slopes.is_empty() {
+            return None;
+        }
+        slopes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let a0 = slopes[slopes.len() / 2];
+        if !a0.is_finite() || a0 <= 1e-6 {
+            return None;
+        }
+        let mut intercepts: Vec<f32> = sub.iter().map(|&(x, y)| y - a0 * x).collect();
+        intercepts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let b0 = intercepts[intercepts.len() / 2];
+        let mut resids: Vec<f32> = pairs
+            .iter()
+            .map(|&(x, y)| (y - (a0 * x + b0)).abs())
+            .collect();
+        resids.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mad = resids[resids.len() / 2].max(0.03);
+        let thresh = mad * 2.5;
+        let inliers: Vec<(f32, f32)> = pairs
+            .iter()
+            .copied()
+            .filter(|&(x, y)| (y - (a0 * x + b0)).abs() <= thresh)
+            .collect();
+        if inliers.len() < 12 {
+            return None;
+        }
+        let (a1, b1, r2) = ols(&inliers)?;
+        if r2 < 0.35 || a1 <= 1e-6 {
+            return None;
+        }
+        Some((a1, b1))
+    }
+
+    /// Fusiona inferencia neuronal offline (Depth Anything V2 Small INT8 + SegFormer-B0 ADE20K)
+    /// calibrada en vivo contra ARCore Raw Depth HD / planos verticales.
+    /// Tanto `neural_depth` como `sem_map` deben venir en orientación UV del sensor ARCore.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_neural_frame(
+        &mut self,
+        depth_u16_le: &[u8],
+        depth_row_stride: usize,
+        depth_pixel_stride: usize,
+        conf_u8: &[u8],
+        conf_row_stride: usize,
+        conf_pixel_stride: usize,
+        dw: usize,
+        dh: usize,
+        neural_depth: &[f32],
+        nd_w: usize,
+        nd_h: usize,
+        sem_map: &[u8],
+        sem_w: usize,
+        sem_h: usize,
+        fx: f32,
+        fy: f32,
+        cx: f32,
+        cy: f32,
+        cam_to_world_col_major: &[f32; 16],
+    ) -> usize {
+        if !fx.is_finite() || !fy.is_finite() || fx.abs() < 1e-3 || fy.abs() < 1e-3 {
+            return 0;
+        }
+        let has_raw = dw > 0
+            && dh > 0
+            && depth_pixel_stride >= 2
+            && conf_pixel_stride > 0
+            && !depth_u16_le.is_empty()
+            && !conf_u8.is_empty();
+        let has_nd = nd_w > 0 && nd_h > 0 && neural_depth.len() >= nd_w * nd_h;
+        let has_sem = sem_w > 0 && sem_h > 0 && sem_map.len() >= sem_w * sem_h;
+        if !has_nd && !has_sem {
+            return 0;
+        }
+
+        let m = cam_to_world_col_major;
+        let inv_fx = 1.0 / fx;
+        let inv_fy = 1.0 / fy;
+        let current_frame = self.frame_counter.wrapping_add(1);
+        self.frame_counter = current_frame;
+        self.neural_frames_fused = self.neural_frames_fused.saturating_add(1);
+        let mut updated = 0usize;
+
+        // Helper para consultar clase semántica por coordenadas normalizadas (un, vn)
+        let sample_sem = |un: f32, vn: f32| -> u8 {
+            if !has_sem {
+                return SEM_UNKNOWN;
+            }
+            let sx = ((un * sem_w as f32).floor() as isize).clamp(0, sem_w as isize - 1) as usize;
+            let sy = ((vn * sem_h as f32).floor() as isize).clamp(0, sem_h as isize - 1) as usize;
+            sem_map[sy * sem_w + sx]
+        };
+
+        // Helper para leer depth/conf en coordenadas normalizadas (un, vn)
+        let sample_raw = |un: f32, vn: f32| -> Option<(u16, u8)> {
+            if !has_raw {
+                return None;
+            }
+            let u = ((un * dw as f32).floor() as isize).clamp(0, dw as isize - 1) as usize;
+            let v = ((vn * dh as f32).floor() as isize).clamp(0, dh as isize - 1) as usize;
+            let d_off = v.checked_mul(depth_row_stride)?.checked_add(u.checked_mul(depth_pixel_stride)?)?;
+            let c_off = v.checked_mul(conf_row_stride)?.checked_add(u.checked_mul(conf_pixel_stride)?)?;
+            if d_off + 1 >= depth_u16_le.len() || c_off >= conf_u8.len() {
+                return None;
+            }
+            let d_mm = u16::from_le_bytes([depth_u16_le[d_off], depth_u16_le[d_off + 1]]);
+            Some((d_mm, conf_u8[c_off]))
+        };
+
+        // Paso A: Votar clase semántica sobre vóxeles con Raw Depth confiable
+        if has_sem && has_raw {
+            for v in (0..dh).step_by(2) {
+                let vn = (v as f32 + 0.5) / (dh as f32);
+                let dy_norm = (vn * dh as f32 - cy) * inv_fy;
+                for u in (0..dw).step_by(2) {
+                    let un = (u as f32 + 0.5) / (dw as f32);
+                    if let Some((d_mm, conf)) = sample_raw(un, vn) {
+                        if conf < 110 || !(MIN_DEPTH_MM..=MAX_DEPTH_MM).contains(&d_mm) {
+                            continue;
+                        }
+                        let z_m = (d_mm as f32) * 0.001;
+                        let xc = (un * dw as f32 - cx) * z_m * inv_fx;
+                        let yc = -dy_norm * z_m;
+                        let zc = -z_m;
+                        let wx = m[0] * xc + m[4] * yc + m[8] * zc + m[12];
+                        let wy = m[1] * xc + m[5] * yc + m[9] * zc + m[13];
+                        let wz = m[2] * xc + m[6] * yc + m[10] * zc + m[14];
+                        if !wx.is_finite() || !wy.is_finite() || !wz.is_finite() {
+                            continue;
+                        }
+                        let cls = sample_sem(un, vn);
+                        let key = Self::world_to_voxel(wx, wy, wz);
+                        if let Some(cell) = self.voxels.get_mut(&key) {
+                            cell.vote_semantic(cls);
+                            updated += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Paso B: Calibrar Depth Anything V2 contra ARCore Raw Depth HD (o planos verticales)
+        if has_nd {
+            let mut pairs: Vec<(f32, f32)> = Vec::with_capacity(256);
+            if has_raw {
+                let step_x = (nd_w / 24).max(1);
+                let step_y = (nd_h / 24).max(1);
+                for vy in (0..nd_h).step_by(step_y) {
+                    let vn = (vy as f32 + 0.5) / (nd_h as f32);
+                    for ux in (0..nd_w).step_by(step_x) {
+                        let un = (ux as f32 + 0.5) / (nd_w as f32);
+                        let pred = neural_depth[vy * nd_w + ux];
+                        if !pred.is_finite() {
+                            continue;
+                        }
+                        if let Some((d_mm, conf)) = sample_raw(un, vn) {
+                            if conf >= 140 && (350..=6500).contains(&d_mm) {
+                                pairs.push((pred, 1000.0 / (d_mm as f32)));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Respaldo de calibración con planos verticales de ARCore si Raw Depth tiene pocos puntos
+            if pairs.len() < 20 && !self.arcore_planes.is_empty() {
+                let ox = m[12];
+                let oy = m[13];
+                let oz = m[14];
+                let base_w = if has_raw { dw as f32 } else { nd_w as f32 };
+                let base_h = if has_raw { dh as f32 } else { nd_h as f32 };
+                let step_x = (nd_w / 18).max(1);
+                let step_y = (nd_h / 18).max(1);
+                for vy in (0..nd_h).step_by(step_y) {
+                    let vn = (vy as f32 + 0.5) / (nd_h as f32);
+                    let ry_c = -((vn * base_h - cy) * inv_fy);
+                    for ux in (0..nd_w).step_by(step_x) {
+                        let un = (ux as f32 + 0.5) / (nd_w as f32);
+                        let pred = neural_depth[vy * nd_w + ux];
+                        if !pred.is_finite() {
+                            continue;
+                        }
+                        let rx_c = (un * base_w - cx) * inv_fx;
+                        let rz_c = -1.0f32;
+                        let rdx = m[0] * rx_c + m[4] * ry_c + m[8] * rz_c;
+                        let rdy = m[1] * rx_c + m[5] * ry_c + m[9] * rz_c;
+                        let rdz = m[2] * rx_c + m[6] * ry_c + m[10] * rz_c;
+
+                        let mut best_zc = f32::INFINITY;
+                        for p in &self.arcore_planes {
+                            let denom = rdx * p.nx + rdz * p.nz;
+                            if denom.abs() < 0.15 {
+                                continue;
+                            }
+                            let t = ((p.x1 - ox) * p.nx + (p.z1 - oz) * p.nz) / denom;
+                            if !(0.45..=7.0).contains(&t) {
+                                continue;
+                            }
+                            let hy = oy + rdy * t;
+                            if hy < p.y_min || hy > p.y_max {
+                                continue;
+                            }
+                            let hx = ox + rdx * t;
+                            let hz = oz + rdz * t;
+                            let seg_dx = p.x2 - p.x1;
+                            let seg_dz = p.z2 - p.z1;
+                            let seg_len_sq = seg_dx * seg_dx + seg_dz * seg_dz;
+                            if seg_len_sq < 1e-4 {
+                                continue;
+                            }
+                            let s = ((hx - p.x1) * seg_dx + (hz - p.z1) * seg_dz) / seg_len_sq;
+                            if (0.0..=1.0).contains(&s) && t < best_zc {
+                                best_zc = t;
+                            }
+                        }
+                        if best_zc.is_finite() {
+                            pairs.push((pred, 1.0 / best_zc));
+                        }
+                    }
+                }
+            }
+
+            if let Some((a_new, b_new)) = Self::calibrate_inverse_depth_affine(&pairs) {
+                self.last_neural_calib = Some(match self.last_neural_calib {
+                    Some((a_old, b_old)) => (
+                        0.65 * a_new + 0.35 * a_old,
+                        0.65 * b_new + 0.35 * b_old,
+                    ),
+                    None => (a_new, b_new),
+                });
+            }
+
+            // Rellenar paredes blancas / zonas sin Raw Depth confiable usando la escala calibrada
+            if let Some((a, b)) = self.last_neural_calib {
+                let base_w = if has_raw { dw as f32 } else { nd_w as f32 };
+                let base_h = if has_raw { dh as f32 } else { nd_h as f32 };
+                for vy in (0..nd_h).step_by(2) {
+                    let vn = (vy as f32 + 0.5) / (nd_h as f32);
+                    let dy_norm = (vn * base_h - cy) * inv_fy;
+                    for ux in (0..nd_w).step_by(2) {
+                        let un = (ux as f32 + 0.5) / (nd_w as f32);
+                        let cls = sample_sem(un, vn);
+                        if cls == SEM_OBSTACLE {
+                            continue;
+                        }
+                        // Saltar píxeles donde Raw Depth ya tiene buena confianza
+                        if let Some((_, conf)) = sample_raw(un, vn) {
+                            if conf >= 110 {
+                                continue;
+                            }
+                        }
+                        let pred = neural_depth[vy * nd_w + ux];
+                        if !pred.is_finite() {
+                            continue;
+                        }
+                        let inv_z = a * pred + b;
+                        if inv_z <= 0.12 {
+                            continue;
+                        }
+                        let z_m = (1.0 / inv_z).clamp(0.45, 7.0);
+                        let xc = (un * base_w - cx) * z_m * inv_fx;
+                        let yc = -dy_norm * z_m;
+                        let zc = -z_m;
+                        let wx = m[0] * xc + m[4] * yc + m[8] * zc + m[12];
+                        let wy = m[1] * xc + m[5] * yc + m[9] * zc + m[13];
+                        let wz = m[2] * xc + m[6] * yc + m[10] * zc + m[14];
+                        if !wx.is_finite() || !wy.is_finite() || !wz.is_finite() {
+                            continue;
+                        }
+
+                        let key = Self::world_to_voxel(wx, wy, wz);
+                        let len_before = self.voxels.len();
+                        match self.voxels.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(mut e) => {
+                                let cell = e.get_mut();
+                                cell.push(wx, wy, wz, current_frame);
+                                cell.vote_semantic(cls);
+                            }
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                if len_before >= MAX_VOXELS {
+                                    continue;
+                                }
+                                let mut cell = VoxelCell {
+                                    mean_x: wx,
+                                    mean_y: wy,
+                                    mean_z: wz,
+                                    count: 1,
+                                    last_frame: current_frame,
+                                    sem_class: SEM_UNKNOWN,
+                                    sem_votes: 0,
+                                    _pad: 0,
+                                };
+                                cell.vote_semantic(cls);
+                                e.insert(cell);
+                            }
+                        }
+                        if wy < self.min_y {
+                            self.min_y = wy;
+                        }
+                        if wy > self.max_y {
+                            self.max_y = wy;
+                        }
+                        self.has_bounds = true;
+                        updated += 1;
+                    }
+                }
+            }
+        }
+
+        updated
     }
 
     /// Lanza un rayo 3D (DDA en vóxeles de 10 cm) y devuelve el primer impacto contra un
@@ -1101,14 +1521,33 @@ impl VoxelFusionEngine {
 
         let mut vox_added = 0usize;
         for c in self.voxels.values() {
-            if c.count >= 2 && c.mean_y >= band1_min && c.mean_y <= band1_max {
+            if c.count < 2 {
+                continue;
+            }
+            // Ignorar muebles/cortinas clasificados con consenso por SegFormer ADE20K
+            if c.sem_class == SEM_OBSTACLE && c.sem_votes >= 2 {
+                continue;
+            }
+            // Vóxeles semánticamente clasificados como PARED valen incluso a baja altura (detrás de huecos)
+            if c.sem_class == SEM_WALL
+                && c.sem_votes >= 1
+                && c.mean_y >= floor_y + 0.35
+                && c.mean_y <= ceil_y - 0.05
+            {
+                push_sample(c.mean_x, c.mean_z, 2.5);
+                vox_added += 1;
+            } else if c.mean_y >= band1_min && c.mean_y <= band1_max {
                 push_sample(c.mean_x, c.mean_z, 1.0);
                 vox_added += 1;
             }
         }
         if vox_added < 20 {
             for c in self.voxels.values() {
-                if c.count >= 2 && c.mean_y >= band2_min && c.mean_y <= ceil_y {
+                if c.count >= 2
+                    && !(c.sem_class == SEM_OBSTACLE && c.sem_votes >= 2)
+                    && c.mean_y >= band2_min
+                    && c.mean_y <= ceil_y
+                {
                     push_sample(c.mean_x, c.mean_z, 1.0);
                     vox_added += 1;
                 }
@@ -1116,7 +1555,7 @@ impl VoxelFusionEngine {
         }
         if vox_added < 16 {
             for c in self.voxels.values() {
-                if c.count >= 2 {
+                if c.count >= 2 && !(c.sem_class == SEM_OBSTACLE && c.sem_votes >= 2) {
                     push_sample(c.mean_x, c.mean_z, 1.0);
                 }
             }
@@ -1664,6 +2103,8 @@ impl VoxelFusionEngine {
             let mut low = vec![0u16; nbins];
             let mut mid = vec![0u16; nbins];
             let mut lintel = vec![0u16; nbins];
+            let mut sem_door_bins = vec![0u16; nbins];
+            let mut sem_win_bins = vec![0u16; nbins];
 
             for c in self.voxels.values() {
                 if c.count < 2 {
@@ -1681,6 +2122,11 @@ impl VoxelFusionEngine {
                 }
                 let bi = ((s / BIN_M).floor() as usize).min(nbins - 1);
                 let h = c.mean_y - floor_y;
+                if c.sem_class == SEM_DOOR && c.sem_votes >= 1 {
+                    sem_door_bins[bi] = sem_door_bins[bi].saturating_add(1);
+                } else if c.sem_class == SEM_WINDOW && c.sem_votes >= 1 {
+                    sem_win_bins[bi] = sem_win_bins[bi].saturating_add(1);
+                }
                 if (0.25..=0.90).contains(&h) {
                     low[bi] = low[bi].saturating_add(1);
                 } else if (0.95..=1.85).contains(&h) {
@@ -1691,7 +2137,9 @@ impl VoxelFusionEngine {
             }
 
             let is_solid_wall_bin = |i: usize| -> bool { mid[i] > 0 || (low[i] > 0 && lintel[i] > 0) };
+            let wall_start_idx = openings.len();
 
+            // 1) Aberturas detectadas por hueco geométrico 3D
             let mut i = 0usize;
             while i < nbins {
                 if low[i] == 0 && mid[i] == 0 {
@@ -1735,6 +2183,60 @@ impl VoxelFusionEngine {
                     }
                 } else {
                     i += 1;
+                }
+            }
+
+            // 2) Puertas cerradas y ventanas con vidrio/cortina detectadas por CNN SegFormer ADE20K
+            let overlaps_existing = |ops: &[DetectedOpening], start_mm: i32, width_mm: i32| -> bool {
+                ops[wall_start_idx..].iter().any(|o| {
+                    let a0 = o.offset_mm;
+                    let a1 = o.offset_mm + o.width_mm;
+                    let b0 = start_mm;
+                    let b1 = start_mm + width_mm;
+                    b0 < a1 && b1 > a0
+                })
+            };
+
+            let mut j = 0usize;
+            while j < nbins {
+                if sem_door_bins[j] > 0 {
+                    let start = j;
+                    while j < nbins && sem_door_bins[j] > 0 {
+                        j += 1;
+                    }
+                    let width_m = (j - start) as f32 * BIN_M;
+                    let offset_mm = ((start as f32 * BIN_M) * 1000.0).round() as i32;
+                    let width_mm = (width_m * 1000.0).round() as i32;
+                    if (0.65..=1.60).contains(&width_m) && !overlaps_existing(&openings, offset_mm, width_mm) {
+                        openings.push(DetectedOpening {
+                            wall_index: wall_idx,
+                            kind: "door",
+                            offset_mm,
+                            width_mm,
+                            height_mm: door_h_mm,
+                            sill_height_mm: 0,
+                        });
+                    }
+                } else if sem_win_bins[j] > 0 {
+                    let start = j;
+                    while j < nbins && sem_win_bins[j] > 0 {
+                        j += 1;
+                    }
+                    let width_m = (j - start) as f32 * BIN_M;
+                    let offset_mm = ((start as f32 * BIN_M) * 1000.0).round() as i32;
+                    let width_mm = (width_m * 1000.0).round() as i32;
+                    if (0.55..=2.80).contains(&width_m) && !overlaps_existing(&openings, offset_mm, width_mm) {
+                        openings.push(DetectedOpening {
+                            wall_index: wall_idx,
+                            kind: "window",
+                            offset_mm,
+                            width_mm,
+                            height_mm: 1200,
+                            sill_height_mm: 900,
+                        });
+                    }
+                } else {
+                    j += 1;
                 }
             }
         }
@@ -2063,6 +2565,106 @@ pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeRaycastVox
     .unwrap_or(std::ptr::null_mut())
 }
 
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeIngestNeuralFrame(
+    env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    depth_bytes: JByteArray,
+    depth_row_stride: jint,
+    depth_pixel_stride: jint,
+    conf_bytes: JByteArray,
+    conf_row_stride: jint,
+    conf_pixel_stride: jint,
+    dw: jint,
+    dh: jint,
+    neural_depth_arr: JFloatArray,
+    nd_w: jint,
+    nd_h: jint,
+    sem_bytes: JByteArray,
+    sem_w: jint,
+    sem_h: jint,
+    fx: jfloat,
+    fy: jfloat,
+    cx: jfloat,
+    cy: jfloat,
+    cam_matrix_arr: JFloatArray,
+) -> jint {
+    if handle <= 0 {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let eng_arc = match get_engine(handle) {
+            Some(e) => e,
+            None => return 0,
+        };
+        let mut cam_mat = [0.0f32; 16];
+        if env.get_float_array_region(&cam_matrix_arr, 0, &mut cam_mat).is_err() {
+            return 0;
+        }
+
+        let depth_vec: Vec<u8> = if !depth_bytes.is_null() {
+            env.convert_byte_array(&depth_bytes).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let conf_vec: Vec<u8> = if !conf_bytes.is_null() {
+            env.convert_byte_array(&conf_bytes).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let nd_vec: Vec<f32> = if !neural_depth_arr.is_null() {
+            match env.get_array_length(&neural_depth_arr) {
+                Ok(len) if len > 0 => {
+                    let mut buf = vec![0.0f32; len as usize];
+                    if env.get_float_array_region(&neural_depth_arr, 0, &mut buf).is_ok() {
+                        buf
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let sem_vec: Vec<u8> = if !sem_bytes.is_null() {
+            env.convert_byte_array(&sem_bytes).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let mut engine = match eng_arc.lock() {
+            Ok(g) => g,
+            Err(_) => return 0,
+        };
+        engine.ingest_neural_frame(
+            &depth_vec,
+            depth_row_stride.max(0) as usize,
+            depth_pixel_stride.max(0) as usize,
+            &conf_vec,
+            conf_row_stride.max(0) as usize,
+            conf_pixel_stride.max(0) as usize,
+            dw.max(0) as usize,
+            dh.max(0) as usize,
+            &nd_vec,
+            nd_w.max(0) as usize,
+            nd_h.max(0) as usize,
+            &sem_vec,
+            sem_w.max(0) as usize,
+            sem_h.max(0) as usize,
+            fx,
+            fy,
+            cx,
+            cy,
+            &cam_mat,
+        );
+        engine.confirmed_voxel_count() as jint
+    }))
+    .unwrap_or(0)
+}
+
 #[no_mangle]
 pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeIngestVerticalPlanes(
     env: JNIEnv,
@@ -2339,6 +2941,9 @@ mod tests {
                 mean_z: 0.0,
                 count: 0,
                 last_frame: 0,
+                sem_class: SEM_UNKNOWN,
+                sem_votes: 0,
+                _pad: 0,
             });
             cell.push(x, y, z, 0);
             if y < e.min_y { e.min_y = y; }
@@ -2407,6 +3012,9 @@ mod tests {
                     mean_z: 0.0,
                     count: 1,
                     last_frame: 0,
+                    sem_class: SEM_UNKNOWN,
+                    sem_votes: 0,
+                    _pad: 0,
                 },
             );
         }
@@ -2419,6 +3027,9 @@ mod tests {
                 mean_z: 0.0,
                 count: 3,
                 last_frame: 0,
+                sem_class: SEM_UNKNOWN,
+                sem_votes: 0,
+                _pad: 0,
             },
         );
         eng.frame_counter = 25;
@@ -2441,6 +3052,9 @@ mod tests {
                         mean_z: z as f32 * VOXEL_SIZE_M,
                         count: 2,
                         last_frame: 10,
+                        sem_class: SEM_UNKNOWN,
+                        sem_votes: 0,
+                        _pad: 0,
                     },
                 );
             }
@@ -2463,7 +3077,7 @@ mod tests {
 
     #[test]
     fn supports_200m2_walking_scan_with_near_camera_preview_and_3x_obj() {
-        assert_eq!(std::mem::size_of::<VoxelCell>(), 20);
+        assert_eq!(std::mem::size_of::<VoxelCell>(), 24);
         let mut eng = VoxelFusionEngine::new();
 
         let insert_confirmed = |e: &mut VoxelFusionEngine, x: f32, y: f32, z: f32| {
@@ -2476,6 +3090,9 @@ mod tests {
                     mean_z: z,
                     count: 2,
                     last_frame: 1,
+                    sem_class: SEM_UNKNOWN,
+                    sem_votes: 0,
+                    _pad: 0,
                 },
             );
             if y < e.min_y { e.min_y = y; }
@@ -2552,6 +3169,9 @@ mod tests {
                 mean_z: -1.5,
                 count: 1,
                 last_frame: 1,
+                sem_class: SEM_UNKNOWN,
+                sem_votes: 0,
+                _pad: 0,
             },
         );
         // Pared confirmada (count >= 2) a 3.0 m en -Z
@@ -2564,6 +3184,9 @@ mod tests {
                 mean_z: -3.0,
                 count: 3,
                 last_frame: 2,
+                sem_class: SEM_UNKNOWN,
+                sem_votes: 0,
+                _pad: 0,
             },
         );
 
@@ -2614,6 +3237,9 @@ mod tests {
                     mean_z: z,
                     count: 3,
                     last_frame: 5,
+                    sem_class: SEM_UNKNOWN,
+                    sem_votes: 0,
+                    _pad: 0,
                 },
             );
             if y < e.min_y { e.min_y = y; }
@@ -2644,5 +3270,110 @@ mod tests {
         let ops = eng.detect_wall_openings(&poly, 0.0, 2.4);
         assert!(ops.iter().any(|o| o.kind == "door" && o.wall_index == 0), "ops={ops:?}");
         assert!(ops.iter().any(|o| o.kind == "window" && o.wall_index == 0), "ops={ops:?}");
+    }
+
+    #[test]
+    fn neural_depth_calibration_recovers_exact_metric_scale_and_fills_blank_wall() {
+        let mut pairs = Vec::new();
+        // Relación real: inv_z = 0.25 * pred + 0.10
+        for i in 0..30 {
+            let pred = 0.4 + (i as f32) * 0.08;
+            let inv_z = 0.25 * pred + 0.10;
+            pairs.push((pred, inv_z));
+        }
+        // Inyectar 2 outliers extremos
+        pairs.push((1.0, 9.5));
+        pairs.push((2.0, 0.01));
+
+        let (a, b) = VoxelFusionEngine::calibrate_inverse_depth_affine(&pairs)
+            .expect("debe calibrar escala afín");
+        assert!((a - 0.25).abs() < 0.01, "a={a}");
+        assert!((b - 0.10).abs() < 0.01, "b={b}");
+
+        let mut eng = VoxelFusionEngine::new();
+        let w = 20usize;
+        let h = 20usize;
+        let mut depth = vec![0u8; w * h * 2];
+        let mut conf = vec![0u8; w * h];
+        let mut nd = vec![0.0f32; w * h];
+        let sem = vec![SEM_WALL; w * h];
+
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                // Mitad izquierda con Raw Depth HD (variando 1.5..4.0 m) para calibrar;
+                // mitad derecha SIN confianza (simula pared blanca lisa)
+                if x < 10 {
+                    let z_m = 1.5 + (x as f32) * 0.25;
+                    let d_mm = (z_m * 1000.0).round() as u16;
+                    let bytes = d_mm.to_le_bytes();
+                    depth[idx * 2] = bytes[0];
+                    depth[idx * 2 + 1] = bytes[1];
+                    conf[idx] = 200;
+                    nd[idx] = ((1.0 / z_m) - 0.10) / 0.25;
+                } else {
+                    // Pared blanca a exactamente 3.0 m
+                    conf[idx] = 0;
+                    nd[idx] = ((1.0 / 3.0) - 0.10) / 0.25;
+                }
+            }
+        }
+
+        let mat = identity_mat();
+        let updated = eng.ingest_neural_frame(
+            &depth, w * 2, 2, &conf, w, 1, w, h, &nd, w, h, &sem, w, h, 20.0, 20.0, 10.0, 10.0, &mat,
+        );
+        assert!(updated > 0);
+        assert!(eng.last_neural_calib.is_some());
+        // Verificar que se insertó vóxel neuronal en z ≈ -3.0 m (lado derecho en x > 0)
+        let has_blank_wall = eng.voxels.values().any(|c| c.mean_x > 0.2 && (c.mean_z + 3.0).abs() < 0.25 && c.sem_class == SEM_WALL);
+        assert!(has_blank_wall, "debe rellenar pared blanca en -3.0 m");
+    }
+
+    #[test]
+    fn semantic_cnn_excludes_tall_furniture_and_detects_closed_door() {
+        let mut eng = VoxelFusionEngine::new();
+        let ins = |e: &mut VoxelFusionEngine, x: f32, y: f32, z: f32, cls: u8| {
+            let key = VoxelFusionEngine::world_to_voxel(x, y, z);
+            e.voxels.insert(
+                key,
+                VoxelCell {
+                    mean_x: x,
+                    mean_y: y,
+                    mean_z: z,
+                    count: 3,
+                    last_frame: 5,
+                    sem_class: cls,
+                    sem_votes: 3,
+                    _pad: 0,
+                },
+            );
+            if y < e.min_y { e.min_y = y; }
+            if y > e.max_y { e.max_y = y; }
+            e.has_bounds = true;
+        };
+
+        // Muro norte sólido (z=0.0) con puerta CERRADA semántica en x=1.0..1.9 m
+        for xi in 0..=40 {
+            let x = xi as f32 * 0.10;
+            let cls = if (1.05..=1.85).contains(&x) { SEM_DOOR } else { SEM_WALL };
+            for yi in 4..=22 {
+                ins(&mut eng, x, yi as f32 * 0.10, 0.0, cls);
+            }
+        }
+        // Ropero alto en el centro (z=1.5 m) marcado como SEM_OBSTACLE -> debe ignorarse en muros
+        for xi in 10..=25 {
+            for yi in 4..=22 {
+                ins(&mut eng, xi as f32 * 0.10, yi as f32 * 0.10, 1.5, SEM_OBSTACLE);
+            }
+        }
+
+        let walls = eng.extract_live_wall_segments(Some(0.0), Some(2.4));
+        let hits_wardrobe = walls.iter().any(|w| ((w.z1 + w.z2) * 0.5 - 1.5).abs() < 0.25);
+        assert!(!hits_wardrobe, "no debe crear muro para el ropero marcado como SEM_OBSTACLE");
+
+        let poly = vec![(0, 0), (4000, 0), (4000, 3000), (0, 3000)];
+        let ops = eng.detect_wall_openings(&poly, 0.0, 2.4);
+        assert!(ops.iter().any(|o| o.kind == "door" && o.wall_index == 0), "debe detectar puerta cerrada por CNN: {ops:?}");
     }
 }

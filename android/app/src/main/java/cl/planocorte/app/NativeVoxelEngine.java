@@ -59,6 +59,28 @@ public class NativeVoxelEngine implements AutoCloseable {
         float floorY,
         int ceilingHeightMm
     );
+    private static native int nativeIngestNeuralFrame(
+        long handle,
+        byte[] depthBytes,
+        int depthRowStride,
+        int depthPixelStride,
+        byte[] confBytes,
+        int confRowStride,
+        int confPixelStride,
+        int dw,
+        int dh,
+        float[] neuralDepth,
+        int ndW,
+        int ndH,
+        byte[] semBytes,
+        int semW,
+        int semH,
+        float fx,
+        float fy,
+        float cx,
+        float cy,
+        float[] camMatrixColMajor
+    );
     private static native String nativeFinalizeJson(
         long handle,
         boolean hasFloorY,
@@ -143,6 +165,53 @@ public class NativeVoxelEngine implements AutoCloseable {
         if (handle == 0L) return new float[0];
         float[] quads = nativeGetLiveWalls(handle, hasFloorY, floorY, ceilingHeightMm);
         return quads != null ? quads : new float[0];
+    }
+
+    /** Fusiona inferencia neuronal (Depth Anything V2 + SegFormer ADE20K) calibrada con ARCore. */
+    public synchronized int ingestNeuralFrame(
+        byte[] depthBytes,
+        int depthRowStride,
+        int depthPixelStride,
+        byte[] confBytes,
+        int confRowStride,
+        int confPixelStride,
+        int dw,
+        int dh,
+        float[] neuralDepth,
+        int ndW,
+        int ndH,
+        byte[] semBytes,
+        int semW,
+        int semH,
+        float fx,
+        float fy,
+        float cx,
+        float cy,
+        float[] camMatrixColMajor
+    ) {
+        if (handle == 0L || camMatrixColMajor == null) return 0;
+        return nativeIngestNeuralFrame(
+            handle,
+            depthBytes,
+            depthRowStride,
+            depthPixelStride,
+            confBytes,
+            confRowStride,
+            confPixelStride,
+            dw,
+            dh,
+            neuralDepth,
+            ndW,
+            ndH,
+            semBytes,
+            semW,
+            semH,
+            fx,
+            fy,
+            cx,
+            cy,
+            camMatrixColMajor
+        );
     }
 
     public synchronized String finalizeToJson(
