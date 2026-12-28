@@ -66,12 +66,103 @@ function normalizePolygonOrigin(vertices: Point2D[], snapMm = 10): Point2D[] {
 }
 
 /**
- * Redimensiona el largo exacto del muro `wallIndex` (Pi -> Pj) preservando ángulos de 90°
- * en muros adyacentes cuando el contorno es ortogonal.
+ * Redimensiona el largo exacto del muro `wallIndex` (Pi -> Pj) y **cuadra a 90°** la cadena de
+ * muros adyacentes (evitando diagonales accidentales aunque haya pequeños desfases).
  * Si el muro conecta una esquina interior (nicho/L/U) con una pared exterior, mantiene fija
- * la pared exterior y mueve la esquina interior para no achicar ni deformar los muros largos.
+ * la pared exterior y mueve la esquina interior.
  */
 export function resizeRoomWallLength(
+  vertices: Point2D[],
+  wallIndex: number,
+  targetMm: number,
+  snapMm = 10
+): Point2D[] {
+  const n = vertices.length;
+  if (n < 3 || wallIndex < 0 || wallIndex >= n || !Number.isFinite(targetMm) || targetMm < 200) {
+    return vertices.map((v) => ({ ...v }));
+  }
+  const j = (wallIndex + 1) % n;
+  const a = vertices[wallIndex];
+  const b = vertices[j];
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const curLen = Math.hypot(dx, dy);
+  if (curLen < 10) return vertices.map((v) => ({ ...v }));
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const v of vertices) {
+    if (v.x < minX) minX = v.x;
+    if (v.x > maxX) maxX = v.x;
+    if (v.y < minY) minY = v.y;
+    if (v.y > maxY) maxY = v.y;
+  }
+  const isInterior = (v: Point2D) =>
+    v.x > minX + 25 && v.x < maxX - 25 && v.y > minY + 25 && v.y < maxY - 25;
+
+  const isHorizontal = Math.abs(dy) <= Math.max(40, Math.abs(dx) * 0.27);
+  const isVertical = Math.abs(dx) <= Math.max(40, Math.abs(dy) * 0.27);
+
+  const delta = targetMm - curLen;
+  const shiftX = (dx / curLen) * delta;
+  const shiftY = (dy / curLen) * delta;
+
+  const next = vertices.map((v) => ({ ...v }));
+  const moveFirst = isInterior(a) && !isInterior(b);
+  const moveIdx = moveFirst ? wallIndex : j;
+  const fixedIdx = moveFirst ? j : wallIndex;
+  const step = moveFirst ? -1 : 1;
+
+  if (moveFirst) {
+    next[moveIdx].x -= shiftX;
+    next[moveIdx].y -= shiftY;
+  } else {
+    next[moveIdx].x += shiftX;
+    next[moveIdx].y += shiftY;
+  }
+
+  if (isHorizontal) {
+    if (Math.abs(dy) <= 40) next[moveIdx].y = next[fixedIdx].y;
+    let curr = moveIdx;
+    for (let steps = 0; steps < n - 1; steps++) {
+      const nbr = (curr + step + n) % n;
+      if (nbr === fixedIdx) break;
+      const segDx = Math.abs(vertices[nbr].x - vertices[curr].x);
+      const segDy = Math.abs(vertices[nbr].y - vertices[curr].y);
+      if (segDx <= Math.max(120, segDy * 0.42)) {
+        next[nbr].x = next[moveIdx].x;
+        curr = nbr;
+      } else {
+        break;
+      }
+    }
+  } else if (isVertical) {
+    if (Math.abs(dx) <= 40) next[moveIdx].x = next[fixedIdx].x;
+    let curr = moveIdx;
+    for (let steps = 0; steps < n - 1; steps++) {
+      const nbr = (curr + step + n) % n;
+      if (nbr === fixedIdx) break;
+      const segDx = Math.abs(vertices[nbr].x - vertices[curr].x);
+      const segDy = Math.abs(vertices[nbr].y - vertices[curr].y);
+      if (segDy <= Math.max(120, segDx * 0.42)) {
+        next[nbr].y = next[moveIdx].y;
+        curr = nbr;
+      } else {
+        break;
+      }
+    }
+  }
+
+  return normalizePolygonOrigin(next, snapMm);
+}
+
+/**
+ * Ajusta únicamente el largo del muro `wallIndex` moviendo solo 1 esquina,
+ * sin propagar el desplazamiento a las demás paredes.
+ */
+export function resizeSingleWallOnly(
   vertices: Point2D[],
   wallIndex: number,
   targetMm: number,
@@ -105,32 +196,14 @@ export function resizeRoomWallLength(
   const delta = targetMm - curLen;
   const shiftX = (dx / curLen) * delta;
   const shiftY = (dy / curLen) * delta;
-
   const next = vertices.map((v) => ({ ...v }));
 
   if (isInterior(a) && !isInterior(b)) {
-    // Mantener fijo el borde exterior `b` y mover la esquina interior `a`
     next[wallIndex].x -= shiftX;
     next[wallIndex].y -= shiftY;
-    const prev = (wallIndex - 1 + n) % n;
-    if (prev !== j) {
-      if (Math.abs(dy) <= 25 && Math.abs(vertices[prev].x - a.x) <= 25) {
-        next[prev].x -= shiftX;
-      } else if (Math.abs(dx) <= 25 && Math.abs(vertices[prev].y - a.y) <= 25) {
-        next[prev].y -= shiftY;
-      }
-    }
   } else {
     next[j].x += shiftX;
     next[j].y += shiftY;
-    const k = (j + 1) % n;
-    if (k !== wallIndex) {
-      if (Math.abs(dy) <= 25 && Math.abs(vertices[k].x - b.x) <= 25) {
-        next[k].x += shiftX;
-      } else if (Math.abs(dx) <= 25 && Math.abs(vertices[k].y - b.y) <= 25) {
-        next[k].y += shiftY;
-      }
-    }
   }
 
   return normalizePolygonOrigin(next, snapMm);

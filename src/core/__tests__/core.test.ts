@@ -1828,3 +1828,28 @@ describe('v0.12.5 measure unit formatting and comma parsing (m / cm)', () => {
     expect(parseMeasureInputToMm('abc', 'm')).toBeNull();
   });
 });
+
+describe('v0.12.6 wall resize modes: Cuadrar paredes (90° chain) vs Solo este muro', () => {
+  it('squares slightly skewed adjacent walls back to 90° and supports single-wall resize', async () => {
+    const { resizeRoomWallLength, resizeSingleWallOnly } = await import('../roomBounds');
+    // Geometría en L con leve desfase de 60 mm en la pared vertical inferior
+    const skewedL = [
+      { x: 0, y: 0 },
+      { x: 2240, y: 0 },
+      { x: 2240, y: 4130 },
+      { x: 650, y: 4130 }, // desfasado +60 mm respecto a x=590
+      { x: 590, y: 1940 },
+      { x: 0, y: 1940 },
+    ];
+
+    const squared = resizeRoomWallLength(skewedL, 4, 480, 10);
+    // El muro vertical interior (P4 -> P3) queda exactamente a 90° (mismo X)
+    expect(squared[4].x).toBe(squared[3].x);
+    expect(squared[4].x).toBe(480);
+    expect(squared[1].x - squared[0].x).toBe(2240); // borde superior intacto
+
+    const single = resizeSingleWallOnly(skewedL, 4, 480, 10);
+    expect(single[4].x).toBe(480);
+    expect(single[3].x).toBe(650); // no movió la otra esquina
+  });
+});

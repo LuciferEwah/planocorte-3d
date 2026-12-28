@@ -38,7 +38,7 @@ import {
   formatWallLength,
   parseMeasureInputToMm,
   resizeRoomWallLength,
-  scaleRoomVerticesProportional,
+  resizeSingleWallOnly,
   type MeasureUnit,
 } from '../core/roomBounds';
 import type { CustomModel, Point2D, WallOpening } from '../core/types';
@@ -492,13 +492,13 @@ export function FreehandRoomSketcher({
     else setLocalUnit(next);
   };
 
-  const handleConfirmWallLength = (proportional: boolean) => {
+  const handleConfirmWallLength = (squareWalls: boolean) => {
     if (editingWallIdx === null || finalVertices.length < 3) return;
     const targetMm = parseMeasureInputToMm(editingWallMeters, unit);
     if (targetMm === null) return;
-    const nextVerts = proportional
-      ? scaleRoomVerticesProportional(finalVertices, editingWallIdx, targetMm, 10)
-      : resizeRoomWallLength(finalVertices, editingWallIdx, targetMm, 10);
+    const nextVerts = squareWalls
+      ? resizeRoomWallLength(finalVertices, editingWallIdx, targetMm, 10)
+      : resizeSingleWallOnly(finalVertices, editingWallIdx, targetMm, 10);
     const ox = extracted.originOffsetX;
     const oy = extracted.originOffsetY;
     const shifted = nextVerts.map((v) => ({ x: v.x + ox, y: v.y + oy }));
@@ -903,7 +903,7 @@ export function FreehandRoomSketcher({
             value={editingWallMeters}
             onChange={(e) => setEditingWallMeters(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') handleConfirmWallLength(false);
+              if (e.key === 'Enter') handleConfirmWallLength(true);
               if (e.key === 'Escape') setEditingWallIdx(null);
             }}
             aria-label={`Largo muro en ${unit === 'cm' ? 'centímetros' : 'metros'}`}
@@ -927,16 +927,18 @@ export function FreehandRoomSketcher({
           <button
             type="button"
             className="btn-primary compact"
-            onClick={() => handleConfirmWallLength(false)}
+            onClick={() => handleConfirmWallLength(true)}
+            title="Ajusta las paredes conectadas para que calcen rectas a 90°"
           >
-            Solo este muro
+            Cuadrar paredes
           </button>
           <button
             type="button"
             className="btn-secondary compact"
-            onClick={() => handleConfirmWallLength(true)}
+            onClick={() => handleConfirmWallLength(false)}
+            title="Cambia solo esta línea sin mover las otras paredes"
           >
-            Escalar todo
+            Solo este muro
           </button>
           <button
             type="button"

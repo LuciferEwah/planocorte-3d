@@ -7,7 +7,7 @@ import {
   parseMeasureInputToMm,
   removeCollinearRoomVertices,
   resizeRoomWallLength,
-  scaleRoomVerticesProportional,
+  resizeSingleWallOnly,
   type MeasureUnit,
 } from '../core/roomBounds';
 import { computeFloorAreaM2, computeWallLengthsMm, snapToGridMm } from '../core/webxr';
@@ -211,13 +211,13 @@ export function Floorplan2DEditor({
     else setLocalUnit(next);
   };
 
-  const handleApplyWallMeasure = (proportional: boolean) => {
+  const handleApplyWallMeasure = (squareWalls: boolean) => {
     if (editingWallIdx === null || !onChangeRoom) return;
     const targetMm = parseMeasureInputToMm(editingWallMeters, unit);
     if (targetMm === null) return;
-    const nextVerts = proportional
-      ? scaleRoomVerticesProportional(room.vertices, editingWallIdx, targetMm, snapStepMm)
-      : resizeRoomWallLength(room.vertices, editingWallIdx, targetMm, snapStepMm);
+    const nextVerts = squareWalls
+      ? resizeRoomWallLength(room.vertices, editingWallIdx, targetMm, snapStepMm)
+      : resizeSingleWallOnly(room.vertices, editingWallIdx, targetMm, snapStepMm);
     onChangeRoom({ ...room, vertices: nextVerts }, { coalesce: false });
     setEditingWallIdx(null);
   };
@@ -690,7 +690,7 @@ export function Floorplan2DEditor({
             value={editingWallMeters}
             onChange={(e) => setEditingWallMeters(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') handleApplyWallMeasure(false);
+              if (e.key === 'Enter') handleApplyWallMeasure(true);
               if (e.key === 'Escape') setEditingWallIdx(null);
             }}
             aria-label={`Largo en ${unit === 'cm' ? 'centímetros' : 'metros'}`}
@@ -714,16 +714,18 @@ export function Floorplan2DEditor({
           <button
             type="button"
             className="btn-primary compact"
-            onClick={() => handleApplyWallMeasure(false)}
+            onClick={() => handleApplyWallMeasure(true)}
+            title="Ajusta las paredes conectadas para que calcen rectas a 90°"
           >
-            Aplicar muro
+            Cuadrar paredes
           </button>
           <button
             type="button"
             className="btn-secondary compact"
-            onClick={() => handleApplyWallMeasure(true)}
+            onClick={() => handleApplyWallMeasure(false)}
+            title="Cambia solo esta línea sin mover las otras paredes"
           >
-            Escalar todo
+            Solo este muro
           </button>
           <button
             type="button"
