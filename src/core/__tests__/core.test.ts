@@ -1853,3 +1853,41 @@ describe('v0.12.6 wall resize modes: Cuadrar paredes (90° chain) vs Solo este m
     expect(single[3].x).toBe(650); // no movió la otra esquina
   });
 });
+
+describe('v0.12.7 T-junction split, dangling tail trim & 90° magnetic corner drag', () => {
+  it('splits T-junctions, trims dangling tails & snaps dragged corners to 90°', async () => {
+    const {
+      moveSketchCornerWithSnap,
+      removeDanglingSketchSegments,
+      snapAndMergeSegments,
+    } = await import('../freehandSketch');
+
+    // Pared vertical larga con cola superior + 3 lados de rectángulo
+    let segs = snapAndMergeSegments(
+      [
+        { id: 'v1', a: { x: 0, y: 0 }, b: { x: 0, y: 3000 } },
+        { id: 'b1', a: { x: 0, y: 3000 }, b: { x: 2000, y: 3000 } },
+        { id: 'v2', a: { x: 2000, y: 3000 }, b: { x: 2000, y: 1000 } },
+      ],
+      [{ a: { x: 2000, y: 1000 }, b: { x: 0, y: 1000 } }],
+      200
+    );
+    // La pared vertical (0,0)->(0,3000) se dividió en (0,1000): ahora hay 5 tramos
+    expect(segs.length).toBe(5);
+
+    // Recortar sobrantes deja solo el rectángulo cerrado de 4 muros
+    const trimmed = removeDanglingSketchSegments(segs);
+    expect(trimmed.length).toBe(4);
+
+    // Arrastrar esquina cercana a x=2000 imanta exactamente a 2000 con guía verde
+    const moved = moveSketchCornerWithSnap(
+      trimmed,
+      { x: 2000, y: 1000 },
+      { x: 2045, y: 980 },
+      100
+    );
+    expect(moved.guideX).toBe(2000);
+    expect(moved.guideY).toBe(1000);
+    expect(moved.snappedPt).toEqual({ x: 2000, y: 1000 });
+  });
+});

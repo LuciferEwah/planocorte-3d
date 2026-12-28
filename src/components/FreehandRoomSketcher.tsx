@@ -11,7 +11,9 @@ import {
   Plus,
   Redo2,
   RotateCcw,
+  Scissors,
   Sparkles,
+  Trash2,
   Undo2,
   X,
 } from 'lucide-react';
@@ -21,8 +23,10 @@ import {
   createEmptySketchHistory,
   extractClosedRoomFromSketch,
   fitSketchCameraToSegments,
+  moveSketchCornerWithSnap,
   panSketchCamera,
   redoSketchHistory,
+  removeDanglingSketchSegments,
   SKETCH_DEFAULT_VIEW_MM,
   sketchObstaclesToCustomModels,
   snapAndMergeSegments,
@@ -31,6 +35,7 @@ import {
   zoomSketchCameraAt,
   type SketchCamera,
   type SketchHistoryState,
+  type SketchSegment,
   type SketchSnapshot,
 } from '../core/freehandSketch';
 import {
@@ -66,7 +71,30 @@ interface FreehandRoomSketcherProps {
   }) => void;
 }
 
-type SketchTool = 'pan' | 'wall' | 'pillar' | 'builtin' | 'door';
+type SketchTool = 'pan' | 'wall' | 'erase' | 'pillar' | 'builtin' | 'door';
+
+const SKETCH_DRAFT_KEY = 'planocorte-3d-sketch-draft-v1';
+
+interface StoredSketchDraft {
+  spaceName?: string;
+  ceilingM?: string;
+  present?: SketchSnapshot;
+}
+
+function loadSketchDraft(): StoredSketchDraft | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(SKETCH_DRAFT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredSketchDraft;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const p = parsed.present;
+    if (!p || !Array.isArray(p.segments) || !Array.isArray(p.obstacles)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 export function FreehandRoomSketcher({
   initialCeilingHeightMm,
@@ -76,21 +104,52 @@ export function FreehandRoomSketcher({
   onChangeMeasureUnit,
   onApply,
 }: FreehandRoomSketcherProps) {
+  const [initialDraft] = useState<StoredSketchDraft | null>(loadSketchDraft);
   const [localUnit, setLocalUnit] = useState<MeasureUnit>('m');
   const unit: MeasureUnit = propUnit ?? localUnit;
-  const [spaceName, setSpaceName] = useState('Plano dibujado');
+  const [spaceName, setSpaceName] = useState(
+    initialDraft?.spaceName?.trim() || 'Plano dibujado'
+  );
   const [ceilingM, setCeilingM] = useState(
-    ((initialCeilingHeightMm || 2400) / 1000).toFixed(2).replace('.', ',')
+    initialDraft?.ceilingM || ((initialCeilingHeightMm || 2400) / 1000).toFixed(2).replace('.', ',')
   );
   const [tool, setTool] = useState<SketchTool>('pan');
-  const [cam, setCam] = useState<SketchCamera>({ x: 0, y: 0, size: SKETCH_DEFAULT_VIEW_MM });
+  const [cam, setCam] = useState<SketchCamera>(() =>
+    initialDraft?.present?.segments?.length
+      ? fitSketchCameraToSegments(initialDraft.present.segments)
+      : { x: 0, y: 0, size: SKETCH_DEFAULT_VIEW_MM }
+  );
   const [autoStraighten, setAutoStraighten] = useState(true);
-  const [sketchHist, setSketchHist] = useState<SketchHistoryState>(createEmptySketchHistory);
+  const [sketchHist, setSketchHist] = useState<SketchHistoryState>(() => {
+    const base = createEmptySketchHistory();
+    if (initialDraft?.present) {
+      return {
+        ...base,
+        present: {
+          segments: initialDraft.present.segments,
+          obstacles: initialDraft.present.obstacles,
+          stampedDoors: Array.isArray(initialDraft.present.stampedDoors)
+            ? initialDraft.present.stampedDoors
+            : [],
+          scaleOverride: initialDraft.present.scaleOverride ?? null,
+        },
+      };
+    }
+    return base;
+  });
   const { segments, obstacles, stampedDoors, scaleOverride } = sketchHist.present;
   const canUndo = sketchHist.past.length > 0;
   const canRedo = sketchHist.future.length > 0;
   const [activeStroke, setActiveStroke] = useState<Point2D[]>([]);
   const [liveCursorPt, setLiveCursorPt] = useState<Point2D | null>(null);
+  const [selectedSegId, setSelectedSegId] = useState<string | null>(null);
+  const [selectedObstacleId, setSelectedObstacleId] = useState<string | null>(null);
+  const [dragCornerState, setDragCornerState] = useState<{
+    previewSegments: SketchSegment[];
+    guideX: number | null;
+    guideY: number | null;
+  } | null>(null);
+  const [draftSaved, setDraftSaved] = useState(Boolean(initialDraft?.present?.segments?.length));
   const [activeObstacleBox, setActiveObstacleBox] = useState<{
     x1: number;
     y1: number;
@@ -139,6 +198,7 @@ export function FreehandRoomSketcher({
   const camRef = useRef<SketchCamera>(cam);
   camRef.current = cam;
   const activeStrokeRef = useRef<Point2D[]>([]);
+  const dragCornerRef = useRef<{ origin: Point2D; latestSegments: SketchSegment[] } | null>(null);
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchStateRef = useRef<{ dist: number; midX: number; midY: number } | null>(null);
   const wasMultiTouchRef = useRef(false);
@@ -189,7 +249,85 @@ export function FreehandRoomSketcher({
     return () => svg.removeEventListener('wheel', onWheel);
   }, []);
 
+  // Auto-guardado local del borrador para no perder lo dibujado al recargar o cambiar pestaña
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        if (segments.length === 0 && obstacles.length === 0) {
+          window.localStorage.removeItem(SKETCH_DRAFT_KEY);
+          setDraftSaved(false);
+        } else {
+          window.localStorage.setItem(
+            SKETCH_DRAFT_KEY,
+            JSON.stringify({ spaceName, ceilingM, present: sketchHist.present })
+          );
+          setDraftSaved(true);
+        }
+      } catch {
+        // Ignorar si storage está lleno
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [spaceName, ceilingM, sketchHist.present, segments.length, obstacles.length]);
+
+  useEffect(() => {
+    if (selectedSegId && !segments.some((s) => s.id === selectedSegId)) {
+      setSelectedSegId(null);
+    }
+    if (selectedObstacleId && !obstacles.some((o) => o.id === selectedObstacleId)) {
+      setSelectedObstacleId(null);
+    }
+  }, [segments, obstacles, selectedSegId, selectedObstacleId]);
+
+  const handleDeleteSegment = useCallback(
+    (id: string) => {
+      commitSketch((cur) => ({
+        ...cur,
+        segments: cur.segments.filter((s) => s.id !== id),
+        stampedDoors: [],
+        scaleOverride: null,
+      }));
+      setSelectedSegId(null);
+    },
+    [commitSketch]
+  );
+
+  const handleDeleteObstacle = useCallback(
+    (id: string) => {
+      commitSketch((cur) => ({
+        ...cur,
+        obstacles: cur.obstacles.filter((o) => o.id !== id),
+      }));
+      setSelectedObstacleId(null);
+    },
+    [commitSketch]
+  );
+
+  // Teclas Supr/Backspace borran la línea o volumen seleccionado; Esc deselecciona
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedSegId) {
+          e.preventDefault();
+          handleDeleteSegment(selectedSegId);
+        } else if (selectedObstacleId) {
+          e.preventDefault();
+          handleDeleteObstacle(selectedObstacleId);
+        }
+      } else if (e.key === 'Escape') {
+        setSelectedSegId(null);
+        setSelectedObstacleId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedSegId, selectedObstacleId, handleDeleteSegment, handleDeleteObstacle]);
+
   const extracted = useMemo(() => extractClosedRoomFromSketch(segments, 10), [segments]);
+  const cleanedDangles = useMemo(() => removeDanglingSketchSegments(segments), [segments]);
+  const danglingCount = extracted.closed ? Math.max(0, segments.length - cleanedDangles.length) : 0;
   const finalVertices = scaleOverride?.vertices ?? extracted.vertices;
   const finalAreaM2 = finalVertices.length >= 3 ? computeFloorAreaM2(finalVertices) : 0;
 
@@ -201,8 +339,23 @@ export function FreehandRoomSketcher({
     };
   };
 
+  const handleCornerPointerDown = (pt: Point2D, e: React.PointerEvent<SVGCircleElement>) => {
+    if (tool !== 'pan') return;
+    e.stopPropagation();
+    svgRef.current?.setPointerCapture(e.pointerId);
+    dragCornerRef.current = { origin: { ...pt }, latestSegments: segments };
+    setSelectedSegId(null);
+    setSelectedObstacleId(null);
+    setEditingWallIdx(null);
+    setDragCornerState({ previewSegments: segments, guideX: null, guideY: null });
+  };
+
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
-    if ((e.target as HTMLElement)?.dataset?.wallLabel && activePointersRef.current.size === 0) {
+    const target = e.target as HTMLElement | null;
+    if (
+      (target?.dataset?.wallLabel || target?.dataset?.sketchSeg || target?.dataset?.sketchOb) &&
+      activePointersRef.current.size === 0
+    ) {
       return;
     }
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -211,6 +364,8 @@ export function FreehandRoomSketcher({
     // Si hay 2+ dedos: activar pinch-zoom/pan y cancelar cualquier trazo en curso
     if (activePointersRef.current.size >= 2) {
       wasMultiTouchRef.current = true;
+      dragCornerRef.current = null;
+      setDragCornerState(null);
       activeStrokeRef.current = [];
       setActiveStroke([]);
       setLiveCursorPt(null);
@@ -225,7 +380,11 @@ export function FreehandRoomSketcher({
       return;
     }
 
-    if (tool === 'pan' || tool === 'door') {
+    if (tool === 'pan' || tool === 'door' || tool === 'erase') {
+      if (tool === 'pan') {
+        setSelectedSegId(null);
+        setSelectedObstacleId(null);
+      }
       panLastRef.current = { x: e.clientX, y: e.clientY };
       return;
     }
@@ -278,7 +437,21 @@ export function FreehandRoomSketcher({
     // No dibujar mientras quede 1 dedo apoyado después de pellizcar
     if (wasMultiTouchRef.current) return;
 
-    if ((tool === 'pan' || tool === 'door') && panLastRef.current) {
+    // Arrastrando esquina verde con imán a 90°
+    if (dragCornerRef.current) {
+      const targetPt = toWorldMm(e.clientX, e.clientY);
+      const snapMm = Math.max(90, camRef.current.size * 0.018);
+      const moved = moveSketchCornerWithSnap(segments, dragCornerRef.current.origin, targetPt, snapMm);
+      dragCornerRef.current.latestSegments = moved.segments;
+      setDragCornerState({
+        previewSegments: moved.segments,
+        guideX: moved.guideX,
+        guideY: moved.guideY,
+      });
+      return;
+    }
+
+    if ((tool === 'pan' || tool === 'door' || tool === 'erase') && panLastRef.current) {
       const dxNorm = (e.clientX - panLastRef.current.x) / scalePx;
       const dyNorm = (e.clientY - panLastRef.current.y) / scalePx;
       panLastRef.current = { x: e.clientX, y: e.clientY };
@@ -337,7 +510,15 @@ export function FreehandRoomSketcher({
     }
     pendingObstaclePtRef.current = null;
 
-    if (tool === 'pan' || tool === 'door') {
+    if (dragCornerRef.current) {
+      const finalSegs = dragCornerRef.current.latestSegments;
+      dragCornerRef.current = null;
+      setDragCornerState(null);
+      commitSketch((cur) => ({ ...cur, segments: finalSegs, scaleOverride: null }));
+      return;
+    }
+
+    if (tool === 'pan' || tool === 'door' || tool === 'erase') {
       panLastRef.current = null;
       return;
     }
@@ -566,9 +747,12 @@ export function FreehandRoomSketcher({
     <div className="card sketcher-card">
       <div className="card-header between">
         <div>
-          <h2 className="panel-title">Modo Dibujo a Mano</h2>
+          <h2 className="panel-title">
+            Modo Dibujo a Mano{' '}
+            {draftSaved && <span className="sketcher-saved-badge">Guardado local ✓</span>}
+          </h2>
           <span className="muted-text">
-            Usa 2 dedos para acercar/mover. Toca el pincel <strong>Paredes</strong> para dibujar.
+            Toca una línea para seleccionarla o borrarla. Arrastra esquinas verdes para cuadrar a 90°.
           </span>
         </div>
         <button type="button" className="measure-icon-btn small" onClick={onCancel} aria-label="Volver">
@@ -592,6 +776,31 @@ export function FreehandRoomSketcher({
         >
           <Pencil size={13} /> Paredes
         </button>
+        <button
+          type="button"
+          className={`chip-btn ${tool === 'erase' ? 'active-chip danger-chip' : ''}`}
+          onClick={() => setTool('erase')}
+          title="Toca cualquier línea o volumen para borrarlo"
+        >
+          <Trash2 size={13} /> Borrar
+        </button>
+        {danglingCount > 0 && (
+          <button
+            type="button"
+            className="chip-btn active-chip"
+            onClick={() =>
+              commitSketch((cur) => ({
+                ...cur,
+                segments: cleanedDangles,
+                stampedDoors: [],
+                scaleOverride: null,
+              }))
+            }
+            title="Recortar líneas sueltas que sobresalen del contorno"
+          >
+            <Scissors size={13} /> Recortar ({danglingCount})
+          </button>
+        )}
         <button
           type="button"
           className={`chip-btn ${tool === 'pillar' ? 'active-chip' : ''}`}
@@ -637,15 +846,17 @@ export function FreehandRoomSketcher({
             className="sketcher-mode-pill action"
             onClick={() => setTool('wall')}
           >
-            <Pencil size={12} /> Toca para dibujar
+            <Pencil size={12} /> Toca línea/punto o dibuja
           </button>
         ) : (
           <span className="sketcher-mode-pill">
             {tool === 'wall'
               ? 'Dibujando · 2 dedos = Zoom'
-              : tool === 'door'
-                ? 'Toca un muro · 2 dedos = Zoom'
-                : 'Arrastra caja · 2 dedos = Zoom'}
+              : tool === 'erase'
+                ? 'Borrar · Toca una línea'
+                : tool === 'door'
+                  ? 'Toca un muro · 2 dedos = Zoom'
+                  : 'Arrastra caja · 2 dedos = Zoom'}
           </span>
         )}
 
@@ -739,48 +950,149 @@ export function FreehandRoomSketcher({
           )}
 
           {/* Pilares / muebles fijos que no quitan perímetro exterior */}
-          {obstacles.map((ob) => (
-            <g key={ob.id}>
-              <rect
-                x={ob.xMm}
-                y={ob.yMm}
-                width={ob.widthMm}
-                height={ob.depthMm}
-                rx={40}
-                fill={ob.kind === 'pillar' ? 'rgba(100,116,139,0.55)' : 'rgba(245,158,11,0.32)'}
-                stroke={ob.kind === 'pillar' ? '#94a3b8' : '#f59e0b'}
-                strokeWidth={36}
-              />
-              <text
-                x={ob.xMm + ob.widthMm * 0.5}
-                y={ob.yMm + ob.depthMm * 0.5}
-                fill="#f8fafc"
-                fontSize={190}
-                fontWeight="700"
-                textAnchor="middle"
-                dominantBaseline="central"
+          {obstacles.map((ob) => {
+            const isSelOb = selectedObstacleId === ob.id;
+            return (
+              <g
+                key={ob.id}
+                data-sketch-ob={ob.id}
+                style={{ cursor: tool === 'erase' || tool === 'pan' ? 'pointer' : undefined }}
+                onClick={(e) => {
+                  if (tool === 'erase') {
+                    e.stopPropagation();
+                    handleDeleteObstacle(ob.id);
+                  } else if (tool === 'pan') {
+                    e.stopPropagation();
+                    setSelectedObstacleId(ob.id);
+                    setSelectedSegId(null);
+                    setEditingWallIdx(null);
+                  }
+                }}
               >
-                {ob.label}
-              </text>
-            </g>
-          ))}
+                <rect
+                  data-sketch-ob={ob.id}
+                  x={ob.xMm}
+                  y={ob.yMm}
+                  width={ob.widthMm}
+                  height={ob.depthMm}
+                  rx={40}
+                  fill={ob.kind === 'pillar' ? 'rgba(100,116,139,0.55)' : 'rgba(245,158,11,0.32)'}
+                  stroke={
+                    isSelOb || tool === 'erase'
+                      ? '#ef4444'
+                      : ob.kind === 'pillar'
+                        ? '#94a3b8'
+                        : '#f59e0b'
+                  }
+                  strokeWidth={isSelOb ? 58 : 36}
+                />
+                <text
+                  data-sketch-ob={ob.id}
+                  x={ob.xMm + ob.widthMm * 0.5}
+                  y={ob.yMm + ob.depthMm * 0.5}
+                  fill="#f8fafc"
+                  fontSize={190}
+                  fontWeight="700"
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  pointerEvents="none"
+                >
+                  {ob.label}
+                </text>
+              </g>
+            );
+          })}
 
-          {/* Segmentos de pared ya enderezados */}
-          {segments.map((s) => (
-            <g key={s.id}>
-              <line
-                x1={s.a.x}
-                y1={s.a.y}
-                x2={s.b.x}
-                y2={s.b.y}
-                stroke="#38bdf8"
-                strokeWidth={65 * scaleK}
-                strokeLinecap="round"
-              />
-              <circle cx={s.a.x} cy={s.a.y} r={85 * scaleK} fill="#22c55e" stroke="#0f172a" strokeWidth={24 * scaleK} />
-              <circle cx={s.b.x} cy={s.b.y} r={85 * scaleK} fill="#22c55e" stroke="#0f172a" strokeWidth={24 * scaleK} />
-            </g>
-          ))}
+          {/* Guías verdes de alineación a 90° al arrastrar una esquina */}
+          {dragCornerState?.guideX !== null && dragCornerState?.guideX !== undefined && (
+            <line
+              x1={dragCornerState.guideX}
+              y1={startGridY}
+              x2={dragCornerState.guideX}
+              y2={endGridY}
+              stroke="#22c55e"
+              strokeWidth={18 * scaleK}
+              strokeDasharray={`${90 * scaleK} ${65 * scaleK}`}
+              pointerEvents="none"
+            />
+          )}
+          {dragCornerState?.guideY !== null && dragCornerState?.guideY !== undefined && (
+            <line
+              x1={startGridX}
+              y1={dragCornerState.guideY}
+              x2={endGridX}
+              y2={dragCornerState.guideY}
+              stroke="#22c55e"
+              strokeWidth={18 * scaleK}
+              strokeDasharray={`${90 * scaleK} ${65 * scaleK}`}
+              pointerEvents="none"
+            />
+          )}
+
+          {/* Segmentos de pared (seleccionables, borrables y con esquinas arrastrables) */}
+          {(dragCornerState?.previewSegments ?? segments).map((s) => {
+            const isSel = selectedSegId === s.id;
+            const segStroke =
+              isSel ? '#f59e0b' : tool === 'erase' ? '#f87171' : '#38bdf8';
+            return (
+              <g key={s.id}>
+                <line
+                  x1={s.a.x}
+                  y1={s.a.y}
+                  x2={s.b.x}
+                  y2={s.b.y}
+                  stroke={segStroke}
+                  strokeWidth={(isSel ? 88 : 65) * scaleK}
+                  strokeLinecap="round"
+                  pointerEvents="none"
+                />
+                {/* Área táctil ancha para seleccionar o borrar la línea con facilidad */}
+                {(tool === 'pan' || tool === 'erase') && (
+                  <line
+                    data-sketch-seg={s.id}
+                    x1={s.a.x}
+                    y1={s.a.y}
+                    x2={s.b.x}
+                    y2={s.b.y}
+                    stroke="transparent"
+                    strokeWidth={260 * scaleK}
+                    strokeLinecap="round"
+                    style={{ cursor: 'pointer' }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (tool === 'erase') {
+                        handleDeleteSegment(s.id);
+                      } else {
+                        setSelectedSegId(s.id);
+                        setSelectedObstacleId(null);
+                        setEditingWallIdx(null);
+                      }
+                    }}
+                  />
+                )}
+                <circle
+                  cx={s.a.x}
+                  cy={s.a.y}
+                  r={(tool === 'pan' ? 98 : 85) * scaleK}
+                  fill="#22c55e"
+                  stroke="#0f172a"
+                  strokeWidth={24 * scaleK}
+                  className={tool === 'pan' ? 'sketcher-corner-handle' : undefined}
+                  onPointerDown={(e) => handleCornerPointerDown(s.a, e)}
+                />
+                <circle
+                  cx={s.b.x}
+                  cy={s.b.y}
+                  r={(tool === 'pan' ? 98 : 85) * scaleK}
+                  fill="#22c55e"
+                  stroke="#0f172a"
+                  strokeWidth={24 * scaleK}
+                  className={tool === 'pan' ? 'sketcher-corner-handle' : undefined}
+                  onPointerDown={(e) => handleCornerPointerDown(s.b, e)}
+                />
+              </g>
+            );
+          })}
 
           {/* Etiquetas de largo tocables en cada muro del polígono cerrado */}
           {extracted.closed &&
@@ -892,6 +1204,44 @@ export function FreehandRoomSketcher({
           )}
         </svg>
       </div>
+
+      {(selectedSegId || selectedObstacleId) && (() => {
+        const seg = selectedSegId ? segments.find((s) => s.id === selectedSegId) : null;
+        const ob = selectedObstacleId ? obstacles.find((o) => o.id === selectedObstacleId) : null;
+        if (!seg && !ob) return null;
+        return (
+          <div className="sketcher-select-bar" role="status">
+            <span>
+              {seg
+                ? `Línea seleccionada (${formatWallLength(Math.hypot(seg.b.x - seg.a.x, seg.b.y - seg.a.y), unit)})`
+                : `Seleccionado: ${ob?.label}`}
+            </span>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn-danger-compact"
+                onClick={() => {
+                  if (seg) handleDeleteSegment(seg.id);
+                  else if (ob) handleDeleteObstacle(ob.id);
+                }}
+              >
+                <Trash2 size={13} /> {seg ? 'Eliminar línea' : 'Eliminar'}
+              </button>
+              <button
+                type="button"
+                className="banner-close"
+                onClick={() => {
+                  setSelectedSegId(null);
+                  setSelectedObstacleId(null);
+                }}
+                aria-label="Deseleccionar"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {editingWallIdx !== null && (
         <div className="sketcher-inline-edit">

@@ -203,13 +203,32 @@ export function snapAndMergeSegments(
     }
     if (bestDist < snapRadiusMm) return bestPt;
 
-    // 2) Respaldo: proyectar sobre una pared existente (uniones en T)
-    for (const s of list) {
+    // 2) Respaldo: proyectar sobre una pared existente (uniones en T) y dividirla en ese punto
+    let splitIdx = -1;
+    let splitPt: Point2D | null = null;
+    for (let si = 0; si < list.length; si++) {
+      const s = list[si];
       const proj = projectOntoSegment(pt, s.a, s.b);
       if (proj.dist <= snapRadiusMm * 0.75 && proj.dist < bestDist) {
         bestDist = proj.dist;
-        bestPt = { x: Math.round(proj.point.x), y: Math.round(proj.point.y) };
+        const snappedOnSeg = { x: Math.round(proj.point.x), y: Math.round(proj.point.y) };
+        bestPt = snappedOnSeg;
+        const dA = Math.hypot(snappedOnSeg.x - s.a.x, snappedOnSeg.y - s.a.y);
+        const dB = Math.hypot(snappedOnSeg.x - s.b.x, snappedOnSeg.y - s.b.y);
+        if (dA >= 150 && dB >= 150) {
+          splitIdx = si;
+          splitPt = snappedOnSeg;
+        } else {
+          splitIdx = -1;
+          splitPt = null;
+        }
       }
+    }
+    if (splitIdx >= 0 && splitPt) {
+      const target = list[splitIdx];
+      const origB = { ...target.b };
+      target.b = { ...splitPt };
+      list.splice(splitIdx + 1, 0, { id: `sk-${segIdCounter++}`, a: { ...splitPt }, b: origB });
     }
     return bestPt;
   };
@@ -707,4 +726,156 @@ export function clientPointToSketchWorld(
     x: cam.x + ((clientX - rect.left - offsetX) / scale) * cam.size,
     y: cam.y + ((clientY - rect.top - offsetY) / scale) * cam.size,
   };
+}
+
+// ===== v0.12.7: Uniones en T, recorte de colas sueltas y arrastre de esquina con imán 90° =====
+function splitExistingTJunctions(segments: SketchSegment[], tolMm = 140): SketchSegment[] {
+  const list: SketchSegment[] = segments.map((s) => ({ id: s.id, a: { ...s.a }, b: { ...s.b } }));
+  let changed = true;
+  let guard = 0;
+
+  while (changed && guard < 40) {
+    changed = false;
+    guard += 1;
+    const endpoints: Point2D[] = [];
+    for (const s of list) {
+      endpoints.push(s.a, s.b);
+    }
+    outer: for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      for (const ep of endpoints) {
+        const dA = Math.hypot(ep.x - s.a.x, ep.y - s.a.y);
+        const dB = Math.hypot(ep.x - s.b.x, ep.y - s.b.y);
+        if (dA < 150 || dB < 150) continue;
+        const proj = projectOntoSegment(ep, s.a, s.b);
+        if (proj.dist <= tolMm) {
+          const splitPt = { x: Math.round(proj.point.x), y: Math.round(proj.point.y) };
+          if (
+            Math.hypot(splitPt.x - s.a.x, splitPt.y - s.a.y) >= 150 &&
+            Math.hypot(splitPt.x - s.b.x, splitPt.y - s.b.y) >= 150
+          ) {
+            const origB = { ...s.b };
+            s.b = { ...splitPt };
+            list.splice(i + 1, 0, { id: `sk-${segIdCounter++}`, a: { ...splitPt }, b: origB });
+            changed = true;
+            break outer;
+          }
+        }
+      }
+    }
+  }
+  return list;
+}
+
+/**
+ * Divide uniones en T y elimina iterativamente colas sueltas (extremos de grado 1) que
+ * sobresalen de un contorno cerrado. Si no queda un ciclo (>= 3 líneas), no borra nada.
+ */
+export function removeDanglingSketchSegments(
+  segments: SketchSegment[],
+  clusterMm = 160
+): SketchSegment[] {
+  if (segments.length < 4) return segments.map((s) => ({ id: s.id, a: { ...s.a }, b: { ...s.b } }));
+  let list = splitExistingTJunctions(segments, clusterMm);
+
+  let changed = true;
+  while (changed && list.length >= 3) {
+    changed = false;
+    const nodes: Array<{ sx: number; sy: number; count: number; degree: number }> = [];
+    const getNode = (pt: Point2D): number => {
+      for (let i = 0; i < nodes.length; i++) {
+        const cx = nodes[i].sx / nodes[i].count;
+        const cy = nodes[i].sy / nodes[i].count;
+        if (Math.hypot(pt.x - cx, pt.y - cy) <= clusterMm) {
+          nodes[i].sx += pt.x;
+          nodes[i].sy += pt.y;
+          nodes[i].count += 1;
+          return i;
+        }
+      }
+      nodes.push({ sx: pt.x, sy: pt.y, count: 1, degree: 0 });
+      return nodes.length - 1;
+    };
+
+    const mapped = list.map((s) => ({ s, u: getNode(s.a), v: getNode(s.b) }));
+    for (const m of mapped) {
+      if (m.u !== m.v) {
+        nodes[m.u].degree += 1;
+        nodes[m.v].degree += 1;
+      }
+    }
+
+    const filtered = mapped
+      .filter((m) => m.u !== m.v && nodes[m.u].degree >= 2 && nodes[m.v].degree >= 2)
+      .map((m) => m.s);
+
+    if (filtered.length < list.length) {
+      if (filtered.length < 3) {
+        return segments.map((s) => ({ id: s.id, a: { ...s.a }, b: { ...s.b } }));
+      }
+      list = filtered;
+      changed = true;
+    }
+  }
+  return list;
+}
+
+/**
+ * Mueve una esquina (y todos los extremos de líneas unidos a ella) aplicando imán a 90°
+ * respecto a las esquinas vecinas conectadas, devolviendo guías verdes si encajó.
+ */
+export function moveSketchCornerWithSnap(
+  segments: SketchSegment[],
+  originCorner: Point2D,
+  targetPt: Point2D,
+  snapRadiusMm = 120
+): {
+  segments: SketchSegment[];
+  snappedPt: Point2D;
+  guideX: number | null;
+  guideY: number | null;
+} {
+  const matchA: boolean[] = [];
+  const matchB: boolean[] = [];
+  const neighbors: Point2D[] = [];
+
+  for (const s of segments) {
+    const ma = Math.hypot(s.a.x - originCorner.x, s.a.y - originCorner.y) <= 60;
+    const mb = Math.hypot(s.b.x - originCorner.x, s.b.y - originCorner.y) <= 60;
+    matchA.push(ma);
+    matchB.push(mb);
+    if (ma && !mb) neighbors.push(s.b);
+    if (mb && !ma) neighbors.push(s.a);
+  }
+
+  let sx = targetPt.x;
+  let sy = targetPt.y;
+  let guideX: number | null = null;
+  let guideY: number | null = null;
+  let bestDx = snapRadiusMm + 1;
+  let bestDy = snapRadiusMm + 1;
+
+  for (const nb of neighbors) {
+    const dx = Math.abs(targetPt.x - nb.x);
+    if (dx <= snapRadiusMm && dx < bestDx) {
+      bestDx = dx;
+      sx = nb.x;
+      guideX = nb.x;
+    }
+    const dy = Math.abs(targetPt.y - nb.y);
+    if (dy <= snapRadiusMm && dy < bestDy) {
+      bestDy = dy;
+      sy = nb.y;
+      guideY = nb.y;
+    }
+  }
+
+  const snappedPt = { x: Math.round(sx), y: Math.round(sy) };
+  const updated = segments.map((s, i) => ({
+    id: s.id,
+    a: matchA[i] ? { ...snappedPt } : { ...s.a },
+    b: matchB[i] ? { ...snappedPt } : { ...s.b },
+  }));
+
+  return { segments: updated, snappedPt, guideX, guideY };
 }
