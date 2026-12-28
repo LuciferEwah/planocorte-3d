@@ -1778,3 +1778,31 @@ describe('v0.12.3 exact mouse-to-world projection on wide PC viewports', () => {
     expect(innerBottomRight.y).toBeCloseTo(SKETCH_DEFAULT_VIEW_MM, 4);
   });
 });
+
+describe('v0.12.4 inner-notch wall resize preserves outer room walls', () => {
+  it('moves the concave inner corner instead of shrinking the top outer wall', async () => {
+    const { resizeRoomWallLength } = await import('../roomBounds');
+    // Habitación en L de 1.54 × 2.90 m con nicho inferior-izquierdo de 0.59 × 1.41 m
+    const lRoom = [
+      { x: 0, y: 0 },       // P0 top-left (outer)
+      { x: 1540, y: 0 },    // P1 top-right (outer)
+      { x: 1540, y: 2900 }, // P2 bottom-right (outer)
+      { x: 590, y: 2900 },  // P3 bottom-inner (outer Y)
+      { x: 590, y: 1490 },  // P4 concave inner corner
+      { x: 0, y: 1490 },    // P5 left-outer
+    ];
+
+    // Editar muro P4 -> P5 (0.59 m -> 0.48 m)
+    const resized = resizeRoomWallLength(lRoom, 4, 480, 10);
+    const wallLen = (i: number) => {
+      const a = resized[i];
+      const b = resized[(i + 1) % resized.length];
+      return Math.round(Math.hypot(b.x - a.x, b.y - a.y));
+    };
+
+    expect(wallLen(0)).toBe(1540); // Muro superior intacto (no se achica)
+    expect(wallLen(1)).toBe(2900); // Muro derecho intacto
+    expect(wallLen(4)).toBe(480);  // Muro del nicho actualizado a 0.48 m
+    expect(wallLen(2)).toBe(1060); // Tramo inferior complementario (480 + 1060 = 1540)
+  });
+});

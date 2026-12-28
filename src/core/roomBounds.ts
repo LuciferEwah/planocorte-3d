@@ -68,6 +68,8 @@ function normalizePolygonOrigin(vertices: Point2D[], snapMm = 10): Point2D[] {
 /**
  * Redimensiona el largo exacto del muro `wallIndex` (Pi -> Pj) preservando ángulos de 90°
  * en muros adyacentes cuando el contorno es ortogonal.
+ * Si el muro conecta una esquina interior (nicho/L/U) con una pared exterior, mantiene fija
+ * la pared exterior y mueve la esquina interior para no achicar ni deformar los muros largos.
  */
 export function resizeRoomWallLength(
   vertices: Point2D[],
@@ -80,7 +82,6 @@ export function resizeRoomWallLength(
     return vertices.map((v) => ({ ...v }));
   }
   const j = (wallIndex + 1) % n;
-  const k = (j + 1) % n;
   const a = vertices[wallIndex];
   const b = vertices[j];
   const dx = b.x - a.x;
@@ -88,19 +89,47 @@ export function resizeRoomWallLength(
   const curLen = Math.hypot(dx, dy);
   if (curLen < 10) return vertices.map((v) => ({ ...v }));
 
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const v of vertices) {
+    if (v.x < minX) minX = v.x;
+    if (v.x > maxX) maxX = v.x;
+    if (v.y < minY) minY = v.y;
+    if (v.y > maxY) maxY = v.y;
+  }
+  const isInterior = (v: Point2D) =>
+    v.x > minX + 25 && v.x < maxX - 25 && v.y > minY + 25 && v.y < maxY - 25;
+
   const delta = targetMm - curLen;
   const shiftX = (dx / curLen) * delta;
   const shiftY = (dy / curLen) * delta;
 
   const next = vertices.map((v) => ({ ...v }));
-  next[j].x += shiftX;
-  next[j].y += shiftY;
 
-  if (k !== wallIndex) {
-    if (Math.abs(dy) <= 25 && Math.abs(vertices[k].x - b.x) <= 25) {
-      next[k].x += shiftX;
-    } else if (Math.abs(dx) <= 25 && Math.abs(vertices[k].y - b.y) <= 25) {
-      next[k].y += shiftY;
+  if (isInterior(a) && !isInterior(b)) {
+    // Mantener fijo el borde exterior `b` y mover la esquina interior `a`
+    next[wallIndex].x -= shiftX;
+    next[wallIndex].y -= shiftY;
+    const prev = (wallIndex - 1 + n) % n;
+    if (prev !== j) {
+      if (Math.abs(dy) <= 25 && Math.abs(vertices[prev].x - a.x) <= 25) {
+        next[prev].x -= shiftX;
+      } else if (Math.abs(dx) <= 25 && Math.abs(vertices[prev].y - a.y) <= 25) {
+        next[prev].y -= shiftY;
+      }
+    }
+  } else {
+    next[j].x += shiftX;
+    next[j].y += shiftY;
+    const k = (j + 1) % n;
+    if (k !== wallIndex) {
+      if (Math.abs(dy) <= 25 && Math.abs(vertices[k].x - b.x) <= 25) {
+        next[k].x += shiftX;
+      } else if (Math.abs(dx) <= 25 && Math.abs(vertices[k].y - b.y) <= 25) {
+        next[k].y += shiftY;
+      }
     }
   }
 

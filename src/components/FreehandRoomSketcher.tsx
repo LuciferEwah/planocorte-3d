@@ -23,7 +23,6 @@ import {
   fitSketchCameraToSegments,
   panSketchCamera,
   redoSketchHistory,
-  rescalePolygonByWall,
   SKETCH_DEFAULT_VIEW_MM,
   sketchObstaclesToCustomModels,
   snapAndMergeSegments,
@@ -34,6 +33,7 @@ import {
   type SketchHistoryState,
   type SketchSnapshot,
 } from '../core/freehandSketch';
+import { resizeRoomWallLength, scaleRoomVerticesProportional } from '../core/roomBounds';
 import type { CustomModel, Point2D, WallOpening } from '../core/types';
 import { computeFloorAreaM2 } from '../core/webxr';
 
@@ -461,22 +461,24 @@ export function FreehandRoomSketcher({
     setEditingWallMeters(lenM.toFixed(2));
   };
 
-  const handleConfirmWallLength = () => {
+  const handleConfirmWallLength = (proportional: boolean) => {
     if (editingWallIdx === null || finalVertices.length < 3) return;
     const meters = Number(editingWallMeters.replace(',', '.'));
-    if (!Number.isFinite(meters) || meters < 0.3 || meters > 40) return;
-    const a = finalVertices[editingWallIdx];
-    const b = finalVertices[(editingWallIdx + 1) % finalVertices.length];
-    const curLen = Math.hypot(b.x - a.x, b.y - a.y);
-    const nextVerts = rescalePolygonByWall(finalVertices, editingWallIdx, meters * 1000, 10);
-    const factor = curLen > 50 ? (meters * 1000) / curLen : 1;
+    if (!Number.isFinite(meters) || meters < 0.2 || meters > 40) return;
+    const nextVerts = proportional
+      ? scaleRoomVerticesProportional(finalVertices, editingWallIdx, meters * 1000, 10)
+      : resizeRoomWallLength(finalVertices, editingWallIdx, meters * 1000, 10);
+    const ox = extracted.originOffsetX;
+    const oy = extracted.originOffsetY;
+    const shifted = nextVerts.map((v) => ({ x: v.x + ox, y: v.y + oy }));
+    const pairs = shifted.map((pt, idx) => ({ a: pt, b: shifted[(idx + 1) % shifted.length] }));
+    const nextSegs = snapAndMergeSegments([], pairs, 10);
     commitSketch((cur) => ({
       ...cur,
-      scaleOverride: {
-        factor: (cur.scaleOverride?.factor ?? 1) * factor,
-        vertices: nextVerts,
-      },
+      segments: nextSegs,
+      scaleOverride: null,
     }));
+    setCam(fitSketchCameraToSegments(nextSegs));
     setEditingWallIdx(null);
   };
 
@@ -861,17 +863,40 @@ export function FreehandRoomSketcher({
 
       {editingWallIdx !== null && (
         <div className="sketcher-inline-edit">
-          <span>Largo real muro {editingWallIdx + 1} (m):</span>
+          <span>Muro {editingWallIdx + 1} (m):</span>
           <input
             type="number"
-            min={0.3}
+            min={0.2}
             max={40}
             step={0.05}
             value={editingWallMeters}
             onChange={(e) => setEditingWallMeters(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') handleConfirmWallLength(false);
+              if (e.key === 'Escape') setEditingWallIdx(null);
+            }}
           />
-          <button type="button" className="btn-primary" onClick={handleConfirmWallLength}>
-            Aplicar
+          <button
+            type="button"
+            className="btn-primary compact"
+            onClick={() => handleConfirmWallLength(false)}
+          >
+            Solo este muro
+          </button>
+          <button
+            type="button"
+            className="btn-secondary compact"
+            onClick={() => handleConfirmWallLength(true)}
+          >
+            Escalar todo
+          </button>
+          <button
+            type="button"
+            className="banner-close"
+            onClick={() => setEditingWallIdx(null)}
+            aria-label="Cerrar editor de muro"
+          >
+            <X size={15} />
           </button>
         </div>
       )}
