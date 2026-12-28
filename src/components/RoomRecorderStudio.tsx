@@ -1086,7 +1086,7 @@ export function RoomRecorderStudio({
           {!nativeAR?.available && (
             <p className="scanner-status-note">
               ¿Android? Para <strong>Espacio de Puntos 3D con Auto-VR + IA offline</strong>, instala el APK en{' '}
-              <strong>Releases v0.13.4</strong>.
+              <strong>Releases v0.13.5</strong>.
             </p>
           )}
           {statusMsg && <p className="scanner-status-note">{statusMsg}</p>}

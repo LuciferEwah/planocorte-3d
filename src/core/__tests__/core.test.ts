@@ -2291,3 +2291,61 @@ describe('v0.13.4 shape-first Video-to-3D orthogonal cleanup & shape presets', (
     expect(buildShapeFromDetectedBounds('u_shape', 4000, 3000).length).toBe(8);
   });
 });
+
+describe('v0.13.5 mixed neural/fallback frames resilience', () => {
+  it('reconstructs cleanly when some keyframes have neuralColumns and later frames fall back', async () => {
+    const { reconstructFromVideoFrames } = await import('../videoTo3D');
+    const w = 32;
+    const h = 24;
+    const makeRgba = (seed: number) => {
+      const buf = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          const luma = y < h * 0.55 ? 165 : 70;
+          const grad = ((x * 7 + y * 5 + seed * 11) % 25) - 12;
+          buf[i] = Math.max(0, Math.min(255, luma + grad));
+          buf[i + 1] = Math.max(0, Math.min(255, luma + grad));
+          buf[i + 2] = Math.max(0, Math.min(255, luma + grad));
+          buf[i + 3] = 255;
+        }
+      }
+      return buf;
+    };
+
+    const neuralCols = Array.from({ length: 8 }, (_, idx) => {
+      const yawRad = ((idx - 3.5) * 8 * Math.PI) / 180;
+      const dist = 2400;
+      return {
+        nx: (idx + 0.5) / 8,
+        boundaryNy: 0.55,
+        ceilingNy: 0.2,
+        source: 'both' as const,
+        kind: 'wall' as const,
+        distanceMm: dist,
+        worldXMm: Math.round(Math.cos(yawRad) * dist),
+        worldYMm: Math.round(Math.sin(yawRad) * dist),
+        confidence: 0.9,
+      };
+    });
+
+    const frames = [
+      { rgba: makeRgba(1), width: w, height: h, timeSec: 0, sharpness: 120, neuralColumns: neuralCols, usedNeuralDepth: true },
+      { rgba: makeRgba(2), width: w, height: h, timeSec: 0.8, sharpness: 110, neuralColumns: neuralCols, usedNeuralDepth: true },
+      // Simula timeout/fallback neuronal en los frames siguientes
+      { rgba: makeRgba(3), width: w, height: h, timeSec: 1.6, sharpness: 95 },
+      { rgba: makeRgba(4), width: w, height: h, timeSec: 2.4, sharpness: 105 },
+    ];
+
+    const report = reconstructFromVideoFrames(frames, {
+      cameraHeightMm: 1500,
+      ceilingHeightMm: 2400,
+      durationSec: 3.2,
+    });
+
+    expect(report.vertices.length).toBeGreaterThanOrEqual(4);
+    expect(report.areaM2).toBeGreaterThan(0);
+    expect(report.usedNeuralDepth).toBe(true);
+    expect(report.keyframesUsed).toBe(4);
+  });
+});

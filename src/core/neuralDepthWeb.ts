@@ -207,8 +207,20 @@ export class NeuralDepthClient {
   private statusListener: ((s: NeuralDepthStatus) => void) | null = null;
   private busy = false;
   private initPromise: Promise<boolean> | null = null;
+  private initTimer: ReturnType<typeof setTimeout> | null = null;
   private nextRequestId = 1;
-  private pending = new Map<number, (map: NeuralDepthMap | null) => void>();
+  private pending = new Map<
+    number,
+    { resolve: (map: NeuralDepthMap | null) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+
+  private clearPending(result: NeuralDepthMap | null = null): void {
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.resolve(result);
+    }
+    this.pending.clear();
+  }
 
   private ensureWorker(): Worker {
     if (!this.worker) {
@@ -222,18 +234,27 @@ export class NeuralDepthClient {
           this.status = msg.status;
           this.statusListener?.(msg.status);
         } else if (msg.type === 'init_done') {
+          if (this.initTimer !== null) {
+            clearTimeout(this.initTimer);
+            this.initTimer = null;
+          }
           this.status = msg.status;
           this.statusListener?.(msg.status);
         } else if (msg.type === 'result') {
           this.busy = false;
-          const resolve = this.pending.get(msg.requestId);
-          if (resolve) {
+          const entry = this.pending.get(msg.requestId);
+          if (entry) {
             this.pending.delete(msg.requestId);
-            resolve(msg.map);
+            clearTimeout(entry.timer);
+            entry.resolve(msg.map);
           }
         }
       };
       this.worker.onerror = () => {
+        if (this.initTimer !== null) {
+          clearTimeout(this.initTimer);
+          this.initTimer = null;
+        }
         this.busy = false;
         this.status = {
           state: 'error',
@@ -241,8 +262,7 @@ export class NeuralDepthClient {
           message: 'Error iniciando el motor neuronal de profundidad.',
         };
         this.statusListener?.(this.status);
-        for (const resolve of this.pending.values()) resolve(null);
-        this.pending.clear();
+        this.clearPending(null);
       };
     }
     return this.worker;
@@ -256,7 +276,7 @@ export class NeuralDepthClient {
     return this.busy;
   }
 
-  public init(onStatus?: (s: NeuralDepthStatus) => void): Promise<boolean> {
+  public init(onStatus?: (s: NeuralDepthStatus) => void, timeoutMs = 25_000): Promise<boolean> {
     if (onStatus) this.statusListener = onStatus;
     if (this.status.state === 'ready') return Promise.resolve(true);
     if (this.initPromise) return this.initPromise;
@@ -266,12 +286,34 @@ export class NeuralDepthClient {
     this.statusListener?.(this.status);
 
     this.initPromise = new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (this.initTimer !== null) {
+          clearTimeout(this.initTimer);
+          this.initTimer = null;
+        }
+        worker.removeEventListener('message', onMsg);
+        resolve(ok);
+      };
       const onMsg = (evt: MessageEvent<WorkerOutMsg>) => {
         if (evt.data?.type === 'init_done') {
-          worker.removeEventListener('message', onMsg);
-          resolve(evt.data.ok);
+          finish(evt.data.ok);
         }
       };
+      this.initTimer = setTimeout(() => {
+        const timeoutStatus: NeuralDepthStatus = {
+          state: 'error',
+          progressPct: 0,
+          message: 'Tiempo agotado cargando IA neuronal',
+        };
+        this.status = timeoutStatus;
+        this.statusListener?.(timeoutStatus);
+        this.dispose();
+        this.status = timeoutStatus;
+        finish(false);
+      }, timeoutMs);
       worker.addEventListener('message', onMsg);
       worker.postMessage({ type: 'init' });
     });
@@ -282,7 +324,8 @@ export class NeuralDepthClient {
   public estimateFromRgba(
     rgba: Uint8ClampedArray,
     width: number,
-    height: number
+    height: number,
+    timeoutMs = 10_000
   ): Promise<NeuralDepthMap | null> {
     if (this.status.state !== 'ready' || this.busy || !this.worker) {
       return Promise.resolve(null);
@@ -292,7 +335,28 @@ export class NeuralDepthClient {
     const copy = new Uint8ClampedArray(rgba);
 
     return new Promise<NeuralDepthMap | null>((resolve) => {
-      this.pending.set(requestId, resolve);
+      const timer = setTimeout(() => {
+        const entry = this.pending.get(requestId);
+        if (!entry) return;
+        this.pending.delete(requestId);
+        this.busy = false;
+        const timeoutStatus: NeuralDepthStatus = {
+          state: 'error',
+          progressPct: 0,
+          message: 'Tiempo agotado en IA neuronal',
+        };
+        const listener = this.statusListener;
+        this.clearPending(null);
+        if (this.worker) {
+          this.worker.terminate();
+          this.worker = null;
+        }
+        this.initPromise = null;
+        this.status = timeoutStatus;
+        listener?.(timeoutStatus);
+        entry.resolve(null);
+      }, timeoutMs);
+      this.pending.set(requestId, { resolve, timer });
       this.worker!.postMessage(
         { type: 'estimate', requestId, rgba: copy, width, height },
         [copy.buffer]
@@ -301,8 +365,11 @@ export class NeuralDepthClient {
   }
 
   public dispose(): void {
-    for (const resolve of this.pending.values()) resolve(null);
-    this.pending.clear();
+    if (this.initTimer !== null) {
+      clearTimeout(this.initTimer);
+      this.initTimer = null;
+    }
+    this.clearPending(null);
     if (this.worker) {
       this.worker.terminate();
       this.worker = null;

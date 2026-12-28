@@ -670,6 +670,7 @@ export async function processVideoFileTo3D(
   opts: {
     cameraHeightMm: number;
     ceilingHeightMm: number;
+    signal?: AbortSignal;
     estimateDepth?: (rgba: Uint8ClampedArray, w: number, h: number) => Promise<NeuralDepthMap | null>;
   },
   onProgress?: (stage: string, pct: number) => void
@@ -708,6 +709,9 @@ export async function processVideoFileTo3D(
     const gray = new Uint8Array(w * h);
 
     for (let i = 0; i < maxCandidates; i++) {
+      if (opts.signal?.aborted) {
+        throw new Error('Proceso cancelado.');
+      }
       const t = (i / Math.max(1, maxCandidates - 1)) * Math.max(0.1, durationSec - 0.1);
       onProgress?.('Extrayendo frames nítidos...', Math.round((i / maxCandidates) * 55));
 
@@ -738,14 +742,26 @@ export async function processVideoFileTo3D(
 
     onProgress?.('Seleccionando frames más nítidos...', 58);
     await new Promise<void>((r) => window.setTimeout(r, 0));
-    const maxKeyframes = opts.estimateDepth ? 18 : 36;
+    if (opts.signal?.aborted) {
+      throw new Error('Proceso cancelado.');
+    }
+    const maxKeyframes = opts.estimateDepth ? 10 : 36;
     const sharp = selectSharpKeyframes(candidates, maxKeyframes);
 
     if (opts.estimateDepth && sharp.length > 0) {
       const preTracker = new VisualRoomTracker();
       let preYaw = 0;
       let prePitch = 8;
+      const neuralStartMs = Date.now();
+      let neuralAborted = false;
       for (let i = 0; i < sharp.length; i++) {
+        if (opts.signal?.aborted) {
+          throw new Error('Proceso cancelado.');
+        }
+        if (neuralAborted || Date.now() - neuralStartMs > 22_000) {
+          onProgress?.('Usando estimación geométrica rápida (IA omitida)...', 90);
+          break;
+        }
         const kf = sharp[i];
         onProgress?.(
           `Calculando profundidad neuronal (${i + 1}/${sharp.length})...`,
@@ -761,16 +777,22 @@ export async function processVideoFileTo3D(
           }
         }
         const depthMap = await opts.estimateDepth(kf.rgba, kf.width, kf.height);
-        if (depthMap) {
-          kf.neuralColumns = extractWallColumnsFromDepthMap(
-            depthMap,
-            [],
-            opts.cameraHeightMm,
-            { yawDeg: preYaw, pitchDownDeg: prePitch, ceilingHeightMm: opts.ceilingHeightMm },
-            24
-          );
-          kf.usedNeuralDepth = true;
+        if (opts.signal?.aborted) {
+          throw new Error('Proceso cancelado.');
         }
+        if (!depthMap) {
+          neuralAborted = true;
+          onProgress?.('IA lenta o no disponible, continuando en modo rápido...', 88);
+          continue;
+        }
+        kf.neuralColumns = extractWallColumnsFromDepthMap(
+          depthMap,
+          [],
+          opts.cameraHeightMm,
+          { yawDeg: preYaw, pitchDownDeg: prePitch, ceilingHeightMm: opts.ceilingHeightMm },
+          24
+        );
+        kf.usedNeuralDepth = true;
       }
     } else {
       onProgress?.('Fusionando vistas 3D y paleta CIELAB...', 78);

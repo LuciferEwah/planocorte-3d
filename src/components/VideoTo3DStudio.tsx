@@ -75,6 +75,20 @@ export function VideoTo3DStudio({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const captureInputRef = useRef<HTMLInputElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const activeNeuralRef = useRef<NeuralDepthClient | null>(null);
+
+  const handleCancelProcessing = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    activeNeuralRef.current?.dispose();
+    activeNeuralRef.current = null;
+    setBusy(false);
+    setProgressPct(0);
+    setProgressStage('Cancelado.');
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    if (captureInputRef.current) captureInputRef.current.value = '';
+  };
 
   const activeAreaM2 = useMemo(
     () => (activeVertices.length >= 3 ? computeFloorAreaM2(activeVertices) : 0),
@@ -103,7 +117,10 @@ export function VideoTo3DStudio({
     setBusy(true);
     setProgressPct(5);
     setProgressStage('Analizando forma de la pieza...');
+    const controller = new AbortController();
+    abortRef.current = controller;
     const neuralClient = useNeuralDepth ? new NeuralDepthClient() : null;
+    activeNeuralRef.current = neuralClient;
     try {
       let estimateDepth:
         | ((rgba: Uint8ClampedArray, w: number, h: number) => Promise<import('../core/neuralDepthWeb').NeuralDepthMap | null>)
@@ -111,11 +128,13 @@ export function VideoTo3DStudio({
       if (neuralClient) {
         setProgressStage('Cargando IA de profundidad real (Depth Anything V2)...');
         const ok = await neuralClient.init((st) => {
+          if (controller.signal.aborted) return;
           if (st.state === 'loading') {
             setProgressStage(st.message || `Descargando IA: ${st.progressPct}%`);
             setProgressPct(Math.min(35, Math.max(5, Math.round(st.progressPct * 0.35))));
           }
         });
+        if (controller.signal.aborted) return;
         if (ok) {
           estimateDepth = (rgba, w, h) => neuralClient.estimateFromRgba(rgba, w, h);
         } else {
@@ -126,20 +145,32 @@ export function VideoTo3DStudio({
       const ceilMm = Math.round((Number(ceilingM.replace(',', '.')) || 2.4) * 1000);
       const res = await processVideoFileTo3D(
         file,
-        { cameraHeightMm: camMm, ceilingHeightMm: ceilMm, estimateDepth },
+        { cameraHeightMm: camMm, ceilingHeightMm: ceilMm, signal: controller.signal, estimateDepth },
         (stage, pct) => {
+          if (controller.signal.aborted) return;
           setProgressStage(stage);
           setProgressPct(pct);
         }
       );
+      if (controller.signal.aborted) return;
       setReport(res);
       setActiveVertices(res.vertices);
       setActiveShapeChoice('auto');
       setSpaceName(file.name.replace(/\.[^.]+$/, '').slice(0, 28) || 'Video 3D');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'No se pudo procesar el video.');
+      if (controller.signal.aborted) {
+        setProgressStage('Cancelado.');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'No se pudo procesar el video.');
+      }
     } finally {
       neuralClient?.dispose();
+      if (activeNeuralRef.current === neuralClient) {
+        activeNeuralRef.current = null;
+      }
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setBusy(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
       if (captureInputRef.current) captureInputRef.current.value = '';
@@ -339,7 +370,16 @@ export function VideoTo3DStudio({
           <div className="video3d-progress-bar">
             <div className="video3d-progress-fill" style={{ width: `${progressPct}%` }} />
           </div>
-          <span className="muted-text">{progressStage} ({progressPct}%)</span>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span className="muted-text">{progressStage} ({progressPct}%)</span>
+            <button
+              type="button"
+              className="btn-danger-compact"
+              onClick={handleCancelProcessing}
+            >
+              Cancelar
+            </button>
+          </div>
         </div>
       )}
 

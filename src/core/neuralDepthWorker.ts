@@ -1,8 +1,14 @@
 import type { NeuralDepthMap, NeuralDepthStatus } from './neuralDepthWeb';
 
 type DepthPipe = (input: unknown) => Promise<{
-  predicted_depth?: { data: ArrayLike<number>; dims?: number[] };
-  depth?: { data: Uint8Array | Uint8ClampedArray; width: number; height: number; channels?: number };
+  predicted_depth?: { data: ArrayLike<number>; dims?: number[]; dispose?: () => void };
+  depth?: {
+    data: Uint8Array | Uint8ClampedArray;
+    width: number;
+    height: number;
+    channels?: number;
+    dispose?: () => void;
+  };
 }>;
 
 let activePipe: DepthPipe | null = null;
@@ -154,9 +160,10 @@ async function runEstimate(
   }
 
   const t0 = performance.now();
+  let out: Awaited<ReturnType<DepthPipe>> | null = null;
   try {
     const img = new activeRawImageCtor(rgba, width, height, 4);
-    const out = await activePipe(img);
+    out = await activePipe(img);
 
     let floatData: Float32Array | null = null;
     let outW = width;
@@ -215,6 +222,17 @@ async function runEstimate(
       requestId,
       map: null,
     });
+  } finally {
+    try {
+      (out?.predicted_depth as { dispose?: () => void } | undefined)?.dispose?.();
+    } catch {
+      // ignore tensor dispose error
+    }
+    try {
+      (out?.depth as { dispose?: () => void } | undefined)?.dispose?.();
+    } catch {
+      // ignore image dispose error
+    }
   }
 }
 
