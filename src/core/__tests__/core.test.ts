@@ -1698,3 +1698,62 @@ describe('v0.12.1 freehand sketcher 2D camera (pinch-zoom, pan & fit)', () => {
     expect(scaled[2].y).toBe(4000);
   });
 });
+
+describe('v0.12.2 sketcher atomic undo/redo history', () => {
+  it('undoes/redoes segments, doors, obstacles & scale without ghost entries', async () => {
+    const {
+      commitSketchSnapshot,
+      createEmptySketchHistory,
+      redoSketchHistory,
+      undoSketchHistory,
+    } = await import('../freehandSketch');
+
+    let h = createEmptySketchHistory();
+    expect(h.past.length).toBe(0);
+    expect(h.future.length).toBe(0);
+
+    // Commit idéntico no crea entrada fantasma
+    h = commitSketchSnapshot(h, { ...h.present });
+    expect(h.past.length).toBe(0);
+
+    // Trazo 1
+    h = commitSketchSnapshot(h, {
+      ...h.present,
+      segments: [{ id: 's1', a: { x: 0, y: 0 }, b: { x: 3000, y: 0 } }],
+    });
+    expect(h.past.length).toBe(1);
+
+    // Obstáculo + puerta
+    h = commitSketchSnapshot(h, {
+      ...h.present,
+      obstacles: [
+        { id: 'o1', xMm: 200, yMm: 200, widthMm: 500, depthMm: 500, heightMm: 2400, kind: 'pillar', label: 'P1' },
+      ],
+      stampedDoors: [0],
+    });
+    expect(h.past.length).toBe(2);
+    expect(h.present.obstacles.length).toBe(1);
+    expect(h.present.stampedDoors).toEqual([0]);
+
+    // Deshacer 1 paso
+    h = undoSketchHistory(h);
+    expect(h.present.obstacles.length).toBe(0);
+    expect(h.present.stampedDoors).toEqual([]);
+    expect(h.present.segments.length).toBe(1);
+    expect(h.future.length).toBe(1);
+
+    // Rehacer restaura obstáculo y puerta
+    h = redoSketchHistory(h);
+    expect(h.present.obstacles.length).toBe(1);
+    expect(h.present.stampedDoors).toEqual([0]);
+
+    // Deshacer todo y hacer un nuevo cambio limpia future
+    h = undoSketchHistory(h);
+    h = commitSketchSnapshot(h, {
+      ...h.present,
+      scaleOverride: { factor: 1.5, vertices: [{ x: 0, y: 0 }, { x: 4500, y: 0 }, { x: 4500, y: 3000 }] },
+    });
+    expect(h.future.length).toBe(0);
+    expect(h.present.scaleOverride?.factor).toBe(1.5);
+  });
+});

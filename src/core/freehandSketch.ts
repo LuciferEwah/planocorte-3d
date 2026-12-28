@@ -560,3 +560,129 @@ export function fitSketchCameraToSegments(segments: SketchSegment[]): SketchCame
     size,
   });
 }
+
+// ===== v0.12.2: Historial atómico Undo/Redo para Dibujo a Mano =====
+export interface SketchScaleOverride {
+  factor: number;
+  vertices: Point2D[];
+}
+
+export interface SketchSnapshot {
+  segments: SketchSegment[];
+  obstacles: SketchObstacle[];
+  stampedDoors: number[];
+  scaleOverride: SketchScaleOverride | null;
+}
+
+export interface SketchHistoryState {
+  present: SketchSnapshot;
+  past: SketchSnapshot[];
+  future: SketchSnapshot[];
+}
+
+function cloneSketchSnapshot(snap: SketchSnapshot): SketchSnapshot {
+  return {
+    segments: snap.segments.map((s) => ({ ...s, a: { ...s.a }, b: { ...s.b } })),
+    obstacles: snap.obstacles.map((o) => ({ ...o })),
+    stampedDoors: snap.stampedDoors.slice(),
+    scaleOverride: snap.scaleOverride
+      ? {
+          factor: snap.scaleOverride.factor,
+          vertices: snap.scaleOverride.vertices.map((v) => ({ ...v })),
+        }
+      : null,
+  };
+}
+
+function snapshotsEqual(a: SketchSnapshot, b: SketchSnapshot): boolean {
+  if (
+    a.segments.length !== b.segments.length ||
+    a.obstacles.length !== b.obstacles.length ||
+    a.stampedDoors.length !== b.stampedDoors.length
+  ) {
+    return false;
+  }
+  if (Boolean(a.scaleOverride) !== Boolean(b.scaleOverride)) return false;
+  if (a.scaleOverride && b.scaleOverride) {
+    if (a.scaleOverride.factor !== b.scaleOverride.factor) return false;
+    if (a.scaleOverride.vertices.length !== b.scaleOverride.vertices.length) return false;
+    for (let i = 0; i < a.scaleOverride.vertices.length; i++) {
+      if (
+        a.scaleOverride.vertices[i].x !== b.scaleOverride.vertices[i].x ||
+        a.scaleOverride.vertices[i].y !== b.scaleOverride.vertices[i].y
+      ) {
+        return false;
+      }
+    }
+  }
+  for (let i = 0; i < a.stampedDoors.length; i++) {
+    if (a.stampedDoors[i] !== b.stampedDoors[i]) return false;
+  }
+  for (let i = 0; i < a.segments.length; i++) {
+    const s1 = a.segments[i];
+    const s2 = b.segments[i];
+    if (s1.a.x !== s2.a.x || s1.a.y !== s2.a.y || s1.b.x !== s2.b.x || s1.b.y !== s2.b.y) {
+      return false;
+    }
+  }
+  for (let i = 0; i < a.obstacles.length; i++) {
+    const o1 = a.obstacles[i];
+    const o2 = b.obstacles[i];
+    if (
+      o1.id !== o2.id ||
+      o1.xMm !== o2.xMm ||
+      o1.yMm !== o2.yMm ||
+      o1.widthMm !== o2.widthMm ||
+      o1.depthMm !== o2.depthMm
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function createEmptySketchHistory(): SketchHistoryState {
+  return {
+    present: {
+      segments: [],
+      obstacles: [],
+      stampedDoors: [],
+      scaleOverride: null,
+    },
+    past: [],
+    future: [],
+  };
+}
+
+export function commitSketchSnapshot(
+  state: SketchHistoryState,
+  next: SketchSnapshot,
+  maxHistory = 40
+): SketchHistoryState {
+  if (snapshotsEqual(state.present, next)) return state;
+  return {
+    present: cloneSketchSnapshot(next),
+    past: [...state.past.slice(-(maxHistory - 1)), cloneSketchSnapshot(state.present)],
+    future: [],
+  };
+}
+
+export function undoSketchHistory(state: SketchHistoryState): SketchHistoryState {
+  if (state.past.length === 0) return state;
+  const previous = state.past[state.past.length - 1];
+  return {
+    present: cloneSketchSnapshot(previous),
+    past: state.past.slice(0, -1),
+    future: [cloneSketchSnapshot(state.present), ...state.future],
+  };
+}
+
+export function redoSketchHistory(state: SketchHistoryState): SketchHistoryState {
+  if (state.future.length === 0) return state;
+  const next = state.future[0];
+  return {
+    present: cloneSketchSnapshot(next),
+    past: [...state.past, cloneSketchSnapshot(state.present)],
+    future: state.future.slice(1),
+  };
+}

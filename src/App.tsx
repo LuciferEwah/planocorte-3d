@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { CapturePanel } from './components/CapturePanel';
+import type { SubHistoryController } from './components/FreehandRoomSketcher';
 import { InstallBanner } from './components/InstallBanner';
 import {
   createInitialProjectState,
@@ -135,6 +136,12 @@ export function App() {
   const { project, past, future } = history;
 
   const [showProjectsMenu, setShowProjectsMenu] = useState(false);
+  const [subHistory, setSubHistory] = useState<SubHistoryController | null>(null);
+  const subHistoryRef = useRef<SubHistoryController | null>(null);
+  const handleRegisterSubHistory = useCallback((ctrl: SubHistoryController | null) => {
+    subHistoryRef.current = ctrl;
+    setSubHistory(ctrl);
+  }, []);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number>(0);
   const disposeFnRef = useRef<((obj: THREE.Object3D) => void) | null>(null);
@@ -248,6 +255,37 @@ export function App() {
   }, [project.models, selectedModelId]);
 
   useEffect(() => {
+    if (activeTab !== 'record' && subHistoryRef.current) {
+      subHistoryRef.current = null;
+      setSubHistory(null);
+    }
+  }, [activeTab]);
+
+  const triggerUndo = useCallback(() => {
+    const sub = subHistoryRef.current;
+    if (sub) {
+      if (sub.canUndo) {
+        sub.undo();
+        showToast('Trazo deshecho');
+      }
+      return;
+    }
+    handleUndo();
+  }, [handleUndo, showToast]);
+
+  const triggerRedo = useCallback(() => {
+    const sub = subHistoryRef.current;
+    if (sub) {
+      if (sub.canRedo) {
+        sub.redo();
+        showToast('Trazo rehecho');
+      }
+      return;
+    }
+    handleRedo();
+  }, [handleRedo, showToast]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && showProjectsMenu) {
         setShowProjectsMenu(false);
@@ -257,16 +295,16 @@ export function App() {
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        if (e.shiftKey) handleRedo();
-        else handleUndo();
+        if (e.shiftKey) triggerRedo();
+        else triggerUndo();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault();
-        handleRedo();
+        triggerRedo();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo, showProjectsMenu]);
+  }, [triggerUndo, triggerRedo, showProjectsMenu]);
 
   useEffect(() => {
     setLibrary((prev) => {
@@ -538,7 +576,7 @@ export function App() {
             <h1>PlanoCorte 3D</h1>
             <span className="brand-sub">
               {project.room.name}
-              {roomAreaM2 > 0 ? ` · ${roomAreaM2} m²` : ''} · v0.12.1
+              {roomAreaM2 > 0 ? ` · ${roomAreaM2} m²` : ''} · v0.12.2
             </span>
           </div>
         </div>
@@ -546,8 +584,8 @@ export function App() {
           <button
             type="button"
             className="hud-icon-btn"
-            onClick={handleUndo}
-            disabled={past.length === 0}
+            onClick={triggerUndo}
+            disabled={!(subHistory ? subHistory.canUndo : past.length > 0)}
             title="Deshacer (Ctrl+Z)"
             aria-label="Deshacer"
           >
@@ -556,8 +594,8 @@ export function App() {
           <button
             type="button"
             className="hud-icon-btn"
-            onClick={handleRedo}
-            disabled={future.length === 0}
+            onClick={triggerRedo}
+            disabled={!(subHistory ? subHistory.canRedo : future.length > 0)}
             title="Rehacer (Ctrl+Y)"
             aria-label="Rehacer"
           >
@@ -688,6 +726,7 @@ export function App() {
                 section="record"
                 room={project.room}
                 onChangeRoom={(room, opts) => commitProject((prev) => ({ ...prev, room }), opts)}
+                onRegisterHistory={handleRegisterSubHistory}
                 onAppendModels={(extra) =>
                   commitProject(
                     (prev) => ({ ...prev, models: [...prev.models, ...extra] }),

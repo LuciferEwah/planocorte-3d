@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
   CheckCircle2,
@@ -9,31 +9,44 @@ import {
   Minus,
   Pencil,
   Plus,
+  Redo2,
   RotateCcw,
   Sparkles,
   Undo2,
   X,
 } from 'lucide-react';
 import {
+  commitSketchSnapshot,
+  createEmptySketchHistory,
   extractClosedRoomFromSketch,
   fitSketchCameraToSegments,
   panSketchCamera,
+  redoSketchHistory,
   rescalePolygonByWall,
   SKETCH_DEFAULT_VIEW_MM,
   sketchObstaclesToCustomModels,
   snapAndMergeSegments,
   strokeToStraightSegments,
+  undoSketchHistory,
   zoomSketchCameraAt,
   type SketchCamera,
-  type SketchObstacle,
-  type SketchSegment,
+  type SketchHistoryState,
+  type SketchSnapshot,
 } from '../core/freehandSketch';
 import type { CustomModel, Point2D, WallOpening } from '../core/types';
 import { computeFloorAreaM2 } from '../core/webxr';
 
+export interface SubHistoryController {
+  canUndo: boolean;
+  canRedo: boolean;
+  undo: () => void;
+  redo: () => void;
+}
+
 interface FreehandRoomSketcherProps {
   initialCeilingHeightMm: number;
   onCancel: () => void;
+  onRegisterHistory?: (ctrl: SubHistoryController | null) => void;
   onApply: (payload: {
     name: string;
     vertices: Point2D[];
@@ -48,6 +61,7 @@ type SketchTool = 'pan' | 'wall' | 'pillar' | 'builtin' | 'door';
 export function FreehandRoomSketcher({
   initialCeilingHeightMm,
   onCancel,
+  onRegisterHistory,
   onApply,
 }: FreehandRoomSketcherProps) {
   const [spaceName, setSpaceName] = useState('Plano dibujado');
@@ -55,8 +69,10 @@ export function FreehandRoomSketcher({
   const [tool, setTool] = useState<SketchTool>('pan');
   const [cam, setCam] = useState<SketchCamera>({ x: 0, y: 0, size: SKETCH_DEFAULT_VIEW_MM });
   const [autoStraighten, setAutoStraighten] = useState(true);
-  const [segments, setSegments] = useState<SketchSegment[]>([]);
-  const [obstacles, setObstacles] = useState<SketchObstacle[]>([]);
+  const [sketchHist, setSketchHist] = useState<SketchHistoryState>(createEmptySketchHistory);
+  const { segments, obstacles, stampedDoors, scaleOverride } = sketchHist.present;
+  const canUndo = sketchHist.past.length > 0;
+  const canRedo = sketchHist.future.length > 0;
   const [activeStroke, setActiveStroke] = useState<Point2D[]>([]);
   const [activeObstacleBox, setActiveObstacleBox] = useState<{
     x1: number;
@@ -66,9 +82,41 @@ export function FreehandRoomSketcher({
   } | null>(null);
   const [editingWallIdx, setEditingWallIdx] = useState<number | null>(null);
   const [editingWallMeters, setEditingWallMeters] = useState('');
-  const [stampedDoors, setStampedDoors] = useState<number[]>([]);
-  const [scaleOverride, setScaleOverride] = useState<{ factor: number; vertices: Point2D[] } | null>(null);
-  const [history, setHistory] = useState<Array<{ segments: SketchSegment[]; obstacles: SketchObstacle[] }>>([]);
+
+  const commitSketch = useCallback(
+    (updater: (cur: SketchSnapshot) => SketchSnapshot | null) => {
+      setSketchHist((h) => {
+        const next = updater(h.present);
+        return next ? commitSketchSnapshot(h, next) : h;
+      });
+    },
+    []
+  );
+
+  const handleUndo = useCallback(() => {
+    setSketchHist((h) => undoSketchHistory(h));
+    setEditingWallIdx(null);
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    setSketchHist((h) => redoSketchHistory(h));
+    setEditingWallIdx(null);
+  }, []);
+
+  useEffect(() => {
+    onRegisterHistory?.({
+      canUndo,
+      canRedo,
+      undo: handleUndo,
+      redo: handleRedo,
+    });
+  }, [onRegisterHistory, canUndo, canRedo, handleUndo, handleRedo]);
+
+  useEffect(() => {
+    return () => {
+      onRegisterHistory?.(null);
+    };
+  }, [onRegisterHistory]);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const camRef = useRef<SketchCamera>(cam);
@@ -121,16 +169,6 @@ export function FreehandRoomSketcher({
       x: Math.round((c.x + normX * c.size) / 25) * 25,
       y: Math.round((c.y + normY * c.size) / 25) * 25,
     };
-  };
-
-  const pushHistory = () => {
-    setHistory((h) => [
-      ...h.slice(-20),
-      {
-        segments: segments.map((s) => ({ ...s, a: { ...s.a }, b: { ...s.b } })),
-        obstacles: obstacles.map((o) => ({ ...o })),
-      },
-    ]);
   };
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -257,7 +295,6 @@ export function FreehandRoomSketcher({
     }
 
     if (tool === 'wall' && activeStroke.length >= 2) {
-      pushHistory();
       const incoming = strokeToStraightSegments(activeStroke, {
         autoStraighten,
         snapGridMm: 50,
@@ -265,8 +302,11 @@ export function FreehandRoomSketcher({
         rdpEpsMm: 180,
       });
       if (incoming.length > 0) {
-        setSegments((prev) => snapAndMergeSegments(prev, incoming, 340));
-        setScaleOverride(null);
+        commitSketch((cur) => ({
+          ...cur,
+          segments: snapAndMergeSegments(cur.segments, incoming, 340),
+          scaleOverride: null,
+        }));
       }
     } else if ((tool === 'pillar' || tool === 'builtin') && activeObstacleBox) {
       const x = Math.min(activeObstacleBox.x1, activeObstacleBox.x2);
@@ -274,46 +314,41 @@ export function FreehandRoomSketcher({
       const w = Math.abs(activeObstacleBox.x2 - activeObstacleBox.x1);
       const d = Math.abs(activeObstacleBox.y2 - activeObstacleBox.y1);
       if (w >= 180 && d >= 180) {
-        pushHistory();
         const ceilMm = Math.round((Number(ceilingM.replace(',', '.')) || 2.4) * 1000);
-        setObstacles((prev) => [
-          ...prev,
-          {
-            id: `ob-${Date.now()}`,
-            xMm: x,
-            yMm: y,
-            widthMm: Math.max(200, w),
-            depthMm: Math.max(200, d),
-            heightMm: tool === 'pillar' ? ceilMm : 900,
-            kind: tool === 'pillar' ? 'pillar' : 'builtin',
-            label:
-              tool === 'pillar'
-                ? `Pilar ${prev.filter((p) => p.kind === 'pillar').length + 1}`
-                : `Mueble fijo ${prev.filter((p) => p.kind === 'builtin').length + 1}`,
-          },
-        ]);
+        const kind = tool === 'pillar' ? 'pillar' : 'builtin';
+        commitSketch((cur) => ({
+          ...cur,
+          obstacles: [
+            ...cur.obstacles,
+            {
+              id: `ob-${Date.now()}`,
+              xMm: x,
+              yMm: y,
+              widthMm: Math.max(200, w),
+              depthMm: Math.max(200, d),
+              heightMm: kind === 'pillar' ? ceilMm : 900,
+              kind,
+              label:
+                kind === 'pillar'
+                  ? `Pilar ${cur.obstacles.filter((p) => p.kind === 'pillar').length + 1}`
+                  : `Mueble fijo ${cur.obstacles.filter((p) => p.kind === 'builtin').length + 1}`,
+            },
+          ],
+        }));
       }
     }
     setActiveStroke([]);
     setActiveObstacleBox(null);
   };
 
-  const handleUndo = () => {
-    if (history.length === 0) return;
-    const prev = history[history.length - 1];
-    setHistory((h) => h.slice(0, -1));
-    setSegments(prev.segments);
-    setObstacles(prev.obstacles);
-    setScaleOverride(null);
-  };
-
   const handleClear = () => {
     if (segments.length === 0 && obstacles.length === 0) return;
-    pushHistory();
-    setSegments([]);
-    setObstacles([]);
-    setStampedDoors([]);
-    setScaleOverride(null);
+    commitSketch(() => ({
+      segments: [],
+      obstacles: [],
+      stampedDoors: [],
+      scaleOverride: null,
+    }));
     setEditingWallIdx(null);
   };
 
@@ -322,13 +357,14 @@ export function FreehandRoomSketcher({
     const first = segments[0].a;
     const last = segments[segments.length - 1].b;
     if (Math.hypot(first.x - last.x, first.y - last.y) < 150) return;
-    pushHistory();
-    setSegments((prev) => snapAndMergeSegments(prev, [{ a: last, b: first }], 300));
-    setScaleOverride(null);
+    commitSketch((cur) => ({
+      ...cur,
+      segments: snapAndMergeSegments(cur.segments, [{ a: last, b: first }], 300),
+      scaleOverride: null,
+    }));
   };
 
   const applyTemplate = (kind: 'rect' | 'l' | 'u') => {
-    pushHistory();
     let pts: Point2D[];
     if (kind === 'rect') {
       pts = [
@@ -360,9 +396,12 @@ export function FreehandRoomSketcher({
     }
     const pairs = pts.map((a, i) => ({ a, b: pts[(i + 1) % pts.length] }));
     const nextSegs = snapAndMergeSegments([], pairs, 100);
-    setSegments(nextSegs);
-    setStampedDoors([]);
-    setScaleOverride(null);
+    commitSketch((cur) => ({
+      ...cur,
+      segments: nextSegs,
+      stampedDoors: [],
+      scaleOverride: null,
+    }));
     setEditingWallIdx(null);
     setCam(fitSketchCameraToSegments(nextSegs));
     setTool('pan');
@@ -371,9 +410,12 @@ export function FreehandRoomSketcher({
   const handleOpenWallEdit = (idx: number) => {
     if (finalVertices.length < 3) return;
     if (tool === 'door') {
-      setStampedDoors((prev) =>
-        prev.includes(idx) ? prev.filter((x) => x !== idx) : [...prev, idx]
-      );
+      commitSketch((cur) => ({
+        ...cur,
+        stampedDoors: cur.stampedDoors.includes(idx)
+          ? cur.stampedDoors.filter((x) => x !== idx)
+          : [...cur.stampedDoors, idx],
+      }));
       return;
     }
     const a = finalVertices[idx];
@@ -392,9 +434,12 @@ export function FreehandRoomSketcher({
     const curLen = Math.hypot(b.x - a.x, b.y - a.y);
     const nextVerts = rescalePolygonByWall(finalVertices, editingWallIdx, meters * 1000, 10);
     const factor = curLen > 50 ? (meters * 1000) / curLen : 1;
-    setScaleOverride((prev) => ({
-      factor: (prev?.factor ?? 1) * factor,
-      vertices: nextVerts,
+    commitSketch((cur) => ({
+      ...cur,
+      scaleOverride: {
+        factor: (cur.scaleOverride?.factor ?? 1) * factor,
+        vertices: nextVerts,
+      },
     }));
     setEditingWallIdx(null);
   };
@@ -793,8 +838,11 @@ export function FreehandRoomSketcher({
       )}
 
       <div className="sketcher-actions-row">
-        <button type="button" className="btn-secondary" onClick={handleUndo} disabled={history.length === 0}>
+        <button type="button" className="btn-secondary" onClick={handleUndo} disabled={!canUndo}>
           <Undo2 size={14} /> Deshacer
+        </button>
+        <button type="button" className="btn-secondary" onClick={handleRedo} disabled={!canRedo}>
+          <Redo2 size={14} /> Rehacer
         </button>
         <button type="button" className="btn-secondary" onClick={handleCloseLoop} disabled={segments.length < 2}>
           <RotateCcw size={14} /> Cerrar

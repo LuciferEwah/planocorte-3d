@@ -2365,8 +2365,14 @@ select {
 
 .sketcher-actions-row {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.sketcher-actions-row .btn-secondary {
+  padding: 8px 6px;
+  font-size: 0.76rem;
+  gap: 4px;
 }
 
 .sketcher-inline-edit {
