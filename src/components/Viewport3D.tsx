@@ -129,6 +129,9 @@ function Viewport3DInner({
   const explodeFactorRef = useRef(explodeFactor);
   const markDirtyRef = useRef<() => void>(() => {});
   const onSelectModelRef = useRef(onSelectModel);
+  const justRebuiltRef = useRef(false);
+  const applyPresetRef = useRef<(preset: CameraPreset) => void>(() => {});
+  const clearRulerRef = useRef<() => void>(() => {});
 
   const camStateRef = useRef<OrbitCameraState>({
     theta: 0.72,
@@ -231,6 +234,7 @@ function Viewport3DInner({
     setActivePreset(preset);
     markDirtyRef.current();
   };
+  applyPresetRef.current = applyCameraPreset;
 
   const handleCycleWallMode = () => {
     const next: WallDisplayMode =
@@ -586,6 +590,7 @@ function Viewport3DInner({
             if (pt && rulerGroupRef.current) {
               const pts = rulerPtsRef.current;
               if (pts.length >= 2) {
+                disposeObject3D(rulerGroupRef.current);
                 while (rulerGroupRef.current.children.length > 0) {
                   const ch = rulerGroupRef.current.children[0];
                   rulerGroupRef.current.remove(ch);
@@ -640,6 +645,8 @@ function Viewport3DInner({
       }
     };
 
+    let wheelIdleTimer = 0;
+
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       isInteracting = true;
@@ -649,12 +656,12 @@ function Viewport3DInner({
         Math.min(MAX_RADIUS, camStateRef.current.goalRadius * factor)
       );
       scheduleLoop();
-      // Finalizar bandera de interacción si no hay punteros activos
-      if (activePointers.size === 0) {
-        window.setTimeout(() => {
-          if (activePointers.size === 0) isInteracting = false;
-        }, 250);
-      }
+      // Finalizar bandera de interacción si no hay punteros activos (sin spam de timers)
+      if (wheelIdleTimer) window.clearTimeout(wheelIdleTimer);
+      wheelIdleTimer = window.setTimeout(() => {
+        wheelIdleTimer = 0;
+        if (activePointers.size === 0) isInteracting = false;
+      }, 250);
     };
 
     const onContextMenu = (e: MouseEvent) => e.preventDefault();
@@ -694,6 +701,7 @@ function Viewport3DInner({
     return () => {
       disposed = true;
       markDirtyRef.current = () => {};
+      if (wheelIdleTimer) window.clearTimeout(wheelIdleTimer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (animId !== 0) cancelAnimationFrame(animId);
       if (gl2 && inFlightSync !== null) {
@@ -792,12 +800,17 @@ function Viewport3DInner({
     if (rendererRef.current?.shadowMap.enabled) {
       rendererRef.current.shadowMap.needsUpdate = true;
     }
+    justRebuiltRef.current = true;
     markDirtyRef.current();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [geometryKey]);
 
   // Movimiento instantáneo de muebles sin reconstruir geometrías (<0.01 ms)
   useEffect(() => {
+    if (justRebuiltRef.current) {
+      justRebuiltRef.current = false;
+      return;
+    }
     const group = projectGroupRef.current;
     if (!group) return;
     if (syncModelTransforms(group, models)) {
@@ -893,6 +906,40 @@ function Viewport3DInner({
     setRulerMeasurement(null);
     markDirtyRef.current();
   };
+  clearRulerRef.current = handleClearRuler;
+
+  // Atajos de teclado del visor 3D (1-4 vistas, R regla, Escape cierra regla/inspector)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === 'escape') {
+        if (rulerModeRef.current) {
+          clearRulerRef.current();
+          setRulerMode(false);
+        } else {
+          setSelectedPiece(null);
+        }
+      } else if (key === '1') {
+        applyPresetRef.current('iso');
+      } else if (key === '2') {
+        applyPresetRef.current('top');
+      } else if (key === '3') {
+        applyPresetRef.current('front');
+      } else if (key === '4') {
+        applyPresetRef.current('side');
+      } else if (key === 'r') {
+        setRulerMode((v) => {
+          if (v) clearRulerRef.current();
+          return !v;
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const wallTitle =
     wallMode === 'cutaway'
@@ -1059,7 +1106,19 @@ function Viewport3DInner({
       <div className="viewport-hud-bottom">
         <label htmlFor="explode-slider" className="explode-label">
           <span>Separar piezas (Vista explotada)</span>
-          <strong>{Math.round(explodeFactor * 100)}%</strong>
+          <span className="explode-readout">
+            <strong>{Math.round(explodeFactor * 100)}%</strong>
+            {explodeFactor > 0 && (
+              <button
+                type="button"
+                className="explode-reset-btn"
+                onClick={() => onExplodeChange(0)}
+                title="Volver a armado (0%)"
+              >
+                0%
+              </button>
+            )}
+          </span>
         </label>
         <input
           id="explode-slider"

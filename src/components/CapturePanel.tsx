@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { DoorOpen, Plus, Ruler, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { RoomRecorderStudio } from './RoomRecorderStudio';
-import { getRoomBounds } from '../core/sceneBuilder';
+import { getRoomBounds } from '../core/roomBounds';
 import {
   DEFAULT_SCAN_TRANSFORM,
   ROOM_PRESETS,

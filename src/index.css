@@ -2429,3 +2429,239 @@ select {
   gap: 6px;
   font-size: 0.76rem;
 }
+
+/* ===== v0.12.0: Performance, UI & UX Polish ===== */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--sky);
+  outline-offset: 2px;
+}
+
+.btn-primary,
+.btn-secondary,
+.btn-finish-green,
+.btn-scanner-start,
+.chip-btn,
+.hud-icon-btn,
+.preset-pill-btn,
+.map-mode-card,
+.tab-btn,
+.subtab-btn,
+.mobile-nav-btn {
+  transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.1s ease;
+}
+
+.btn-primary:active:not(:disabled),
+.btn-secondary:active:not(:disabled),
+.btn-finish-green:active:not(:disabled),
+.btn-scanner-start:active:not(:disabled),
+.chip-btn:active:not(:disabled),
+.hud-icon-btn:active:not(:disabled),
+.map-mode-card:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.app-header {
+  padding-top: max(10px, env(safe-area-inset-top));
+}
+
+.mobile-bottom-nav {
+  min-height: 54px;
+  padding-bottom: max(6px, env(safe-area-inset-bottom));
+}
+
+.nav-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.nav-badge {
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.2);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: var(--sky);
+  font-size: 0.66rem;
+  font-weight: 700;
+  line-height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mobile-nav-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.nav-dot.mobile {
+  position: absolute;
+  top: -1px;
+  right: -5px;
+}
+
+.nav-badge.mobile {
+  position: absolute;
+  top: -6px;
+  right: -12px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  font-size: 0.6rem;
+  line-height: 13px;
+}
+
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 38;
+  background: rgba(2, 6, 23, 0.55);
+}
+
+.projects-drawer {
+  position: relative;
+  z-index: 40;
+}
+
+.app-toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 120;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 24px);
+  padding: 9px 13px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.96);
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 500;
+  box-shadow: 0 8px 24px rgba(2, 6, 23, 0.45);
+  animation: toast-in 0.18s ease-out;
+}
+
+.app-toast.tone-success {
+  border-color: rgba(34, 197, 94, 0.65);
+}
+
+.app-toast.tone-warn {
+  border-color: rgba(245, 158, 11, 0.65);
+}
+
+.toast-undo-btn {
+  border: none;
+  background: rgba(56, 189, 248, 0.2);
+  color: var(--sky);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+.panel-skeleton {
+  margin: 16px;
+  padding: 20px;
+  min-height: 110px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: linear-gradient(90deg, #111827 25%, #1e293b 50%, #111827 75%);
+  background-size: 200% 100%;
+  animation: skeleton-shimmer 1.3s ease-in-out infinite;
+  color: var(--text-muted);
+  font-size: 0.84rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@keyframes skeleton-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.explode-readout {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.explode-reset-btn {
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+@media (min-width: 900px) {
+  .app-toast {
+    left: auto;
+    right: 20px;
+    bottom: 20px;
+    transform: none;
+    animation: toast-in-desktop 0.18s ease-out;
+  }
+
+  @keyframes toast-in-desktop {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+}
+
+@media (pointer: coarse) {
+  .chip-btn,
+  .hud-icon-btn,
+  .subtab-btn {
+    min-height: 38px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,6 +1,6 @@
 import type * as THREE from 'three';
 import { aggregateCutList } from './modelGenerator';
-import { getRoomBounds } from './sceneBuilder';
+import { getRoomBounds } from './roomBounds';
 import type {
   CustomModel,
   CutPiece,

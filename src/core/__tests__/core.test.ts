@@ -1558,3 +1558,64 @@ describe('v0.11.0 video-to-3d deep highlights (CIELAB palette, Monte Carlo, colo
     expect(typeof report.lowerBoundOnly).toBe('boolean');
   });
 });
+
+describe('v0.12.0 performance & UX helpers', () => {
+  it('computes room bounds cleanly in roomBounds module and matches sceneBuilder re-export', async () => {
+    const { getRoomBounds: pureBounds } = await import('../roomBounds');
+    const { getRoomBounds: sceneBounds } = await import('../sceneBuilder');
+    const emptyRoom = {
+      name: 'Vacío',
+      vertices: [],
+      ceilingHeightMm: 2400,
+      wallThicknessMm: 120,
+      openings: [],
+    };
+    expect(pureBounds(emptyRoom)).toEqual(sceneBounds(emptyRoom));
+    expect(pureBounds(emptyRoom).widthMm).toBe(4000);
+
+    const lRoom = {
+      name: 'L',
+      vertices: [
+        { x: 0, y: 0 },
+        { x: 4000, y: 0 },
+        { x: 4000, y: 2000 },
+        { x: 2000, y: 2000 },
+        { x: 2000, y: 3500 },
+        { x: 0, y: 3500 },
+      ],
+      ceilingHeightMm: 2400,
+      wallThicknessMm: 120,
+      openings: [],
+    };
+    expect(pureBounds(lRoom)).toEqual({
+      minX: 0,
+      maxX: 4000,
+      minY: 0,
+      maxY: 3500,
+      widthMm: 4000,
+      depthMm: 3500,
+      centerX: 2000,
+      centerY: 1750,
+    });
+    expect(pureBounds(lRoom)).toEqual(sceneBounds(lRoom));
+  });
+
+  it('projects sheetPrice cleanly onto cached compareStandardSheets rows', async () => {
+    const { compareStandardSheets } = await import('../wasmBridge');
+    const { STANDARD_SHEETS, createModelPreset } = await import('../types');
+    const pieces = generateModelPieces(createModelPreset('estanteria'));
+    const opts = {
+      allowRotation: true,
+      algorithm: 'maxrects' as const,
+      respectGrain: true,
+      trimMm: 10,
+    };
+    const base = compareStandardSheets(pieces, STANDARD_SHEETS, { ...opts, sheetPrice: 0 });
+    const direct = compareStandardSheets(pieces, STANDARD_SHEETS, { ...opts, sheetPrice: 35000 });
+    expect(base.length).toBe(direct.length);
+    for (let i = 0; i < base.length; i++) {
+      expect(base[i].totalSheets * 35000).toBe(direct[i].estimatedCost);
+      expect(base[i].isRecommended).toBe(direct[i].isRecommended);
+    }
+  });
+});

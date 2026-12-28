@@ -129,17 +129,26 @@ export function CutListPanel({
   const optRun = deepRun ?? baseOptRun;
   const nesting = optRun.result;
 
-  const sheetComparison = useMemo(
+  const baseSheetComparison = useMemo(
     () =>
       compareStandardSheets(pieces, STANDARD_SHEETS, {
         allowRotation,
         algorithm: optimizerAlgorithm,
         respectGrain,
         trimMm,
-        sheetPrice,
+        sheetPrice: 0,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [pieces, allowRotation, optimizerAlgorithm, respectGrain, trimMm, sheetPrice, wasmReady]
+    [pieces, allowRotation, optimizerAlgorithm, respectGrain, trimMm, wasmReady]
+  );
+
+  const sheetComparison = useMemo(
+    () =>
+      baseSheetComparison.map((row) => ({
+        ...row,
+        estimatedCost: sheetPrice > 0 ? row.totalSheets * sheetPrice : 0,
+      })),
+    [baseSheetComparison, sheetPrice]
   );
 
   const totalUnits = aggregated.reduce((acc, item) => acc + item.quantity, 0);
@@ -437,6 +446,9 @@ export function CutListPanel({
                   <div className="piece-meta">
                     {row.totalSheets} plancha(s) · {row.utilizationPct}% uso · {row.wastePct}%
                     merma
+                    {row.estimatedCost > 0
+                      ? ` · ${currencySymbol}${row.estimatedCost.toLocaleString()}`
+                      : ''}
                     {row.oversizedCount > 0 ? ` · ${row.oversizedCount} exceden` : ''}
                   </div>
                 </div>

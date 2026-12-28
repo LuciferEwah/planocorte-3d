@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, CheckCircle2, DoorOpen, Eraser, Pencil, RotateCcw, Sparkles, Undo2, X } from 'lucide-react';
 import {
   extractClosedRoomFromSketch,
@@ -53,6 +53,17 @@ export function FreehandRoomSketcher({
   const [history, setHistory] = useState<Array<{ segments: SketchSegment[]; obstacles: SketchObstacle[] }>>([]);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const obstacleRafRef = useRef<number | null>(null);
+  const pendingObstaclePtRef = useRef<Point2D | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (obstacleRafRef.current !== null) {
+        cancelAnimationFrame(obstacleRafRef.current);
+        obstacleRafRef.current = null;
+      }
+    };
+  }, []);
 
   const extracted = useMemo(() => extractClosedRoomFromSketch(segments, 10), [segments]);
   const finalVertices = scaleOverride?.vertices ?? extracted.vertices;
@@ -97,12 +108,25 @@ export function FreehandRoomSketcher({
         setActiveStroke((prev) => [...prev, pt]);
       }
     } else if (tool !== 'wall' && activeObstacleBox) {
-      const pt = toWorldMm(e.clientX, e.clientY);
-      setActiveObstacleBox((prev) => (prev ? { ...prev, x2: pt.x, y2: pt.y } : null));
+      pendingObstaclePtRef.current = toWorldMm(e.clientX, e.clientY);
+      if (obstacleRafRef.current === null) {
+        obstacleRafRef.current = requestAnimationFrame(() => {
+          obstacleRafRef.current = null;
+          const pt = pendingObstaclePtRef.current;
+          pendingObstaclePtRef.current = null;
+          if (!pt) return;
+          setActiveObstacleBox((prev) => (prev ? { ...prev, x2: pt.x, y2: pt.y } : null));
+        });
+      }
     }
   };
 
   const handlePointerUp = () => {
+    if (obstacleRafRef.current !== null) {
+      cancelAnimationFrame(obstacleRafRef.current);
+      obstacleRafRef.current = null;
+    }
+    pendingObstaclePtRef.current = null;
     if (tool === 'wall' && activeStroke.length >= 2) {
       pushHistory();
       const incoming = strokeToStraightSegments(activeStroke, {

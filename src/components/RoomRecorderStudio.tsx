@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
@@ -14,8 +14,12 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { FreehandRoomSketcher } from './FreehandRoomSketcher';
-import { VideoTo3DStudio } from './VideoTo3DStudio';
+const FreehandRoomSketcher = lazy(() =>
+  import('./FreehandRoomSketcher').then((m) => ({ default: m.FreehandRoomSketcher }))
+);
+const VideoTo3DStudio = lazy(() =>
+  import('./VideoTo3DStudio').then((m) => ({ default: m.VideoTo3DStudio }))
+);
 import {
   buildRoomFromARCoreResult,
   checkNativeARCoreAvailability,
@@ -1002,7 +1006,7 @@ export function RoomRecorderStudio({
           {!nativeAR?.available && (
             <p className="scanner-status-note">
               ¿Android? Para <strong>Espacio de Puntos 3D con Auto-VR + IA offline</strong>, instala el APK en{' '}
-              <strong>Releases v0.11.0</strong>.
+              <strong>Releases v0.12.0</strong>.
             </p>
           )}
           {statusMsg && <p className="scanner-status-note">{statusMsg}</p>}
@@ -1010,25 +1014,29 @@ export function RoomRecorderStudio({
       )}
 
       {mode === 'draw' && (
-        <FreehandRoomSketcher
-          initialCeilingHeightMm={ceilingHeightMm}
-          onCancel={() => setMode('idle')}
-          onApply={(payload) => {
-            setMode('idle');
-            onApplyCapturedRoom(payload);
-          }}
-        />
+        <Suspense fallback={<div className="panel-skeleton">Cargando herramienta de dibujo...</div>}>
+          <FreehandRoomSketcher
+            initialCeilingHeightMm={ceilingHeightMm}
+            onCancel={() => setMode('idle')}
+            onApply={(payload) => {
+              setMode('idle');
+              onApplyCapturedRoom(payload);
+            }}
+          />
+        </Suspense>
       )}
 
       {mode === 'video3d' && (
-        <VideoTo3DStudio
-          initialCeilingHeightMm={ceilingHeightMm}
-          onCancel={() => setMode('idle')}
-          onApply={(payload) => {
-            setMode('idle');
-            onApplyCapturedRoom(payload);
-          }}
-        />
+        <Suspense fallback={<div className="panel-skeleton">Cargando Video a 3D...</div>}>
+          <VideoTo3DStudio
+            initialCeilingHeightMm={ceilingHeightMm}
+            onCancel={() => setMode('idle')}
+            onApply={(payload) => {
+              setMode('idle');
+              onApplyCapturedRoom(payload);
+            }}
+          />
+        </Suspense>
       )}
 
       {mode === 'live' && (

@@ -528,6 +528,7 @@ export async function processVideoFileTo3D(
     }
 
     onProgress?.('Fusionando vistas 3D y paleta CIELAB...', 78);
+    await new Promise<void>((r) => window.setTimeout(r, 0));
     const sharp = selectSharpKeyframes(candidates, 36);
     const report = reconstructFromVideoFrames(sharp, {
       cameraHeightMm: opts.cameraHeightMm,

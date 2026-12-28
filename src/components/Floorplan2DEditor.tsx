@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { getRoomBounds } from '../core/sceneBuilder';
+import { getRoomBounds } from '../core/roomBounds';
 import { computeFloorAreaM2, computeWallLengthsMm, snapToGridMm } from '../core/webxr';
 import type { CustomModel, Point2D, RoomConfig, ScanTransform } from '../core/types';
 

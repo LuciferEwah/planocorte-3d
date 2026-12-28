@@ -44,6 +44,10 @@ export function ModelBuilderPanel({
   const selected = models.find((m) => m.id === selectedModelId) ?? models[0] ?? null;
   const warnings = useMemo(() => checkModelRoomWarnings(room, models), [room, models]);
   const warningModelIds = useMemo(() => new Set(warnings.map((w) => w.modelId)), [warnings]);
+  const pieceCountById = useMemo(
+    () => new Map(models.map((m) => [m.id, generateModelPieces(m).length])),
+    [models]
+  );
   const physics = useMemo(() => (selected ? analyzeModelPhysics(selected) : null), [selected]);
 
   const updateField = <K extends keyof CustomModel>(field: K, value: CustomModel[K]) => {
@@ -157,7 +161,7 @@ export function ModelBuilderPanel({
           <strong>Modelos en el espacio ({models.length})</strong>
           <div className="model-list">
             {models.map((m) => {
-              const count = generateModelPieces(m).length;
+              const count = pieceCountById.get(m.id) ?? 0;
               const isSelected = selected?.id === m.id;
               return (
                 <button

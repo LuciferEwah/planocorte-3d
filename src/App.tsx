@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type * as THREE from 'three';
 import {
   Box,
+  Copy,
   Download,
   FolderOpen,
   Map as MapIcon,
@@ -10,27 +11,40 @@ import {
   RotateCcw,
   ScanLine,
   Scissors,
+  Sparkles,
   Trash2,
   Undo2,
+  X,
 } from 'lucide-react';
 import { CapturePanel } from './components/CapturePanel';
-import { CutListPanel } from './components/CutListPanel';
-import { ExportPanel } from './components/ExportPanel';
-import { Floorplan2DEditor } from './components/Floorplan2DEditor';
 import { InstallBanner } from './components/InstallBanner';
-import { ModelBuilderPanel } from './components/ModelBuilderPanel';
-import { Viewport3D } from './components/Viewport3D';
-import { loadExternalScanWithMeta } from './core/scanImporter';
-import { disposeObject3D } from './core/sceneBuilder';
 import {
   createInitialProjectState,
   DEFAULT_SCAN_TRANSFORM,
   normalizeProjectState,
+  ROOM_PRESETS,
   type CustomModel,
   type Point2D,
   type ProjectState,
   type ScanTransform,
 } from './core/types';
+import { computeFloorAreaM2 } from './core/webxr';
+
+const Viewport3D = lazy(() =>
+  import('./components/Viewport3D').then((m) => ({ default: m.Viewport3D }))
+);
+const ModelBuilderPanel = lazy(() =>
+  import('./components/ModelBuilderPanel').then((m) => ({ default: m.ModelBuilderPanel }))
+);
+const CutListPanel = lazy(() =>
+  import('./components/CutListPanel').then((m) => ({ default: m.CutListPanel }))
+);
+const ExportPanel = lazy(() =>
+  import('./components/ExportPanel').then((m) => ({ default: m.ExportPanel }))
+);
+const Floorplan2DEditor = lazy(() =>
+  import('./components/Floorplan2DEditor').then((m) => ({ default: m.Floorplan2DEditor }))
+);
 
 type TabId = 'record' | 'plan' | 'model' | 'cutlist' | 'export';
 type PlanSubView = '3d' | '2d' | 'settings';
@@ -40,6 +54,13 @@ interface StoredProjectEntry {
   id: string;
   updatedAt: number;
   state: ProjectState;
+}
+
+interface ToastState {
+  id: number;
+  message: string;
+  tone?: 'info' | 'success' | 'warn';
+  canUndo?: boolean;
 }
 
 const LEGACY_STORAGE_KEY = 'planocorte-3d-state-v1';
@@ -114,6 +135,32 @@ export function App() {
   const { project, past, future } = history;
 
   const [showProjectsMenu, setShowProjectsMenu] = useState(false);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const toastTimerRef = useRef<number>(0);
+  const disposeFnRef = useRef<((obj: THREE.Object3D) => void) | null>(null);
+
+  const showToast = useCallback(
+    (message: string, options?: { tone?: 'info' | 'success' | 'warn'; canUndo?: boolean }) => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      const id = Date.now();
+      const canUndo = Boolean(options?.canUndo);
+      setToast({ id, message, tone: options?.tone ?? 'info', canUndo });
+      toastTimerRef.current = window.setTimeout(
+        () => {
+          toastTimerRef.current = 0;
+          setToast((cur) => (cur && cur.id === id ? null : cur));
+        },
+        canUndo ? 4500 : 3200
+      );
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   // Pantalla inicial limpia enfocada en Grabar el espacio
   const [activeTab, setActiveTab] = useState<TabId>('record');
@@ -165,8 +212,10 @@ export function App() {
   );
 
   const handleUndo = useCallback(() => {
+    let didUndo = false;
     setHistory((h) => {
       if (h.past.length === 0) return h;
+      didUndo = true;
       const previous = h.past[h.past.length - 1];
       return {
         project: previous,
@@ -174,11 +223,14 @@ export function App() {
         future: [h.project, ...h.future.slice(0, MAX_HISTORY - 1)],
       };
     });
-  }, []);
+    if (didUndo) showToast('Cambio deshecho');
+  }, [showToast]);
 
   const handleRedo = useCallback(() => {
+    let didRedo = false;
     setHistory((h) => {
       if (h.future.length === 0) return h;
+      didRedo = true;
       const next = h.future[0];
       return {
         project: next,
@@ -186,7 +238,8 @@ export function App() {
         future: h.future.slice(1),
       };
     });
-  }, []);
+    if (didRedo) showToast('Cambio rehecho');
+  }, [showToast]);
 
   useEffect(() => {
     if (selectedModelId && !project.models.some((m) => m.id === selectedModelId)) {
@@ -196,6 +249,10 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && showProjectsMenu) {
+        setShowProjectsMenu(false);
+        return;
+      }
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
@@ -209,7 +266,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo]);
+  }, [handleUndo, handleRedo, showProjectsMenu]);
 
   useEffect(() => {
     setLibrary((prev) => {
@@ -261,11 +318,16 @@ export function App() {
 
   useEffect(() => {
     return () => {
-      if (externalScan) disposeObject3D(externalScan);
+      if (externalScan && disposeFnRef.current) disposeFnRef.current(externalScan);
     };
   }, [externalScan]);
 
   const handleLoadExternalScan = async (file: File) => {
+    const [{ loadExternalScanWithMeta }, { disposeObject3D }] = await Promise.all([
+      import('./core/scanImporter'),
+      import('./core/sceneBuilder'),
+    ]);
+    disposeFnRef.current = disposeObject3D;
     const result = await loadExternalScanWithMeta(file);
     setExternalScan((prev) => {
       if (prev) disposeObject3D(prev);
@@ -278,17 +340,19 @@ export function App() {
     });
     setScanFootprint2D(result.footprint2D);
     setScanTransform(DEFAULT_SCAN_TRANSFORM);
+    showToast(`Escaneo cargado: ${file.name}`, { tone: 'success' });
   };
 
   const handleClearExternalScan = () => {
     setExternalScan((prev) => {
-      if (prev) disposeObject3D(prev);
+      if (prev && disposeFnRef.current) disposeFnRef.current(prev);
       return null;
     });
     setExternalScanName(null);
     setExternalScanMeta(null);
     setScanFootprint2D([]);
     setScanTransform(DEFAULT_SCAN_TRANSFORM);
+    showToast('Escaneo de referencia quitado');
   };
 
   const handleSwitchProject = (id: string) => {
@@ -298,6 +362,7 @@ export function App() {
     setHistory({ project: target.state, past: [], future: [] });
     setSelectedModelId(target.state.models[0]?.id ?? null);
     setShowProjectsMenu(false);
+    showToast(`Proyecto activo: ${target.state.room.name}`);
   };
 
   const handleCreateProject = () => {
@@ -309,10 +374,26 @@ export function App() {
     setHistory({ project: fresh, past: [], future: [] });
     setSelectedModelId(fresh.models[0]?.id ?? null);
     setShowProjectsMenu(false);
+    showToast(`Creado: ${fresh.room.name}`, { tone: 'success' });
+  };
+
+  const handleDuplicateProject = (id: string) => {
+    const source = library.find((e) => e.id === id);
+    if (!source) return;
+    const cloned = structuredClone(source.state);
+    cloned.room.name = `${source.state.room.name} (copia)`;
+    const newId = `proj-${Date.now()}`;
+    setLibrary((prev) => [{ id: newId, updatedAt: Date.now(), state: cloned }, ...prev]);
+    setActiveProjectId(newId);
+    setHistory({ project: cloned, past: [], future: [] });
+    setSelectedModelId(cloned.models[0]?.id ?? null);
+    setShowProjectsMenu(false);
+    showToast(`Duplicado: ${cloned.room.name}`, { tone: 'success' });
   };
 
   const handleDeleteProject = (id: string) => {
     if (library.length <= 1) return;
+    const target = library.find((e) => e.id === id);
     const remaining = library.filter((e) => e.id !== id);
     setLibrary(remaining);
     if (id === activeProjectId) {
@@ -320,6 +401,7 @@ export function App() {
       setHistory({ project: remaining[0].state, past: [], future: [] });
       setSelectedModelId(remaining[0].state.models[0]?.id ?? null);
     }
+    if (target) showToast(`Proyecto eliminado: ${target.state.room.name}`, { tone: 'warn' });
   };
 
   const handleAddModel = (model: CustomModel) => {
@@ -341,6 +423,7 @@ export function App() {
   };
 
   const handleDeleteModel = (id: string) => {
+    const target = project.models.find((m) => m.id === id);
     commitProject(
       (prev) => {
         const remaining = prev.models.filter((m) => m.id !== id);
@@ -351,6 +434,10 @@ export function App() {
       },
       { coalesce: false }
     );
+    showToast(target ? `Eliminado: ${target.name}` : 'Mueble eliminado', {
+      tone: 'warn',
+      canUndo: true,
+    });
   };
 
   const handleToggleCutDone = (key: string) => {
@@ -372,6 +459,14 @@ export function App() {
     setSelectedModelId(fresh.models[0]?.id ?? null);
     setExplodeFactor(0);
     setShowWalls(true);
+    showToast('Espacio reiniciado', { tone: 'warn', canUndo: true });
+  };
+
+  const handleQuickDemoRoom = () => {
+    const demo = structuredClone(ROOM_PRESETS.dormitorio.room);
+    commitProject((prev) => ({ ...prev, room: demo }), { coalesce: false });
+    setPlanSubView('3d');
+    showToast('Habitación rápida cargada (4 × 3.2 m)', { tone: 'success', canUndo: true });
   };
 
   const handleToggleWalls = useCallback(() => setShowWalls((v) => !v), []);
@@ -390,6 +485,10 @@ export function App() {
   ];
 
   const hasRoom = project.room.vertices.length >= 3;
+  const roomAreaM2 = useMemo(
+    () => (hasRoom ? computeFloorAreaM2(project.room.vertices) : 0),
+    [hasRoom, project.room.vertices]
+  );
 
   const renderEmptyRoomState = (contextLabel: string) => (
     <div className="empty-room-shell no-print">
@@ -406,7 +505,14 @@ export function App() {
             className="btn-primary full-width"
             onClick={() => setActiveTab('record')}
           >
-            <ScanLine size={16} /> Iniciar mapeo 3D en vivo
+            <ScanLine size={16} /> Iniciar mapeo 3D / Dibujo
+          </button>
+          <button
+            type="button"
+            className="btn-secondary full-width"
+            onClick={handleQuickDemoRoom}
+          >
+            <Sparkles size={15} /> Probar con habitación rápida (4 × 3.2 m)
           </button>
           <button
             type="button"
@@ -430,7 +536,10 @@ export function App() {
           <img src="./icon.svg" alt="PlanoCorte 3D" className="brand-icon" />
           <div>
             <h1>PlanoCorte 3D</h1>
-            <span className="brand-sub">{project.room.name} · v0.11.0</span>
+            <span className="brand-sub">
+              {project.room.name}
+              {roomAreaM2 > 0 ? ` · ${roomAreaM2} m²` : ''} · v0.12.0
+            </span>
           </div>
         </div>
         <div className="hud-actions">
@@ -485,45 +594,87 @@ export function App() {
             onClick={() => setActiveTab(id)}
           >
             <Icon size={16} /> {label}
+            {id === 'plan' && hasRoom && <span className="nav-dot" aria-label="Plano listo" />}
+            {id === 'model' && project.models.length > 0 && (
+              <span className="nav-badge">{project.models.length}</span>
+            )}
           </button>
         ))}
       </nav>
 
       {showProjectsMenu && (
-        <div className="projects-drawer no-print">
-          <div className="card-header between">
-            <strong>Proyectos locales ({library.length})</strong>
-            <button type="button" className="chip-btn" onClick={handleCreateProject}>
-              <Plus size={14} /> Nuevo proyecto
-            </button>
-          </div>
-          <div className="projects-list">
-            {library.map((entry) => (
-              <div
-                key={entry.id}
-                className={`project-row ${entry.id === activeProjectId ? 'active' : ''}`}
-              >
-                <button
-                  type="button"
-                  className="project-row-btn"
-                  onClick={() => handleSwitchProject(entry.id)}
-                >
-                  <strong>{entry.state.room.name}</strong>
-                  <span className="muted-text">{entry.state.models.length} modelo(s)</span>
+        <>
+          <div
+            className="drawer-backdrop no-print"
+            onClick={() => setShowProjectsMenu(false)}
+            aria-hidden="true"
+          />
+          <div className="projects-drawer no-print" role="dialog" aria-label="Proyectos locales">
+            <div className="card-header between">
+              <strong>Proyectos locales ({library.length})</strong>
+              <div className="row-actions">
+                <button type="button" className="chip-btn" onClick={handleCreateProject}>
+                  <Plus size={14} /> Nuevo proyecto
                 </button>
                 <button
                   type="button"
-                  className="icon-danger-btn"
-                  disabled={library.length <= 1}
-                  onClick={() => handleDeleteProject(entry.id)}
-                  title="Eliminar proyecto"
+                  className="banner-close"
+                  onClick={() => setShowProjectsMenu(false)}
+                  aria-label="Cerrar proyectos"
                 >
-                  <Trash2 size={14} />
+                  <X size={16} />
                 </button>
               </div>
-            ))}
+            </div>
+            <div className="projects-list">
+              {library.map((entry) => {
+                const entryArea =
+                  entry.state.room.vertices.length >= 3
+                    ? computeFloorAreaM2(entry.state.room.vertices)
+                    : 0;
+                return (
+                  <div
+                    key={entry.id}
+                    className={`project-row ${entry.id === activeProjectId ? 'active' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      className="project-row-btn"
+                      onClick={() => handleSwitchProject(entry.id)}
+                    >
+                      <strong>{entry.state.room.name}</strong>
+                      <span className="muted-text">
+                        {entryArea > 0 ? `${entryArea} m² · ` : ''}
+                        {entry.state.models.length} modelo(s)
+                      </span>
+                    </button>
+                    <div className="row-actions">
+                      <button
+                        type="button"
+                        className="icon-subtle-btn"
+                        onClick={() => handleDuplicateProject(entry.id)}
+                        title="Duplicar proyecto"
+                        aria-label={`Duplicar ${entry.state.room.name}`}
+                      >
+                        <Copy size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-danger-btn"
+                        disabled={library.length <= 1}
+                        onClick={() => handleDeleteProject(entry.id)}
+                        title="Eliminar proyecto"
+                        aria-label={`Eliminar ${entry.state.room.name}`}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
-        </div>
+        </>
       )}
 
       <InstallBanner />
@@ -586,20 +737,22 @@ export function App() {
             {planSubView === '3d' &&
               (hasRoom ? (
                 <div className="fullscreen-viewport no-print">
-                  <Viewport3D
-                    room={project.room}
-                    models={project.models}
-                    explodeFactor={explodeFactor}
-                    onExplodeChange={setExplodeFactor}
-                    showWalls={showWalls}
-                    onToggleWalls={handleToggleWalls}
-                    showPhysics={showPhysics}
-                    onTogglePhysics={handleTogglePhysics}
-                    selectedModelId={selectedModelId}
-                    onSelectModel={setSelectedModelId}
-                    externalScan={externalScan}
-                    scanTransform={scanTransform}
-                  />
+                  <Suspense fallback={<div className="panel-skeleton">Cargando visor 3D...</div>}>
+                    <Viewport3D
+                      room={project.room}
+                      models={project.models}
+                      explodeFactor={explodeFactor}
+                      onExplodeChange={setExplodeFactor}
+                      showWalls={showWalls}
+                      onToggleWalls={handleToggleWalls}
+                      showPhysics={showPhysics}
+                      onTogglePhysics={handleTogglePhysics}
+                      selectedModelId={selectedModelId}
+                      onSelectModel={setSelectedModelId}
+                      externalScan={externalScan}
+                      scanTransform={scanTransform}
+                    />
+                  </Suspense>
                 </div>
               ) : (
                 renderEmptyRoomState('Vista 3D')
@@ -625,15 +778,17 @@ export function App() {
                           ))}
                         </div>
                       </div>
-                      <Floorplan2DEditor
-                        mode="room"
-                        room={project.room}
-                        models={project.models}
-                        snapStepMm={snapStepMm}
-                        scanFootprint2D={scanFootprint2D}
-                        scanTransform={scanTransform}
-                        onChangeRoom={(room) => commitProject((prev) => ({ ...prev, room }))}
-                      />
+                      <Suspense fallback={<div className="panel-skeleton">Cargando plano 2D...</div>}>
+                        <Floorplan2DEditor
+                          mode="room"
+                          room={project.room}
+                          models={project.models}
+                          snapStepMm={snapStepMm}
+                          scanFootprint2D={scanFootprint2D}
+                          scanTransform={scanTransform}
+                          onChangeRoom={(room) => commitProject((prev) => ({ ...prev, room }))}
+                        />
+                      </Suspense>
                     </div>
                   </div>
                 </div>
@@ -685,34 +840,38 @@ export function App() {
 
               <div className={`model-split ${modelMobileView === '3d' ? 'show-3d' : 'show-edit'}`}>
                 <section className="model-viewport-pane no-print" aria-label="Visor 3D de muebles">
-                  <Viewport3D
-                    room={project.room}
-                    models={project.models}
-                    explodeFactor={explodeFactor}
-                    onExplodeChange={setExplodeFactor}
-                    showWalls={showWalls}
-                    onToggleWalls={handleToggleWalls}
-                    showPhysics={showPhysics}
-                    onTogglePhysics={handleTogglePhysics}
-                    selectedModelId={selectedModelId}
-                    onSelectModel={setSelectedModelId}
-                    externalScan={externalScan}
-                    scanTransform={scanTransform}
-                  />
+                  <Suspense fallback={<div className="panel-skeleton">Cargando visor 3D...</div>}>
+                    <Viewport3D
+                      room={project.room}
+                      models={project.models}
+                      explodeFactor={explodeFactor}
+                      onExplodeChange={setExplodeFactor}
+                      showWalls={showWalls}
+                      onToggleWalls={handleToggleWalls}
+                      showPhysics={showPhysics}
+                      onTogglePhysics={handleTogglePhysics}
+                      selectedModelId={selectedModelId}
+                      onSelectModel={setSelectedModelId}
+                      externalScan={externalScan}
+                      scanTransform={scanTransform}
+                    />
+                  </Suspense>
                 </section>
                 <aside className="model-side-pane">
                   <div className="panel-scroll">
-                    <ModelBuilderPanel
-                      room={project.room}
-                      models={project.models}
-                      selectedModelId={selectedModelId}
-                      scanFootprint2D={scanFootprint2D}
-                      scanTransform={scanTransform}
-                      onSelectModel={setSelectedModelId}
-                      onAddModel={handleAddModel}
-                      onUpdateModel={handleUpdateModel}
-                      onDeleteModel={handleDeleteModel}
-                    />
+                    <Suspense fallback={<div className="panel-skeleton">Cargando diseñador de muebles...</div>}>
+                      <ModelBuilderPanel
+                        room={project.room}
+                        models={project.models}
+                        selectedModelId={selectedModelId}
+                        scanFootprint2D={scanFootprint2D}
+                        scanTransform={scanTransform}
+                        onSelectModel={setSelectedModelId}
+                        onAddModel={handleAddModel}
+                        onUpdateModel={handleUpdateModel}
+                        onDeleteModel={handleDeleteModel}
+                      />
+                    </Suspense>
                   </div>
                 </aside>
               </div>
@@ -725,39 +884,41 @@ export function App() {
         {activeTab === 'cutlist' && (
           <div className="single-mode-scroll">
             <div className="single-mode-container wide">
-              <CutListPanel
-                project={project}
-                models={project.models}
-                activeSheetId={project.activeSheetId}
-                customSheet={project.customSheet}
-                allowRotation={project.allowRotation}
-                optimizerAlgorithm={project.optimizerAlgorithm ?? 'maxrects'}
-                respectGrain={project.respectGrain ?? true}
-                trimMm={project.trimMm ?? 0}
-                sheetPrice={project.sheetPrice ?? 0}
-                currencySymbol={project.currencySymbol ?? '$'}
-                cutDoneMap={project.cutDoneMap}
-                onChangeActiveSheetId={(activeSheetId) =>
-                  commitProject((prev) => ({ ...prev, activeSheetId }))
-                }
-                onChangeCustomSheet={(customSheet) =>
-                  commitProject((prev) => ({ ...prev, customSheet }))
-                }
-                onChangeAllowRotation={(allowRotation) =>
-                  commitProject((prev) => ({ ...prev, allowRotation }))
-                }
-                onChangeAlgorithm={(optimizerAlgorithm) =>
-                  commitProject((prev) => ({ ...prev, optimizerAlgorithm }))
-                }
-                onChangeRespectGrain={(respectGrain) =>
-                  commitProject((prev) => ({ ...prev, respectGrain }))
-                }
-                onChangeTrimMm={(trimMm) => commitProject((prev) => ({ ...prev, trimMm }))}
-                onChangeSheetPrice={(sheetPrice) =>
-                  commitProject((prev) => ({ ...prev, sheetPrice }))
-                }
-                onToggleCutDone={handleToggleCutDone}
-              />
+              <Suspense fallback={<div className="panel-skeleton">Cargando optimizador de cortes...</div>}>
+                <CutListPanel
+                  project={project}
+                  models={project.models}
+                  activeSheetId={project.activeSheetId}
+                  customSheet={project.customSheet}
+                  allowRotation={project.allowRotation}
+                  optimizerAlgorithm={project.optimizerAlgorithm ?? 'maxrects'}
+                  respectGrain={project.respectGrain ?? true}
+                  trimMm={project.trimMm ?? 0}
+                  sheetPrice={project.sheetPrice ?? 0}
+                  currencySymbol={project.currencySymbol ?? '$'}
+                  cutDoneMap={project.cutDoneMap}
+                  onChangeActiveSheetId={(activeSheetId) =>
+                    commitProject((prev) => ({ ...prev, activeSheetId }))
+                  }
+                  onChangeCustomSheet={(customSheet) =>
+                    commitProject((prev) => ({ ...prev, customSheet }))
+                  }
+                  onChangeAllowRotation={(allowRotation) =>
+                    commitProject((prev) => ({ ...prev, allowRotation }))
+                  }
+                  onChangeAlgorithm={(optimizerAlgorithm) =>
+                    commitProject((prev) => ({ ...prev, optimizerAlgorithm }))
+                  }
+                  onChangeRespectGrain={(respectGrain) =>
+                    commitProject((prev) => ({ ...prev, respectGrain }))
+                  }
+                  onChangeTrimMm={(trimMm) => commitProject((prev) => ({ ...prev, trimMm }))}
+                  onChangeSheetPrice={(sheetPrice) =>
+                    commitProject((prev) => ({ ...prev, sheetPrice }))
+                  }
+                  onToggleCutDone={handleToggleCutDone}
+                />
+              </Suspense>
             </div>
           </div>
         )}
@@ -766,18 +927,51 @@ export function App() {
         {activeTab === 'export' && (
           <div className="single-mode-scroll">
             <div className="single-mode-container">
-              <ExportPanel
-                project={project}
-                explodeFactor={explodeFactor}
-                onImportProject={(imported) => {
-                  commitProject(() => imported, { coalesce: false });
-                  setSelectedModelId(imported.models[0]?.id ?? null);
-                }}
-              />
+              <Suspense fallback={<div className="panel-skeleton">Cargando exportador...</div>}>
+                <ExportPanel
+                  project={project}
+                  explodeFactor={explodeFactor}
+                  onImportProject={(imported) => {
+                    commitProject(() => imported, { coalesce: false });
+                    setSelectedModelId(imported.models[0]?.id ?? null);
+                    showToast(`Importado: ${imported.room.name}`, { tone: 'success' });
+                  }}
+                />
+              </Suspense>
             </div>
           </div>
         )}
       </main>
+
+      {toast && (
+        <div
+          className={`app-toast tone-${toast.tone ?? 'info'} no-print`}
+          role="status"
+          aria-live="polite"
+        >
+          <span>{toast.message}</span>
+          {toast.canUndo && past.length > 0 && (
+            <button
+              type="button"
+              className="toast-undo-btn"
+              onClick={() => {
+                handleUndo();
+                setToast(null);
+              }}
+            >
+              Deshacer
+            </button>
+          )}
+          <button
+            type="button"
+            className="banner-close"
+            onClick={() => setToast(null)}
+            aria-label="Cerrar notificación"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
 
       <nav className="mobile-bottom-nav five no-print" aria-label="Navegación móvil">
         {navItems.map(({ id, label, icon: Icon }) => (
@@ -787,7 +981,13 @@ export function App() {
             className={`mobile-nav-btn ${activeTab === id ? 'active' : ''}`}
             onClick={() => setActiveTab(id)}
           >
-            <Icon size={18} />
+            <span className="mobile-nav-icon-wrap">
+              <Icon size={18} />
+              {id === 'plan' && hasRoom && <span className="nav-dot mobile" aria-hidden="true" />}
+              {id === 'model' && project.models.length > 0 && (
+                <span className="nav-badge mobile">{project.models.length}</span>
+              )}
+            </span>
             <span>{label}</span>
           </button>
         ))}
