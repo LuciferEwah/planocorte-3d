@@ -538,7 +538,7 @@ export function App() {
             <h1>PlanoCorte 3D</h1>
             <span className="brand-sub">
               {project.room.name}
-              {roomAreaM2 > 0 ? ` · ${roomAreaM2} m²` : ''} · v0.12.0
+              {roomAreaM2 > 0 ? ` · ${roomAreaM2} m²` : ''} · v0.12.1
             </span>
           </div>
         </div>
@@ -786,7 +786,13 @@ export function App() {
                           snapStepMm={snapStepMm}
                           scanFootprint2D={scanFootprint2D}
                           scanTransform={scanTransform}
-                          onChangeRoom={(room) => commitProject((prev) => ({ ...prev, room }))}
+                          canUndo={past.length > 0}
+                          canRedo={future.length > 0}
+                          onUndo={handleUndo}
+                          onRedo={handleRedo}
+                          onChangeRoom={(room, opts) =>
+                            commitProject((prev) => ({ ...prev, room }), opts)
+                          }
                         />
                       </Suspense>
                     </div>

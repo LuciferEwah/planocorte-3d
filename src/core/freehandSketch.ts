@@ -480,3 +480,83 @@ export function sketchObstaclesToCustomModels(
     };
   });
 }
+
+// ===== v0.12.1: Cámara 2D (zoom/pan multitáctil y encuadre automático) =====
+export const SKETCH_DEFAULT_VIEW_MM = 7200;
+export const SKETCH_MIN_VIEW_MM = 1400;
+export const SKETCH_MAX_VIEW_MM = 16000;
+
+export interface SketchCamera {
+  x: number;
+  y: number;
+  size: number;
+}
+
+export function clampSketchCamera(cam: SketchCamera): SketchCamera {
+  const size = Math.max(SKETCH_MIN_VIEW_MM, Math.min(SKETCH_MAX_VIEW_MM, cam.size));
+  const x = Math.max(-6000, Math.min(12000, cam.x));
+  const y = Math.max(-6000, Math.min(12000, cam.y));
+  return { x, y, size };
+}
+
+/**
+ * Escala el tamaño de vista por `factor` (< 1 acerca, > 1 aleja) manteniendo inmóvil
+ * el punto del mundo bajo `(normX, normY)` en coordenadas normalizadas [0..1].
+ */
+export function zoomSketchCameraAt(
+  cam: SketchCamera,
+  factor: number,
+  normX: number,
+  normY: number
+): SketchCamera {
+  const clampedFactor = Number.isFinite(factor) && factor > 0 ? factor : 1;
+  const nextSize = Math.max(
+    SKETCH_MIN_VIEW_MM,
+    Math.min(SKETCH_MAX_VIEW_MM, cam.size * clampedFactor)
+  );
+  const worldX = cam.x + normX * cam.size;
+  const worldY = cam.y + normY * cam.size;
+  return clampSketchCamera({
+    x: worldX - normX * nextSize,
+    y: worldY - normY * nextSize,
+    size: nextSize,
+  });
+}
+
+export function panSketchCamera(
+  cam: SketchCamera,
+  dxNorm: number,
+  dyNorm: number
+): SketchCamera {
+  return clampSketchCamera({
+    x: cam.x - dxNorm * cam.size,
+    y: cam.y - dyNorm * cam.size,
+    size: cam.size,
+  });
+}
+
+export function fitSketchCameraToSegments(segments: SketchSegment[]): SketchCamera {
+  if (segments.length === 0) {
+    return { x: 0, y: 0, size: SKETCH_DEFAULT_VIEW_MM };
+  }
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const s of segments) {
+    minX = Math.min(minX, s.a.x, s.b.x);
+    maxX = Math.max(maxX, s.a.x, s.b.x);
+    minY = Math.min(minY, s.a.y, s.b.y);
+    maxY = Math.max(maxY, s.a.y, s.b.y);
+  }
+  const span = Math.max(maxX - minX, maxY - minY, 1000);
+  const pad = Math.max(900, span * 0.28);
+  const size = Math.max(SKETCH_MIN_VIEW_MM, Math.min(SKETCH_MAX_VIEW_MM, span + pad * 2));
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  return clampSketchCamera({
+    x: cx - size * 0.5,
+    y: cy - size * 0.5,
+    size,
+  });
+}

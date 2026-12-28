@@ -1619,3 +1619,82 @@ describe('v0.12.0 performance & UX helpers', () => {
     }
   });
 });
+
+describe('v0.12.1 freehand sketcher 2D camera (pinch-zoom, pan & fit)', () => {
+  it('zooms around cursor preserving world coordinate and clamps bounds', async () => {
+    const {
+      SKETCH_DEFAULT_VIEW_MM,
+      SKETCH_MAX_VIEW_MM,
+      SKETCH_MIN_VIEW_MM,
+      fitSketchCameraToSegments,
+      panSketchCamera,
+      zoomSketchCameraAt,
+    } = await import('../freehandSketch');
+
+    const cam0 = { x: 0, y: 0, size: SKETCH_DEFAULT_VIEW_MM };
+    const normX = 0.25;
+    const normY = 0.75;
+    const anchorX = cam0.x + normX * cam0.size;
+    const anchorY = cam0.y + normY * cam0.size;
+
+    const zoomedIn = zoomSketchCameraAt(cam0, 0.5, normX, normY);
+    expect(zoomedIn.size).toBe(SKETCH_DEFAULT_VIEW_MM * 0.5);
+    expect(zoomedIn.x + normX * zoomedIn.size).toBeCloseTo(anchorX, 4);
+    expect(zoomedIn.y + normY * zoomedIn.size).toBeCloseTo(anchorY, 4);
+
+    const tooClose = zoomSketchCameraAt(cam0, 0.01, 0.5, 0.5);
+    expect(tooClose.size).toBe(SKETCH_MIN_VIEW_MM);
+
+    const tooFar = zoomSketchCameraAt(cam0, 10, 0.5, 0.5);
+    expect(tooFar.size).toBe(SKETCH_MAX_VIEW_MM);
+
+    const panned = panSketchCamera(cam0, 0.1, -0.05);
+    expect(panned.x).toBeCloseTo(-720, 4);
+    expect(panned.y).toBeCloseTo(360, 4);
+
+    const fit = fitSketchCameraToSegments([
+      { id: 's1', a: { x: 1000, y: 1000 }, b: { x: 3550, y: 1000 } },
+      { id: 's2', a: { x: 3550, y: 1000 }, b: { x: 3550, y: 4950 } },
+    ]);
+    expect(fit.x).toBeLessThan(1000);
+    expect(fit.y).toBeLessThan(1000);
+    expect(fit.x + fit.size).toBeGreaterThan(3550);
+    expect(fit.y + fit.size).toBeGreaterThan(4950);
+  });
+
+  it('resizes walls orthogonally, removes collinear points & scales proportionally', async () => {
+    const {
+      removeCollinearRoomVertices,
+      resizeRoomWallLength,
+      scaleRoomVerticesProportional,
+    } = await import('../roomBounds');
+
+    const rect = [
+      { x: 0, y: 0 },
+      { x: 3000, y: 0 },
+      { x: 3000, y: 2000 },
+      { x: 0, y: 2000 },
+    ];
+    const widened = resizeRoomWallLength(rect, 0, 4200, 10);
+    expect(widened[1].x - widened[0].x).toBe(4200);
+    expect(widened[2].x - widened[3].x).toBe(4200); // mantiene ángulo de 90°
+    expect(widened[2].y - widened[1].y).toBe(2000);
+
+    const withExtra = [
+      { x: 0, y: 0 },
+      { x: 2550, y: 0 },
+      { x: 2550, y: 3950 },
+      { x: 1050, y: 3950 },
+      { x: 1050, y: 2600 },
+      { x: 0, y: 2600 },
+      { x: 0, y: 1950 }, // punto extra colineal
+      { x: 0, y: 1350 }, // punto extra colineal
+    ];
+    const cleaned = removeCollinearRoomVertices(withExtra);
+    expect(cleaned.length).toBe(6);
+
+    const scaled = scaleRoomVerticesProportional(rect, 0, 6000, 10);
+    expect(scaled[1].x).toBe(6000);
+    expect(scaled[2].y).toBe(4000);
+  });
+});

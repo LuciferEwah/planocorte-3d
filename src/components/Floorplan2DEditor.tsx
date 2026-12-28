@@ -1,7 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { getRoomBounds } from '../core/roomBounds';
+import { Plus, Redo2, Ruler, Sparkles, Trash2, Undo2, X } from 'lucide-react';
+import {
+  getRoomBounds,
+  removeCollinearRoomVertices,
+  resizeRoomWallLength,
+  scaleRoomVerticesProportional,
+} from '../core/roomBounds';
 import { computeFloorAreaM2, computeWallLengthsMm, snapToGridMm } from '../core/webxr';
 import type { CustomModel, Point2D, RoomConfig, ScanTransform } from '../core/types';
+
+type RoomEditTool = 'measure' | 'add_point' | 'remove_point';
 
 interface Floorplan2DEditorProps {
   mode: 'room' | 'models';
@@ -12,7 +20,11 @@ interface Floorplan2DEditorProps {
   snapStepMm?: number;
   scanFootprint2D?: Point2D[];
   scanTransform?: ScanTransform;
-  onChangeRoom?: (room: RoomConfig) => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  onChangeRoom?: (room: RoomConfig, options?: { coalesce?: boolean }) => void;
   onSelectModel?: (id: string | null) => void;
   onMoveModel?: (id: string, posXMm: number, posZMm: number) => void;
   onRotateModel90?: (id: string) => void;
@@ -72,12 +84,19 @@ export function Floorplan2DEditor({
   snapStepMm = 50,
   scanFootprint2D = [],
   scanTransform,
+  canUndo = false,
+  canRedo = false,
+  onUndo,
+  onRedo,
   onChangeRoom,
   onSelectModel,
   onMoveModel,
   onRotateModel90,
 }: Floorplan2DEditorProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const [roomTool, setRoomTool] = useState<RoomEditTool>('measure');
+  const [editingWallIdx, setEditingWallIdx] = useState<number | null>(null);
+  const [editingWallMeters, setEditingWallMeters] = useState('');
   const [draggingVertexIdx, setDraggingVertexIdx] = useState<number | null>(null);
   const [draggingModelId, setDraggingModelId] = useState<string | null>(null);
   const dragOffsetRef = useRef<Point2D>({ x: 0, y: 0 });
@@ -88,6 +107,17 @@ export function Floorplan2DEditor({
   const bounds = useMemo(() => getRoomBounds(room), [room]);
   const wallLengths = useMemo(() => computeWallLengthsMm(room.vertices), [room.vertices]);
   const areaM2 = useMemo(() => computeFloorAreaM2(room.vertices), [room.vertices]);
+  const collinearVertices = useMemo(
+    () => removeCollinearRoomVertices(room.vertices),
+    [room.vertices]
+  );
+  const collinearCount = room.vertices.length - collinearVertices.length;
+
+  useEffect(() => {
+    if (editingWallIdx !== null && editingWallIdx >= room.vertices.length) {
+      setEditingWallIdx(null);
+    }
+  }, [editingWallIdx, room.vertices.length]);
 
   const liveMetrics = useMemo<ViewBoxMetrics>(() => {
     const maxSpan = Math.max(bounds.widthMm, bounds.depthMm, 1200);
@@ -131,9 +161,53 @@ export function Floorplan2DEditor({
   const handleVertexPointerDown = (index: number, e: ReactPointerEvent<SVGCircleElement>) => {
     if (mode !== 'room' || !onChangeRoom) return;
     e.stopPropagation();
+    if (roomTool === 'remove_point') {
+      handleRemoveVertex(index);
+      return;
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
     lockedViewBoxRef.current = liveMetrics;
     setDraggingVertexIdx(index);
+  };
+
+  const handleRemoveVertex = (index: number) => {
+    if (!onChangeRoom || room.vertices.length <= 3) return;
+    const next = room.vertices.filter((_, i) => i !== index);
+    const nextOpenings = (room.openings ?? []).filter((o) => o.wallIndex < next.length);
+    setEditingWallIdx(null);
+    onChangeRoom({ ...room, vertices: next, openings: nextOpenings }, { coalesce: false });
+    if (next.length <= 3 && roomTool === 'remove_point') {
+      setRoomTool('measure');
+    }
+  };
+
+  const handleOpenWallEdit = (wallIndex: number) => {
+    if (mode !== 'room' || !onChangeRoom) return;
+    const lenM = (wallLengths[wallIndex] ?? 0) / 1000;
+    setEditingWallIdx(wallIndex);
+    setEditingWallMeters(lenM.toFixed(2));
+  };
+
+  const handleApplyWallMeasure = (proportional: boolean) => {
+    if (editingWallIdx === null || !onChangeRoom) return;
+    const meters = Number(editingWallMeters.replace(',', '.'));
+    if (!Number.isFinite(meters) || meters < 0.2 || meters > 40) return;
+    const targetMm = meters * 1000;
+    const nextVerts = proportional
+      ? scaleRoomVerticesProportional(room.vertices, editingWallIdx, targetMm, snapStepMm)
+      : resizeRoomWallLength(room.vertices, editingWallIdx, targetMm, snapStepMm);
+    onChangeRoom({ ...room, vertices: nextVerts }, { coalesce: false });
+    setEditingWallIdx(null);
+  };
+
+  const handleCleanCollinear = () => {
+    if (!onChangeRoom || collinearCount <= 0) return;
+    const nextOpenings = (room.openings ?? []).filter((o) => o.wallIndex < collinearVertices.length);
+    setEditingWallIdx(null);
+    onChangeRoom(
+      { ...room, vertices: collinearVertices, openings: nextOpenings },
+      { coalesce: false }
+    );
   };
 
   const handleModelPointerDown = (model: CustomModel, e: ReactPointerEvent<SVGGElement>) => {
@@ -208,7 +282,7 @@ export function Floorplan2DEditor({
     };
     const next = [...room.vertices];
     next.splice(wallIndex + 1, 0, mid);
-    onChangeRoom({ ...room, vertices: next });
+    onChangeRoom({ ...room, vertices: next }, { coalesce: false });
   };
 
   const gridLines = useMemo(() => {
@@ -235,10 +309,74 @@ export function Floorplan2DEditor({
 
   return (
     <div className="floorplan-wrap">
+      {mode === 'room' && onChangeRoom && (
+        <div className="floorplan-tools-bar" role="toolbar" aria-label="Herramientas del plano 2D">
+          <button
+            type="button"
+            className={`chip-btn ${roomTool === 'measure' ? 'active-chip' : ''}`}
+            onClick={() => setRoomTool('measure')}
+          >
+            <Ruler size={13} /> Editar medida
+          </button>
+          <button
+            type="button"
+            className={`chip-btn ${roomTool === 'add_point' ? 'active-chip' : ''}`}
+            onClick={() => setRoomTool('add_point')}
+          >
+            <Plus size={13} /> Poner punto
+          </button>
+          <button
+            type="button"
+            className={`chip-btn ${roomTool === 'remove_point' ? 'active-chip danger-chip' : ''}`}
+            disabled={room.vertices.length <= 3}
+            onClick={() => setRoomTool('remove_point')}
+          >
+            <Trash2 size={13} /> Quitar punto
+          </button>
+          {onUndo && (
+            <button
+              type="button"
+              className="chip-btn"
+              disabled={!canUndo}
+              onClick={onUndo}
+              title="Deshacer última acción"
+            >
+              <Undo2 size={13} /> Deshacer
+            </button>
+          )}
+          {onRedo && (
+            <button
+              type="button"
+              className="chip-btn"
+              disabled={!canRedo}
+              onClick={onRedo}
+              title="Rehacer acción"
+              aria-label="Rehacer"
+            >
+              <Redo2 size={13} />
+            </button>
+          )}
+          {collinearCount > 0 && (
+            <button
+              type="button"
+              className="chip-btn"
+              onClick={handleCleanCollinear}
+              title="Eliminar puntos redundantes en líneas rectas"
+            >
+              <Sparkles size={13} /> Limpiar {collinearCount} extra
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="floorplan-toolbar">
         <span className="muted-text">
           {mode === 'room'
-            ? `Arrastra P1..P${room.vertices.length} o toca + en un muro (${snapStepMm} mm).`
+            ? roomTool === 'measure'
+              ? `Toca una medida para editarla o arrastra P1..P${room.vertices.length} (${snapStepMm} mm).`
+              : roomTool === 'add_point'
+                ? 'Toca + en un muro para agregar una esquina intermedia.'
+                : 'Toca un punto rojo (×) para quitarlo del contorno.'
             : 'Arrastra los muebles para ubicarlos en planta. Doble toque: rotar 90°.'}
         </span>
         <span className="pill">{areaM2} m²</span>
@@ -390,75 +528,176 @@ export function Floorplan2DEditor({
           const b = room.vertices[(i + 1) % room.vertices.length];
           const mx = (a.x + b.x) / 2;
           const my = (a.y + b.y) / 2;
+          const isEditingThis = editingWallIdx === i;
+          const pillW = Math.max(660, labelSize * 4.5);
+          const pillH = Math.max(240, labelSize * 1.55);
           return (
             <g key={`lbl-${i}`}>
-              <text
-                x={mx}
-                y={my}
-                fill="#f8fafc"
-                fontSize={labelSize}
-                textAnchor="middle"
-                dominantBaseline="central"
-                fontWeight="600"
-                pointerEvents="none"
-              >
-                {(wallLengths[i] / 1000).toFixed(2)}m
-              </text>
-              {mode === 'room' && onChangeRoom && wallLengths[i] >= 900 && (
-                <g className="insert-vertex-btn" onPointerDown={(e) => handleInsertVertex(i, e)}>
-                  <circle
-                    cx={mx}
-                    cy={my + labelSize * 1.15}
-                    r={handleRadius * 0.58}
-                    fill="#0f172a"
-                    stroke="#38bdf8"
-                    strokeWidth={18}
+              {mode === 'room' && onChangeRoom ? (
+                <g
+                  className="floorplan-wall-pill"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                  }}
+                  onClick={() => handleOpenWallEdit(i)}
+                >
+                  <rect
+                    x={mx - pillW * 0.5}
+                    y={my - pillH * 0.5}
+                    width={pillW}
+                    height={pillH}
+                    rx={pillH * 0.5}
+                    fill={isEditingThis ? '#15803d' : 'rgba(15, 23, 42, 0.92)'}
+                    stroke={isEditingThis ? '#4ade80' : '#38bdf8'}
+                    strokeWidth={Math.max(16, labelSize * 0.12)}
                   />
                   <text
                     x={mx}
-                    y={my + labelSize * 1.15}
-                    fill="#38bdf8"
-                    fontSize={Math.round(labelSize * 0.72)}
+                    y={my}
+                    fill="#f8fafc"
+                    fontSize={Math.round(labelSize * 0.9)}
                     textAnchor="middle"
                     dominantBaseline="central"
                     fontWeight="700"
                     pointerEvents="none"
                   >
-                    +
+                    {(wallLengths[i] / 1000).toFixed(2)}m
                   </text>
                 </g>
+              ) : (
+                <text
+                  x={mx}
+                  y={my}
+                  fill="#f8fafc"
+                  fontSize={labelSize}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  fontWeight="600"
+                  pointerEvents="none"
+                >
+                  {(wallLengths[i] / 1000).toFixed(2)}m
+                </text>
               )}
+              {mode === 'room' &&
+                roomTool === 'add_point' &&
+                onChangeRoom &&
+                wallLengths[i] >= 900 && (
+                  <g className="insert-vertex-btn" onPointerDown={(e) => handleInsertVertex(i, e)}>
+                    <circle
+                      cx={mx}
+                      cy={my + pillH * 0.95}
+                      r={handleRadius * 0.62}
+                      fill="#0f172a"
+                      stroke="#38bdf8"
+                      strokeWidth={18}
+                    />
+                    <text
+                      x={mx}
+                      y={my + pillH * 0.95}
+                      fill="#38bdf8"
+                      fontSize={Math.round(labelSize * 0.78)}
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fontWeight="700"
+                      pointerEvents="none"
+                    >
+                      +
+                    </text>
+                  </g>
+                )}
             </g>
           );
         })}
 
         {mode === 'room' &&
-          room.vertices.map((v, i) => (
-            <g key={`pt-${i}`}>
-              <circle
-                cx={v.x}
-                cy={v.y}
-                r={handleRadius}
-                fill={draggingVertexIdx === i ? '#f59e0b' : '#38bdf8'}
-                stroke="#0f172a"
-                strokeWidth={Math.max(20, handleRadius * 0.2)}
-                className="drag-vertex"
-                onPointerDown={(e) => handleVertexPointerDown(i, e)}
-              />
-              <text
-                x={v.x}
-                y={v.y - handleRadius * 1.4}
-                fill="#38bdf8"
-                fontSize={Math.round(labelSize * 0.85)}
-                textAnchor="middle"
-                fontWeight="700"
-                pointerEvents="none"
-              >
-                P{i + 1}
-              </text>
-            </g>
-          ))}
+          room.vertices.map((v, i) => {
+            const isRemove = roomTool === 'remove_point';
+            return (
+              <g key={`pt-${i}`}>
+                <circle
+                  cx={v.x}
+                  cy={v.y}
+                  r={handleRadius}
+                  fill={isRemove ? '#ef4444' : draggingVertexIdx === i ? '#f59e0b' : '#38bdf8'}
+                  stroke="#0f172a"
+                  strokeWidth={Math.max(20, handleRadius * 0.2)}
+                  className={isRemove ? 'remove-vertex' : 'drag-vertex'}
+                  onPointerDown={(e) => handleVertexPointerDown(i, e)}
+                />
+                {isRemove && (
+                  <text
+                    x={v.x}
+                    y={v.y}
+                    fill="#ffffff"
+                    fontSize={Math.round(handleRadius * 1.15)}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fontWeight="800"
+                    pointerEvents="none"
+                  >
+                    ×
+                  </text>
+                )}
+                <text
+                  x={v.x}
+                  y={v.y - handleRadius * 1.4}
+                  fill={isRemove ? '#fca5a5' : '#38bdf8'}
+                  fontSize={Math.round(labelSize * 0.85)}
+                  textAnchor="middle"
+                  fontWeight="700"
+                  pointerEvents="none"
+                >
+                  P{i + 1}
+                </text>
+              </g>
+            );
+          })}
       </svg>
+
+      {mode === 'room' && editingWallIdx !== null && (
+        <div className="floorplan-inline-edit" role="region" aria-label="Editar largo de muro">
+          <strong>
+            Muro {editingWallIdx + 1} (P{editingWallIdx + 1}→P
+            {((editingWallIdx + 1) % room.vertices.length) + 1}):
+          </strong>
+          <input
+            type="number"
+            min={0.2}
+            max={40}
+            step={0.05}
+            value={editingWallMeters}
+            onChange={(e) => setEditingWallMeters(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') handleApplyWallMeasure(false);
+              if (e.key === 'Escape') setEditingWallIdx(null);
+            }}
+            aria-label="Largo en metros"
+          />
+          <span className="muted-text">m</span>
+          <button
+            type="button"
+            className="btn-primary compact"
+            onClick={() => handleApplyWallMeasure(false)}
+          >
+            Aplicar muro
+          </button>
+          <button
+            type="button"
+            className="btn-secondary compact"
+            onClick={() => handleApplyWallMeasure(true)}
+          >
+            Escalar todo
+          </button>
+          <button
+            type="button"
+            className="banner-close"
+            onClick={() => setEditingWallIdx(null)}
+            aria-label="Cerrar editor de muro"
+          >
+            <X size={15} />
+          </button>
+        </div>
+      )}
     </div>
   );
 }
