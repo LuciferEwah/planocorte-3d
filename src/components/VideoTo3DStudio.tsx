@@ -1,5 +1,6 @@
-import { useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Download, Film, Ruler, Upload, X } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Camera, CheckCircle2, Download, Film, Ruler, Upload, X } from 'lucide-react';
+import { isMobileCameraEnvironment, NeuralDepthClient } from '../core/neuralDepthWeb';
 import { formatUncertaintyRange } from '../core/roomColorPalette';
 import {
   calibrateVideoReportByWall,
@@ -34,8 +35,11 @@ export function VideoTo3DStudio({
   const [report, setReport] = useState<VideoTo3DReport | null>(null);
   const [calibWallM, setCalibWallM] = useState('');
   const [copiedHex, setCopiedHex] = useState<string | null>(null);
+  const [useNeuralDepth, setUseNeuralDepth] = useState(true);
+  const isMobileCamera = useMemo(() => isMobileCameraEnvironment(false), []);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const captureInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleDownloadPly = () => {
     if (!report || !report.plyText) return;
@@ -55,12 +59,30 @@ export function VideoTo3DStudio({
     setBusy(true);
     setProgressPct(5);
     setProgressStage('Analizando video localmente...');
+    const neuralClient = useNeuralDepth ? new NeuralDepthClient() : null;
     try {
+      let estimateDepth:
+        | ((rgba: Uint8ClampedArray, w: number, h: number) => Promise<import('../core/neuralDepthWeb').NeuralDepthMap | null>)
+        | undefined;
+      if (neuralClient) {
+        setProgressStage('Cargando IA de profundidad real (Depth Anything V2)...');
+        const ok = await neuralClient.init((st) => {
+          if (st.state === 'loading') {
+            setProgressStage(st.message || `Descargando IA: ${st.progressPct}%`);
+            setProgressPct(Math.min(35, Math.max(5, Math.round(st.progressPct * 0.35))));
+          }
+        });
+        if (ok) {
+          estimateDepth = (rgba, w, h) => neuralClient.estimateFromRgba(rgba, w, h);
+        } else {
+          setProgressStage('IA offline no disponible, usando reconstrucción geométrica...');
+        }
+      }
       const camMm = Math.round((Number(cameraHeightM.replace(',', '.')) || 1.5) * 1000);
       const ceilMm = Math.round((Number(ceilingM.replace(',', '.')) || 2.4) * 1000);
       const res = await processVideoFileTo3D(
         file,
-        { cameraHeightMm: camMm, ceilingHeightMm: ceilMm },
+        { cameraHeightMm: camMm, ceilingHeightMm: ceilMm, estimateDepth },
         (stage, pct) => {
           setProgressStage(stage);
           setProgressPct(pct);
@@ -75,8 +97,10 @@ export function VideoTo3DStudio({
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo procesar el video.');
     } finally {
+      neuralClient?.dispose();
       setBusy(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
+      if (captureInputRef.current) captureInputRef.current.value = '';
     }
   };
 
@@ -144,6 +168,38 @@ export function VideoTo3DStudio({
         </label>
       </div>
 
+      <label className="checkbox-label">
+        <input
+          type="checkbox"
+          checked={useNeuralDepth}
+          disabled={busy}
+          onChange={(e) => setUseNeuralDepth(e.target.checked)}
+        />
+        <span>IA Profundidad Real (Depth Anything V2 Metric Indoor · WebGPU/WASM)</span>
+      </label>
+
+      {isMobileCamera && (
+        <>
+          <input
+            ref={captureInputRef}
+            type="file"
+            accept="video/*"
+            capture="environment"
+            style={{ display: 'none' }}
+            onChange={(e) => void handleFile(e.target.files?.[0] ?? null)}
+          />
+          <button
+            type="button"
+            className="btn-scanner-start full-width"
+            disabled={busy}
+            onClick={() => captureInputRef.current?.click()}
+          >
+            <Camera size={17} />
+            {busy ? 'Procesando en tu celular...' : 'Grabar video con cámara (con IA real)'}
+          </button>
+        </>
+      )}
+
       <input
         ref={fileInputRef}
         type="file"
@@ -154,7 +210,7 @@ export function VideoTo3DStudio({
 
       <button
         type="button"
-        className="btn-scanner-start full-width"
+        className={isMobileCamera ? 'btn-secondary full-width' : 'btn-scanner-start full-width'}
         disabled={busy}
         onClick={() => fileInputRef.current?.click()}
       >
@@ -180,6 +236,7 @@ export function VideoTo3DStudio({
               <CheckCircle2 size={13} /> Confianza {report.confidenceLabel} ({report.confidenceScore}/100)
             </span>
             <span className="measure-pill mono">
+              {report.usedNeuralDepth ? 'IA Depth V2 · ' : ''}
               {report.keyframesUsed} frames · {report.fusedPointsCount} pts 3D · {report.coveragePct}%
             </span>
           </div>

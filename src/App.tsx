@@ -592,7 +592,7 @@ export function App() {
             <h1>PlanoCorte 3D</h1>
             <span className="brand-sub">
               {project.room.name}
-              {roomAreaM2 > 0 ? ` · ${roomAreaM2} m²` : ''} · v0.12.10
+              {roomAreaM2 > 0 ? ` · ${roomAreaM2} m²` : ''} · v0.13.0
             </span>
           </div>
         </div>

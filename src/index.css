@@ -2178,6 +2178,26 @@ select {
   transform: scale(0.985);
 }
 
+.map-mode-card.disabled-mode,
+.map-mode-card:disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+  border-style: dashed;
+}
+
+.mobile-only-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.66rem;
+  font-weight: 700;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  vertical-align: middle;
+}
+
 .map-mode-icon {
   width: 44px;
   height: 44px;

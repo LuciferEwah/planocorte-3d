@@ -2065,3 +2065,92 @@ describe('v0.12.10 whole-wall segment drag & 90° straighten', () => {
     expect(straight.find((s) => s.id === 'bot')!.a.x).toBe(sRight.b.x);
   });
 });
+
+describe('v0.13.0 mobile-only camera gate & neural metric depth-to-wall projection', () => {
+  it('gates camera scanning to mobile devices and extracts wall depth behind foreground furniture', async () => {
+    const {
+      extractWallColumnsFromDepthMap,
+      getCenterDepthMeters,
+      isMobileDevice,
+    } = await import('../neuralDepthWeb');
+    const { reconstructFromVideoFrames } = await import('../videoTo3D');
+
+    // Detección mobile vs escritorio
+    expect(isMobileDevice('Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0', 0, false, false)).toBe(false);
+    expect(isMobileDevice('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Firefox/131.0', 0, false, false)).toBe(false);
+    expect(isMobileDevice('Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/130.0 Mobile', 5, true, false)).toBe(true);
+    expect(isMobileDevice('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)', 5, true, false)).toBe(true);
+    expect(isMobileDevice('Desktop Browser', 0, false, true)).toBe(true);
+
+    // Mapa métrico sintético: pared a 3.0 m en todo el cuadro, escritorio a 1.1 m en la parte baja
+    const w = 48;
+    const h = 36;
+    const data = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        data[y * w + x] = y >= Math.floor(h * 0.56) ? 1.1 : 3.0;
+      }
+    }
+    const depthMap = {
+      data,
+      width: w,
+      height: h,
+      isMetric: true,
+      backend: 'webgpu' as const,
+      modelId: 'depth-anything-v2-metric-indoor-small',
+      inferenceMs: 42,
+    };
+
+    expect(getCenterDepthMeters(depthMap)).toBe(3.0);
+
+    const detections = [
+      {
+        id: 'desk-1',
+        rawClass: 'dining table',
+        labelEs: 'Escritorio',
+        category: 'furniture' as const,
+        score: 0.9,
+        nx: 0.25,
+        ny: 0.52,
+        nw: 0.5,
+        nh: 0.44,
+        suggestedPreset: 'escritorio' as const,
+        approxSizeMm: { w: 1200, h: 750, d: 600 },
+      },
+    ];
+
+    const cols = extractWallColumnsFromDepthMap(
+      depthMap,
+      detections,
+      1500,
+      { yawDeg: 0, pitchDownDeg: 0, ceilingHeightMm: 2400 },
+      12
+    );
+    expect(cols.length).toBe(12);
+    // Columna central detecta pared a ~3000 mm detrás del escritorio
+    const centerCol = cols[6];
+    expect(centerCol.kind).toBe('wall_behind_furniture');
+    expect(centerCol.distanceMm).toBeGreaterThan(2700);
+    expect(centerCol.distanceMm).toBeLessThan(3200);
+
+    // Reconstrucción de video acepta columnas neuronales directamente
+    const rgba = new Uint8ClampedArray(16 * 12 * 4).fill(180);
+    const frames = [0, 1, 2, 3].map((i) => ({
+      rgba,
+      width: 16,
+      height: 12,
+      timeSec: i * 1.0,
+      sharpness: 90,
+      neuralColumns: cols,
+      usedNeuralDepth: true,
+    }));
+    const report = reconstructFromVideoFrames(frames, {
+      cameraHeightMm: 1500,
+      ceilingHeightMm: 2400,
+      durationSec: 4,
+    });
+    expect(report.usedNeuralDepth).toBe(true);
+    expect(report.vertices.length).toBeGreaterThanOrEqual(3);
+    expect(report.plyText).toContain('ply');
+  });
+});

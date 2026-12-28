@@ -61,6 +61,14 @@ import {
 import { computeFloorAreaM2 } from '../core/webxr';
 import type { CustomModel, Point2D, WallOpening } from '../core/types';
 
+import {
+  extractWallColumnsFromDepthMap,
+  getCenterDepthMeters,
+  isMobileCameraEnvironment,
+  NeuralDepthClient,
+  type NeuralDepthStatus,
+} from '../core/neuralDepthWeb';
+import { filterFlyingPixels } from '../core/videoTo3D';
 import type { SubHistoryController } from './FreehandRoomSketcher';
 import type { MeasureUnit } from '../core/roomBounds';
 
@@ -139,6 +147,16 @@ export function RoomRecorderStudio({
   const [savedCaptures, setSavedCaptures] = useState<RecordedSpaceCapture[]>([]);
   const [activeSavedId, setActiveSavedId] = useState<string | null>(null);
   const [nativeAR, setNativeAR] = useState<ARCoreAvailability | null>(null);
+  const [neuralStatus, setNeuralStatus] = useState<NeuralDepthStatus>({
+    state: 'idle',
+    progressPct: 0,
+  });
+  const [centerDepthM, setCenterDepthM] = useState<number | null>(null);
+
+  const isMobileCamera = useMemo(
+    () => isMobileCameraEnvironment(Boolean(nativeAR?.available)),
+    [nativeAR?.available]
+  );
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -147,9 +165,12 @@ export function RoomRecorderStudio({
   // Refs de alta frecuencia para 60fps sin re-renders de React por frame
   const trackerRef = useRef<VisualRoomTracker | null>(null);
   const detectorRef = useRef<SemanticFurnitureDetector | null>(null);
+  const neuralClientRef = useRef<NeuralDepthClient | null>(null);
   const mapperRef = useRef<LiveRoomMapper | null>(null);
   const featuresRef = useRef<VisualFeature[]>([]);
   const columnsRef = useRef<WallColumnSample[]>([]);
+  const neuralColsAtRef = useRef<number>(0);
+  const lastNeuralAtRef = useRef<number>(0);
   const detectionsRef = useRef<DetectedSemanticObject[]>([]);
   const lastCvAtRef = useRef<number>(0);
   const lastAiAtRef = useRef<number>(0);
@@ -320,10 +341,20 @@ export function RoomRecorderStudio({
     detectionsRef.current = [];
     lastCvAtRef.current = 0;
     lastAiAtRef.current = 0;
+    lastNeuralAtRef.current = 0;
+    neuralColsAtRef.current = 0;
+    setCenterDepthM(null);
 
     setAiStatus('loading');
     detectorRef.current.init().then((st) => {
       setAiStatus(st);
+    });
+
+    const neuralClient = new NeuralDepthClient();
+    neuralClientRef.current = neuralClient;
+    let liveActive = true;
+    void neuralClient.init((st) => {
+      if (liveActive) setNeuralStatus(st);
     });
 
     const resizeCanvas = () => {
@@ -386,23 +417,62 @@ export function RoomRecorderStudio({
             pitchDownDeg: poseRef.current.pitchDownDeg,
             ceilingHeightMm: ceilingHeightRef.current,
           };
-          const cols = analyzeFloorWallProfile(
-            rgba,
-            trackerRef.current.width,
-            trackerRef.current.height,
-            detectionsRef.current,
-            cameraHeightCmRef.current * 10,
-            poseArg,
-            24
-          );
-          columnsRef.current = cols;
-          mapperRef.current.ingestFrame(
-            cols,
-            detectionsRef.current,
-            cameraHeightCmRef.current * 10,
-            poseArg,
-            now
-          );
+
+          // 2b) Profundidad métrica neuronal real (Depth Anything V2 WebGPU/WASM en Worker)
+          const nc = neuralClientRef.current;
+          const neuralMinInterval = nc?.getStatus().backend === 'webgpu' ? 160 : 500;
+          if (
+            nc &&
+            nc.getStatus().state === 'ready' &&
+            !nc.isBusy() &&
+            now - lastNeuralAtRef.current >= neuralMinInterval
+          ) {
+            lastNeuralAtRef.current = now;
+            const framePose = { ...poseArg };
+            const frameDetections = detectionsRef.current;
+            const frameCamMm = cameraHeightCmRef.current * 10;
+            void nc
+              .estimateFromRgba(rgba, trackerRef.current.width, trackerRef.current.height)
+              .then((depthMap) => {
+                if (!liveActive || !depthMap || !mapperRef.current) return;
+                const dM = getCenterDepthMeters(depthMap);
+                if (dM !== null) setCenterDepthM(dM);
+                const rawCols = extractWallColumnsFromDepthMap(
+                  depthMap,
+                  frameDetections,
+                  frameCamMm,
+                  framePose,
+                  24
+                );
+                const cols = filterFlyingPixels(rawCols, 650);
+                if (cols.length >= 4) {
+                  neuralColsAtRef.current = performance.now();
+                  columnsRef.current = cols;
+                  mapperRef.current.ingestFrame(cols, frameDetections, frameCamMm, framePose, performance.now());
+                }
+              });
+          }
+
+          // Fallback geométrico liviano solo mientras descarga la IA neuronal o si no está disponible
+          if (now - neuralColsAtRef.current > 1800) {
+            const cols = analyzeFloorWallProfile(
+              rgba,
+              trackerRef.current.width,
+              trackerRef.current.height,
+              detectionsRef.current,
+              cameraHeightCmRef.current * 10,
+              poseArg,
+              24
+            );
+            columnsRef.current = cols;
+            mapperRef.current.ingestFrame(
+              cols,
+              detectionsRef.current,
+              cameraHeightCmRef.current * 10,
+              poseArg,
+              now
+            );
+          }
         }
       }
 
@@ -628,9 +698,14 @@ export function RoomRecorderStudio({
     }, 250);
 
     return () => {
+      liveActive = false;
       window.cancelAnimationFrame(rafId);
       window.clearInterval(hudTimer);
       window.removeEventListener('resize', resizeCanvas);
+      neuralClientRef.current?.dispose();
+      neuralClientRef.current = null;
+      setNeuralStatus({ state: 'idle', progressPct: 0 });
+      setCenterDepthM(null);
     };
   }, [mode]);
 
@@ -661,6 +736,12 @@ export function RoomRecorderStudio({
   };
 
   const handleStartLiveMapping = async () => {
+    if (!isMobileCamera) {
+      setStatusMsg(
+        'El escaneo con cámara e IA de profundidad real está disponible solo en celular (Android / iOS). En PC usa Dibujo a Mano o sube un video.'
+      );
+      return;
+    }
     setStatusMsg('Activando cámara para mapear paredes...');
     await requestOrientationPermissionIfNeeded();
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -893,11 +974,17 @@ export function RoomRecorderStudio({
   }, [hudSnapshot, hudHeadingDeg]);
 
   const aiBadgeText =
-    aiStatus === 'ready'
-      ? 'IA: Solo paredes'
-      : aiStatus === 'loading'
-        ? 'Cargando IA...'
-        : 'Modo Cielo + Piso';
+    neuralStatus.state === 'ready'
+      ? `IA ${neuralStatus.backend === 'webgpu' ? 'WebGPU' : 'WASM'}${neuralStatus.isMetric ? ' Métrica' : ''}${
+          centerDepthM !== null ? ` · ${centerDepthM.toFixed(2).replace('.', ',')} m` : ''
+        }`
+      : neuralStatus.state === 'loading'
+        ? `IA Profundidad ${neuralStatus.progressPct}%`
+        : aiStatus === 'ready'
+          ? 'IA: Solo paredes'
+          : aiStatus === 'loading'
+            ? 'Cargando IA...'
+            : 'Modo Cielo + Piso';
 
   // Preview de calibración limpio con etiquetas M1..Mn en cada muro
   const calibPreviewData = useMemo(() => {
@@ -957,8 +1044,10 @@ export function RoomRecorderStudio({
           <div className="map-modes-grid">
             <button
               type="button"
-              className="map-mode-card primary"
+              disabled={!isMobileCamera}
+              className={`map-mode-card ${isMobileCamera ? 'primary' : 'disabled-mode'}`}
               onClick={() => {
+                if (!isMobileCamera) return;
                 if (nativeAR?.available) {
                   void handleStartNativeARCore();
                 } else {
@@ -970,18 +1059,23 @@ export function RoomRecorderStudio({
                 {nativeAR?.available ? <Camera size={22} /> : <ScanLine size={22} />}
               </div>
               <div className="map-mode-copy">
-                <strong>Espacio de Puntos 3D</strong>
+                <strong>
+                  Espacio de Puntos 3D{' '}
+                  {!isMobileCamera && <span className="mobile-only-badge">📱 Solo celular</span>}
+                </strong>
                 <span>
-                  {nativeAR?.available
-                    ? 'Auto-VR + IA neuronal offline (ARCore + Rust 3D).'
-                    : 'Escaneo en vivo con cámara (ignora muebles).'}
+                  {!isMobileCamera
+                    ? 'Escaneo con cámara e IA de profundidad 3D disponible solo en celular (Android / iOS).'
+                    : nativeAR?.available
+                      ? 'Auto-VR + IA neuronal offline (ARCore + Depth Anything V2 + Rust 3D).'
+                      : 'Cámara + IA de profundidad métrica real (Depth Anything V2 WebGPU/WASM) + giroscopio.'}
                 </span>
               </div>
             </button>
 
             <button
               type="button"
-              className="map-mode-card"
+              className={`map-mode-card ${!isMobileCamera ? 'primary' : ''}`}
               onClick={() => setMode('draw')}
             >
               <div className="map-mode-icon">
@@ -1015,7 +1109,7 @@ export function RoomRecorderStudio({
           {!nativeAR?.available && (
             <p className="scanner-status-note">
               ¿Android? Para <strong>Espacio de Puntos 3D con Auto-VR + IA offline</strong>, instala el APK en{' '}
-              <strong>Releases v0.12.10</strong>.
+              <strong>Releases v0.13.0</strong>.
             </p>
           )}
           {statusMsg && <p className="scanner-status-note">{statusMsg}</p>}

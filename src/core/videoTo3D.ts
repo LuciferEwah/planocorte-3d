@@ -12,6 +12,10 @@ import {
   runMonteCarloRoomUncertainty,
   type RoomColorSwatch,
 } from './roomColorPalette';
+import {
+  extractWallColumnsFromDepthMap,
+  type NeuralDepthMap,
+} from './neuralDepthWeb';
 import { VisualRoomTracker } from './visualTracker';
 import type { Point2D } from './types';
 import { computeFloorAreaM2 } from './webxr';
@@ -22,6 +26,8 @@ export interface VideoFrameInput {
   height: number;
   timeSec: number;
   sharpness: number;
+  neuralColumns?: WallColumnSample[];
+  usedNeuralDepth?: boolean;
 }
 
 export interface VideoTo3DOptions {
@@ -52,6 +58,7 @@ export interface VideoTo3DReport {
   plyText: string;
   wallPointsMm: Point2D[];
   avgSharpness: number;
+  usedNeuralDepth?: boolean;
 }
 
 /**
@@ -273,6 +280,7 @@ export function reconstructFromVideoFrames(
   const VOX = 0.14;
   const voxelMap = new Map<string, ColorVoxel>();
   let avgSharpness = 0;
+  let neuralFramesCount = 0;
 
   for (let i = 0; i < frames.length; i++) {
     const f = frames[i];
@@ -289,8 +297,14 @@ export function reconstructFromVideoFrames(
     }
 
     const poseArg = { yawDeg, pitchDownDeg, ceilingHeightMm };
-    const rawCols = analyzeFloorWallProfile(f.rgba, f.width, f.height, [], cameraHeightMm, poseArg, 24);
-    const cols = filterFlyingPixels(rawCols, 650);
+    let cols: WallColumnSample[];
+    if (f.neuralColumns && f.neuralColumns.length >= 4) {
+      cols = filterFlyingPixels(f.neuralColumns, 650);
+      neuralFramesCount += 1;
+    } else {
+      const rawCols = analyzeFloorWallProfile(f.rgba, f.width, f.height, [], cameraHeightMm, poseArg, 24);
+      cols = filterFlyingPixels(rawCols, 650);
+    }
     mapper.ingestFrame(cols, [], cameraHeightMm, poseArg, i * 250);
 
     for (const c of cols) {
@@ -389,7 +403,12 @@ export function reconstructFromVideoFrames(
   if (avgSharpness < 45) {
     warnings.push('Varios cuadros salieron borrosos: camina más lento al grabar.');
   }
-  warnings.push('Escala estimada por altura de cámara; calibra 1 muro real para mayor precisión.');
+  const usedNeuralDepth = neuralFramesCount > 0;
+  if (usedNeuralDepth) {
+    warnings.push('Profundidad métrica neuronal (Depth Anything V2) aplicada: calibra 1 muro si deseas precisión milimétrica.');
+  } else {
+    warnings.push('Escala estimada por altura de cámara; calibra 1 muro real para mayor precisión.');
+  }
 
   return {
     vertices,
@@ -413,6 +432,7 @@ export function reconstructFromVideoFrames(
     plyText,
     wallPointsMm: snap.wallPointsWorld,
     avgSharpness,
+    usedNeuralDepth,
   };
 }
 
@@ -462,7 +482,11 @@ export function calibrateVideoReportByWall(
  */
 export async function processVideoFileTo3D(
   file: File,
-  opts: { cameraHeightMm: number; ceilingHeightMm: number },
+  opts: {
+    cameraHeightMm: number;
+    ceilingHeightMm: number;
+    estimateDepth?: (rgba: Uint8ClampedArray, w: number, h: number) => Promise<NeuralDepthMap | null>;
+  },
   onProgress?: (stage: string, pct: number) => void
 ): Promise<VideoTo3DReport> {
   const url = URL.createObjectURL(file);
@@ -527,9 +551,47 @@ export async function processVideoFileTo3D(
       });
     }
 
-    onProgress?.('Fusionando vistas 3D y paleta CIELAB...', 78);
+    onProgress?.('Seleccionando frames más nítidos...', 58);
     await new Promise<void>((r) => window.setTimeout(r, 0));
-    const sharp = selectSharpKeyframes(candidates, 36);
+    const maxKeyframes = opts.estimateDepth ? 18 : 36;
+    const sharp = selectSharpKeyframes(candidates, maxKeyframes);
+
+    if (opts.estimateDepth && sharp.length > 0) {
+      const preTracker = new VisualRoomTracker();
+      let preYaw = 0;
+      let prePitch = 8;
+      for (let i = 0; i < sharp.length; i++) {
+        const kf = sharp[i];
+        onProgress?.(
+          `Calculando profundidad neuronal (${i + 1}/${sharp.length})...`,
+          Math.min(92, 60 + Math.round(((i + 1) / sharp.length) * 32))
+        );
+        const step = preTracker.processRgba(kf.rgba, kf.width, kf.height, 40);
+        if (i > 0) {
+          if (step.flow.confidence > 0.08) {
+            preYaw = (preYaw + step.flow.deltaYawDeg + 360) % 360;
+            prePitch = Math.max(-20, Math.min(60, prePitch + step.flow.deltaPitchDeg));
+          } else {
+            preYaw = (preYaw + 360 / Math.max(12, sharp.length)) % 360;
+          }
+        }
+        const depthMap = await opts.estimateDepth(kf.rgba, kf.width, kf.height);
+        if (depthMap) {
+          kf.neuralColumns = extractWallColumnsFromDepthMap(
+            depthMap,
+            [],
+            opts.cameraHeightMm,
+            { yawDeg: preYaw, pitchDownDeg: prePitch, ceilingHeightMm: opts.ceilingHeightMm },
+            24
+          );
+          kf.usedNeuralDepth = true;
+        }
+      }
+    } else {
+      onProgress?.('Fusionando vistas 3D y paleta CIELAB...', 78);
+    }
+
+    await new Promise<void>((r) => window.setTimeout(r, 0));
     const report = reconstructFromVideoFrames(sharp, {
       cameraHeightMm: opts.cameraHeightMm,
       ceilingHeightMm: opts.ceilingHeightMm,
