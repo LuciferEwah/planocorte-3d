@@ -1757,3 +1757,24 @@ describe('v0.12.2 sketcher atomic undo/redo history', () => {
     expect(h.present.scaleOverride?.factor).toBe(1.5);
   });
 });
+
+describe('v0.12.3 exact mouse-to-world projection on wide PC viewports', () => {
+  it('maps wide rectangular container coordinates matching preserveAspectRatio xMidYMid meet', async () => {
+    const { clientPointToSketchWorld, SKETCH_DEFAULT_VIEW_MM } = await import('../freehandSketch');
+    const rect = { left: 0, top: 0, width: 680, height: 440 };
+    const cam = { x: 0, y: 0, size: SKETCH_DEFAULT_VIEW_MM };
+
+    const center = clientPointToSketchWorld(340, 220, rect, cam);
+    expect(center.x).toBeCloseTo(SKETCH_DEFAULT_VIEW_MM * 0.5, 4);
+    expect(center.y).toBeCloseTo(SKETCH_DEFAULT_VIEW_MM * 0.5, 4);
+
+    // En 680×440, el cuadrado centrado de 440×440 empieza en x=120 y termina en x=560
+    const innerTopLeft = clientPointToSketchWorld(120, 0, rect, cam);
+    expect(innerTopLeft.x).toBeCloseTo(0, 4);
+    expect(innerTopLeft.y).toBeCloseTo(0, 4);
+
+    const innerBottomRight = clientPointToSketchWorld(560, 440, rect, cam);
+    expect(innerBottomRight.x).toBeCloseTo(SKETCH_DEFAULT_VIEW_MM, 4);
+    expect(innerBottomRight.y).toBeCloseTo(SKETCH_DEFAULT_VIEW_MM, 4);
+  });
+});

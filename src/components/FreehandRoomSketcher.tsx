@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  clientPointToSketchWorld,
   commitSketchSnapshot,
   createEmptySketchHistory,
   extractClosedRoomFromSketch,
@@ -74,6 +75,7 @@ export function FreehandRoomSketcher({
   const canUndo = sketchHist.past.length > 0;
   const canRedo = sketchHist.future.length > 0;
   const [activeStroke, setActiveStroke] = useState<Point2D[]>([]);
+  const [liveCursorPt, setLiveCursorPt] = useState<Point2D | null>(null);
   const [activeObstacleBox, setActiveObstacleBox] = useState<{
     x1: number;
     y1: number;
@@ -121,6 +123,7 @@ export function FreehandRoomSketcher({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const camRef = useRef<SketchCamera>(cam);
   camRef.current = cam;
+  const activeStrokeRef = useRef<Point2D[]>([]);
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchStateRef = useRef<{ dist: number; midX: number; midY: number } | null>(null);
   const wasMultiTouchRef = useRef(false);
@@ -137,7 +140,21 @@ export function FreehandRoomSketcher({
     };
   }, []);
 
-  // Zoom con rueda del mouse en escritorio (centrado en el cursor)
+  const getWorldExact = (clientX: number, clientY: number): Point2D => {
+    const svg = svgRef.current;
+    if (!svg) return { x: 0, y: 0 };
+    const ctm = typeof svg.getScreenCTM === 'function' ? svg.getScreenCTM() : null;
+    if (ctm && typeof svg.createSVGPoint === 'function') {
+      const sp = svg.createSVGPoint();
+      sp.x = clientX;
+      sp.y = clientY;
+      const res = sp.matrixTransform(ctm.inverse());
+      return { x: res.x, y: res.y };
+    }
+    return clientPointToSketchWorld(clientX, clientY, svg.getBoundingClientRect(), camRef.current);
+  };
+
+  // Zoom con rueda del mouse en escritorio (centrado exacto en el cursor)
   useEffect(() => {
     const svg = svgRef.current;
     if (!svg) return;
@@ -145,10 +162,13 @@ export function FreehandRoomSketcher({
       e.preventDefault();
       const rect = svg.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
-      const normX = (e.clientX - rect.left) / rect.width;
-      const normY = (e.clientY - rect.top) / rect.height;
       const factor = Math.pow(1.0015, e.deltaY);
-      setCam((c) => zoomSketchCameraAt(c, factor, normX, normY));
+      setCam((c) => {
+        const wPt = clientPointToSketchWorld(e.clientX, e.clientY, rect, c);
+        const normX = (wPt.x - c.x) / c.size;
+        const normY = (wPt.y - c.y) / c.size;
+        return zoomSketchCameraAt(c, factor, normX, normY);
+      });
     };
     svg.addEventListener('wheel', onWheel, { passive: false });
     return () => svg.removeEventListener('wheel', onWheel);
@@ -159,15 +179,10 @@ export function FreehandRoomSketcher({
   const finalAreaM2 = finalVertices.length >= 3 ? computeFloorAreaM2(finalVertices) : 0;
 
   const toWorldMm = (clientX: number, clientY: number): Point2D => {
-    const svg = svgRef.current;
-    if (!svg) return { x: 0, y: 0 };
-    const rect = svg.getBoundingClientRect();
-    const c = camRef.current;
-    const normX = (clientX - rect.left) / Math.max(1, rect.width);
-    const normY = (clientY - rect.top) / Math.max(1, rect.height);
+    const p = getWorldExact(clientX, clientY);
     return {
-      x: Math.round((c.x + normX * c.size) / 25) * 25,
-      y: Math.round((c.y + normY * c.size) / 25) * 25,
+      x: Math.round(p.x / 25) * 25,
+      y: Math.round(p.y / 25) * 25,
     };
   };
 
@@ -181,7 +196,9 @@ export function FreehandRoomSketcher({
     // Si hay 2+ dedos: activar pinch-zoom/pan y cancelar cualquier trazo en curso
     if (activePointersRef.current.size >= 2) {
       wasMultiTouchRef.current = true;
+      activeStrokeRef.current = [];
       setActiveStroke([]);
+      setLiveCursorPt(null);
       setActiveObstacleBox(null);
       panLastRef.current = null;
       const pts = Array.from(activePointersRef.current.values());
@@ -200,7 +217,9 @@ export function FreehandRoomSketcher({
 
     const pt = toWorldMm(e.clientX, e.clientY);
     if (tool === 'wall') {
+      activeStrokeRef.current = [pt];
       setActiveStroke([pt]);
+      setLiveCursorPt(getWorldExact(e.clientX, e.clientY));
     } else {
       setActiveObstacleBox({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
     }
@@ -217,6 +236,7 @@ export function FreehandRoomSketcher({
     if (!svg) return;
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
+    const scalePx = Math.max(1, Math.min(rect.width, rect.height));
 
     // Gesto de 2 dedos: zoom centrado + desplazamiento simultáneo
     if (activePointersRef.current.size >= 2 && pinchStateRef.current) {
@@ -225,13 +245,17 @@ export function FreehandRoomSketcher({
       const midX = (pts[0].x + pts[1].x) * 0.5;
       const midY = (pts[0].y + pts[1].y) * 0.5;
       const prev = pinchStateRef.current;
-      const dxNorm = (midX - prev.midX) / rect.width;
-      const dyNorm = (midY - prev.midY) / rect.height;
+      const dxNorm = (midX - prev.midX) / scalePx;
+      const dyNorm = (midY - prev.midY) / scalePx;
       const factor = prev.dist > 10 && dist > 10 ? prev.dist / dist : 1;
-      const normX = (midX - rect.left) / rect.width;
-      const normY = (midY - rect.top) / rect.height;
 
-      setCam((c) => zoomSketchCameraAt(panSketchCamera(c, dxNorm, dyNorm), factor, normX, normY));
+      setCam((c) => {
+        const panned = panSketchCamera(c, dxNorm, dyNorm);
+        const wPt = clientPointToSketchWorld(midX, midY, rect, panned);
+        const normX = (wPt.x - panned.x) / panned.size;
+        const normY = (wPt.y - panned.y) / panned.size;
+        return zoomSketchCameraAt(panned, factor, normX, normY);
+      });
       pinchStateRef.current = { dist, midX, midY };
       return;
     }
@@ -240,19 +264,26 @@ export function FreehandRoomSketcher({
     if (wasMultiTouchRef.current) return;
 
     if ((tool === 'pan' || tool === 'door') && panLastRef.current) {
-      const dxNorm = (e.clientX - panLastRef.current.x) / rect.width;
-      const dyNorm = (e.clientY - panLastRef.current.y) / rect.height;
+      const dxNorm = (e.clientX - panLastRef.current.x) / scalePx;
+      const dyNorm = (e.clientY - panLastRef.current.y) / scalePx;
       panLastRef.current = { x: e.clientX, y: e.clientY };
       setCam((c) => panSketchCamera(c, dxNorm, dyNorm));
       return;
     }
 
-    if (tool === 'wall' && activeStroke.length > 0) {
-      const pt = toWorldMm(e.clientX, e.clientY);
-      const last = activeStroke[activeStroke.length - 1];
-      const minStep = Math.max(40, camRef.current.size * 0.011);
-      if (Math.hypot(pt.x - last.x, pt.y - last.y) >= minStep) {
-        setActiveStroke((prev) => [...prev, pt]);
+    if (tool === 'wall' && activeStrokeRef.current.length > 0) {
+      const exact = getWorldExact(e.clientX, e.clientY);
+      setLiveCursorPt(exact);
+      const snapped = {
+        x: Math.round(exact.x / 25) * 25,
+        y: Math.round(exact.y / 25) * 25,
+      };
+      const last = activeStrokeRef.current[activeStrokeRef.current.length - 1];
+      const minStep = Math.max(25, camRef.current.size * 0.004);
+      if (Math.hypot(snapped.x - last.x, snapped.y - last.y) >= minStep) {
+        const nextStroke = [...activeStrokeRef.current, snapped];
+        activeStrokeRef.current = nextStroke;
+        setActiveStroke(nextStroke);
       }
     } else if ((tool === 'pillar' || tool === 'builtin') && activeObstacleBox) {
       pendingObstaclePtRef.current = toWorldMm(e.clientX, e.clientY);
@@ -277,7 +308,9 @@ export function FreehandRoomSketcher({
       if (activePointersRef.current.size === 0) {
         wasMultiTouchRef.current = false;
       }
+      activeStrokeRef.current = [];
       setActiveStroke([]);
+      setLiveCursorPt(null);
       setActiveObstacleBox(null);
       panLastRef.current = null;
       return;
@@ -294,8 +327,9 @@ export function FreehandRoomSketcher({
       return;
     }
 
-    if (tool === 'wall' && activeStroke.length >= 2) {
-      const incoming = strokeToStraightSegments(activeStroke, {
+    const strokePts = activeStrokeRef.current;
+    if (tool === 'wall' && strokePts.length >= 2) {
+      const incoming = strokeToStraightSegments(strokePts, {
         autoStraighten,
         snapGridMm: 50,
         allow45Deg: true,
@@ -337,7 +371,9 @@ export function FreehandRoomSketcher({
         }));
       }
     }
+    activeStrokeRef.current = [];
     setActiveStroke([]);
+    setLiveCursorPt(null);
     setActiveObstacleBox(null);
   };
 
@@ -483,10 +519,11 @@ export function FreehandRoomSketcher({
   const gridStepMm = cam.size > 11000 ? 1000 : 500;
   const scaleK = cam.size / SKETCH_DEFAULT_VIEW_MM;
   const zoomPct = Math.round((SKETCH_DEFAULT_VIEW_MM / cam.size) * 100);
-  const startGridX = Math.floor(cam.x / gridStepMm) * gridStepMm;
-  const endGridX = cam.x + cam.size;
-  const startGridY = Math.floor(cam.y / gridStepMm) * gridStepMm;
-  const endGridY = cam.y + cam.size;
+  const extraMm = cam.size * 0.75;
+  const startGridX = Math.floor((cam.x - extraMm) / gridStepMm) * gridStepMm;
+  const endGridX = cam.x + cam.size + extraMm;
+  const startGridY = Math.floor((cam.y - extraMm) / gridStepMm) * gridStepMm;
+  const endGridY = cam.y + cam.size + extraMm;
   const gridXs: number[] = [];
   for (let gx = startGridX; gx <= endGridX; gx += gridStepMm) gridXs.push(gx);
   const gridYs: number[] = [];
@@ -627,16 +664,16 @@ export function FreehandRoomSketcher({
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
         >
-          {/* Grilla arquitectónica dinámica según zoom */}
+          {/* Grilla arquitectónica dinámica cubriendo todo el ancho en PC */}
           {gridXs.map((gx) => {
             const major = gx % 1000 === 0;
             return (
               <line
                 key={`gx-${gx}`}
                 x1={gx}
-                y1={cam.y}
+                y1={startGridY}
                 x2={gx}
-                y2={cam.y + cam.size}
+                y2={endGridY}
                 stroke={major ? 'rgba(56,189,248,0.18)' : 'rgba(56,189,248,0.08)'}
                 strokeWidth={(major ? 14 : 8) * scaleK}
               />
@@ -647,9 +684,9 @@ export function FreehandRoomSketcher({
             return (
               <line
                 key={`gy-${gy}`}
-                x1={cam.x}
+                x1={startGridX}
                 y1={gy}
-                x2={cam.x + cam.size}
+                x2={endGridX}
                 y2={gy}
                 stroke={major ? 'rgba(56,189,248,0.18)' : 'rgba(56,189,248,0.08)'}
                 strokeWidth={(major ? 14 : 8) * scaleK}
@@ -761,17 +798,19 @@ export function FreehandRoomSketcher({
               );
             })}
 
-          {/* Trazo libre activo + lectura en vivo de largo y ángulo */}
-          {activeStroke.length >= 2 && (() => {
-            const p0 = activeStroke[0];
-            const p1 = activeStroke[activeStroke.length - 1];
+          {/* Trazo libre activo + punta pegada al puntero + lectura en vivo de largo y ángulo */}
+          {activeStroke.length >= 1 && (() => {
+            const renderPts = liveCursorPt ? [...activeStroke, liveCursorPt] : activeStroke;
+            if (renderPts.length < 2) return null;
+            const p0 = renderPts[0];
+            const p1 = renderPts[renderPts.length - 1];
             const lenM = Math.hypot(p1.x - p0.x, p1.y - p0.y) / 1000;
             const deg = Math.round(((Math.atan2(p1.y - p0.y, p1.x - p0.x) * 180) / Math.PI + 360) % 180);
             const isOrtho = deg <= 14 || deg >= 166 || Math.abs(deg - 90) <= 14;
             return (
               <g>
                 <polyline
-                  points={activeStroke.map((p) => `${p.x},${p.y}`).join(' ')}
+                  points={renderPts.map((p) => `${p.x},${p.y}`).join(' ')}
                   fill="none"
                   stroke="#fbbf24"
                   strokeWidth={55 * scaleK}

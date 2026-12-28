@@ -686,3 +686,25 @@ export function redoSketchHistory(state: SketchHistoryState): SketchHistoryState
     future: state.future.slice(1),
   };
 }
+
+/**
+ * Convierte coordenadas de pantalla (`clientX, clientY`) a coordenadas de mundo del lienzo
+ * respetando exactamente `preserveAspectRatio="xMidYMid meet"` para un `viewBox` cuadrado
+ * dentro de un contenedor rectangular (como en pantallas anchas de PC).
+ */
+export function clientPointToSketchWorld(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number },
+  cam: SketchCamera
+): Point2D {
+  const w = Math.max(1, rect.width);
+  const h = Math.max(1, rect.height);
+  const scale = Math.min(w, h);
+  const offsetX = (w - scale) * 0.5;
+  const offsetY = (h - scale) * 0.5;
+  return {
+    x: cam.x + ((clientX - rect.left - offsetX) / scale) * cam.size,
+    y: cam.y + ((clientY - rect.top - offsetY) / scale) * cam.size,
+  };
+}
