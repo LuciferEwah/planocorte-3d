@@ -36,9 +36,12 @@ export interface VideoTo3DOptions {
   durationSec: number;
 }
 
+export type DetectedShapeLabel = 'rect' | 'l_shape' | 'u_shape' | 'irregular';
+
 export interface VideoTo3DReport {
   vertices: Point2D[];
   shapeKind: RoomShapeKind;
+  detectedShape?: DetectedShapeLabel;
   areaM2: number;
   ceilingHeightMm: number;
   widthM: number;
@@ -253,6 +256,184 @@ function medianFrameLuma(rgba: Uint8ClampedArray, w: number, h: number): number 
 }
 
 /**
+ * Limpia un polígono detectado por video priorizando la **forma arquitectónica a 90°**
+ * (cuadra ejes H/V, elimina escalones de ruido < `minWallMm` y clasifica Rect / L / U / irregular).
+ */
+export function cleanOrthogonalRoomShape(
+  vertices: Point2D[],
+  minWallMm = 350,
+  snapMm = 10
+): { vertices: Point2D[]; shapeLabel: DetectedShapeLabel } {
+  if (vertices.length < 3) {
+    return {
+      vertices: [
+        { x: 0, y: 0 },
+        { x: 3500, y: 0 },
+        { x: 3500, y: 3000 },
+        { x: 0, y: 3000 },
+      ],
+      shapeLabel: 'rect',
+    };
+  }
+
+  let pts = vertices.map((v) => ({ x: v.x, y: v.y }));
+
+  // 1) Ajustar cada arista a H o V exacta propagando la coordenada media
+  for (let pass = 0; pass < 2; pass++) {
+    const n = pts.length;
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const dx = Math.abs(pts[j].x - pts[i].x);
+      const dy = Math.abs(pts[j].y - pts[i].y);
+      if (dx >= dy) {
+        const my = (pts[i].y + pts[j].y) * 0.5;
+        pts[i].y = my;
+        pts[j].y = my;
+      } else {
+        const mx = (pts[i].x + pts[j].x) * 0.5;
+        pts[i].x = mx;
+        pts[j].x = mx;
+      }
+    }
+  }
+
+  // 2) Eliminar vértices colineales y micro-escalones de ruido (< minWallMm)
+  let changed = true;
+  let guard = 0;
+  while (changed && guard < 24 && pts.length > 4) {
+    changed = false;
+    guard += 1;
+    // Colineales / duplicados
+    for (let i = 0; i < pts.length; i++) {
+      if (pts.length <= 4) break;
+      const prev = pts[(i - 1 + pts.length) % pts.length];
+      const curr = pts[i];
+      const next = pts[(i + 1) % pts.length];
+      const v1x = curr.x - prev.x;
+      const v1y = curr.y - prev.y;
+      const v2x = next.x - curr.x;
+      const v2y = next.y - curr.y;
+      const l1 = Math.hypot(v1x, v1y);
+      const l2 = Math.hypot(v2x, v2y);
+      if (l1 < 50 || l2 < 50 || (v1x * v2x + v1y * v2y) / (l1 * l2) > 0.992) {
+        pts.splice(i, 1);
+        changed = true;
+        break;
+      }
+    }
+    if (changed) continue;
+    // Micro-tramos < minWallMm
+    for (let i = 0; i < pts.length; i++) {
+      if (pts.length <= 4) break;
+      const j = (i + 1) % pts.length;
+      const len = Math.hypot(pts[j].x - pts[i].x, pts[j].y - pts[i].y);
+      if (len < minWallMm) {
+        const midX = (pts[i].x + pts[j].x) * 0.5;
+        const midY = (pts[i].y + pts[j].y) * 0.5;
+        pts[i] = { x: midX, y: midY };
+        pts.splice(j, 1);
+        changed = true;
+        break;
+      }
+    }
+  }
+
+  // Re-cuadrar después de colapsar
+  const nFinal = pts.length;
+  for (let i = 0; i < nFinal; i++) {
+    const j = (i + 1) % nFinal;
+    if (Math.abs(pts[j].x - pts[i].x) >= Math.abs(pts[j].y - pts[i].y)) {
+      const my = (pts[i].y + pts[j].y) * 0.5;
+      pts[i].y = my;
+      pts[j].y = my;
+    } else {
+      const mx = (pts[i].x + pts[j].x) * 0.5;
+      pts[i].x = mx;
+      pts[j].x = mx;
+    }
+  }
+
+  // 3) Limpiar colineales finales y normalizar a (0,0)
+  const clean: Point2D[] = [];
+  for (let i = 0; i < pts.length; i++) {
+    const prev = pts[(i - 1 + pts.length) % pts.length];
+    const curr = pts[i];
+    const next = pts[(i + 1) % pts.length];
+    const l1 = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+    const l2 = Math.hypot(next.x - curr.x, next.y - curr.y);
+    if (l1 < 50 || l2 < 50) continue;
+    const dot = ((curr.x - prev.x) * (next.x - curr.x) + (curr.y - prev.y) * (next.y - curr.y)) / (l1 * l2);
+    if (dot < 0.992) clean.push(curr);
+  }
+  const finalPts = clean.length >= 3 ? clean : pts;
+  const minX = Math.min(...finalPts.map((p) => p.x));
+  const minY = Math.min(...finalPts.map((p) => p.y));
+  const step = Math.max(1, snapMm);
+  const normalized = finalPts.map((p) => ({
+    x: Math.round((p.x - minX) / step) * step,
+    y: Math.round((p.y - minY) / step) * step,
+  }));
+
+  const shapeLabel: DetectedShapeLabel =
+    normalized.length === 4
+      ? 'rect'
+      : normalized.length === 6
+        ? 'l_shape'
+        : normalized.length === 8
+          ? 'u_shape'
+          : 'irregular';
+
+  return { vertices: normalized, shapeLabel };
+}
+
+/**
+ * Construye una plantilla limpia (Rectángulo / Forma L / Forma U) a partir del
+ * ancho y fondo estimados en el video para que el usuario solo ajuste medidas reales.
+ */
+export function buildShapeFromDetectedBounds(
+  kind: 'rect' | 'l_shape' | 'u_shape',
+  widthMm: number,
+  depthMm: number
+): Point2D[] {
+  const w = Math.max(1200, Math.round(widthMm / 10) * 10);
+  const d = Math.max(1200, Math.round(depthMm / 10) * 10);
+  if (kind === 'rect') {
+    return [
+      { x: 0, y: 0 },
+      { x: w, y: 0 },
+      { x: w, y: d },
+      { x: 0, y: d },
+    ];
+  }
+  if (kind === 'l_shape') {
+    const cutX = Math.round((w * 0.38) / 10) * 10;
+    const cutY = Math.round((d * 0.72) / 10) * 10;
+    return [
+      { x: 0, y: 0 },
+      { x: w, y: 0 },
+      { x: w, y: d },
+      { x: cutX, y: d },
+      { x: cutX, y: cutY },
+      { x: 0, y: cutY },
+    ];
+  }
+  // u_shape (nicho central)
+  const x1 = Math.round((w * 0.28) / 10) * 10;
+  const x2 = Math.round((w * 0.72) / 10) * 10;
+  const notchY = Math.round((d * 0.36) / 10) * 10;
+  return [
+    { x: 0, y: 0 },
+    { x: x1, y: 0 },
+    { x: x1, y: notchY },
+    { x: x2, y: notchY },
+    { x: x2, y: 0 },
+    { x: w, y: 0 },
+    { x: w, y: d },
+    { x: 0, y: d },
+  ];
+}
+
+/**
  * Reconstruye plano irregular + nube 3D coloreada `.PLY` + paleta CIELAB + rangos Monte Carlo 90%
  * a partir de una secuencia de fotogramas nítidos decodificados localmente.
  */
@@ -363,7 +544,7 @@ export function reconstructFromVideoFrames(
           dominantAngleRad: 0,
         };
 
-  const vertices =
+  const rawVertices =
     fit.normalizedPolygon.length >= 3
       ? fit.normalizedPolygon
       : [
@@ -372,6 +553,9 @@ export function reconstructFromVideoFrames(
           { x: 3500, y: 3000 },
           { x: 0, y: 3000 },
         ];
+  const cleanedShape = cleanOrthogonalRoomShape(rawVertices, 350, 10);
+  const vertices = cleanedShape.vertices;
+  const detectedShape = cleanedShape.shapeLabel;
 
   const areaM2 = computeFloorAreaM2(vertices);
   const xs = vertices.map((p) => p.x);
@@ -405,14 +589,15 @@ export function reconstructFromVideoFrames(
   }
   const usedNeuralDepth = neuralFramesCount > 0;
   if (usedNeuralDepth) {
-    warnings.push('Profundidad métrica neuronal (Depth Anything V2) aplicada: calibra 1 muro si deseas precisión milimétrica.');
+    warnings.push('Forma priorizada a 90° con Depth Anything V2: toca cualquier muro para escribir la medida real exacta.');
   } else {
-    warnings.push('Escala estimada por altura de cámara; calibra 1 muro real para mayor precisión.');
+    warnings.push('Forma priorizada a 90°: las distancias son referencia, toca cada muro para ajustarlas a mano.');
   }
 
   return {
     vertices,
     shapeKind: fit.shapeKind,
+    detectedShape,
     areaM2,
     ceilingHeightMm,
     widthM,

@@ -1086,7 +1086,7 @@ export function RoomRecorderStudio({
           {!nativeAR?.available && (
             <p className="scanner-status-note">
               ¿Android? Para <strong>Espacio de Puntos 3D con Auto-VR + IA offline</strong>, instala el APK en{' '}
-              <strong>Releases v0.13.3</strong>.
+              <strong>Releases v0.13.4</strong>.
             </p>
           )}
           {statusMsg && <p className="scanner-status-note">{statusMsg}</p>}
@@ -1113,6 +1113,8 @@ export function RoomRecorderStudio({
         <Suspense fallback={<div className="panel-skeleton">Cargando Video a 3D...</div>}>
           <VideoTo3DStudio
             initialCeilingHeightMm={ceilingHeightMm}
+            measureUnit={measureUnit}
+            onChangeMeasureUnit={onChangeMeasureUnit}
             onCancel={() => setMode('idle')}
             onApply={(payload) => {
               setMode('idle');

@@ -2262,3 +2262,32 @@ describe('v0.13.2 free-space subdivision, 4-way clearances & cm/m/mm detail unit
     expect(parseDetailInputToMm('1,2 m', 'cm')).toBe(1200);
   });
 });
+
+describe('v0.13.4 shape-first Video-to-3D orthogonal cleanup & shape presets', () => {
+  it('cleans noisy L-shape polygons to 90° and builds rect/L/U templates from video bounds', async () => {
+    const { buildShapeFromDetectedBounds, cleanOrthogonalRoomShape } = await import('../videoTo3D');
+
+    // Forma L levemente chueca + micro-escalón de ruido de 180 mm
+    const messyL = [
+      { x: 0, y: 0 },
+      { x: 2950, y: 40 },
+      { x: 2930, y: 2670 },
+      { x: 1060, y: 2650 },
+      { x: 1050, y: 2080 },
+      { x: 0, y: 2090 },
+    ];
+    const cleaned = cleanOrthogonalRoomShape(messyL, 350, 10);
+    expect(cleaned.shapeLabel).toBe('l_shape');
+    expect(cleaned.vertices.length).toBe(6);
+    // Verificar ortogonalidad exacta (cada arista es H o V)
+    for (let i = 0; i < cleaned.vertices.length; i++) {
+      const a = cleaned.vertices[i];
+      const b = cleaned.vertices[(i + 1) % cleaned.vertices.length];
+      expect(a.x === b.x || a.y === b.y).toBe(true);
+    }
+
+    expect(buildShapeFromDetectedBounds('rect', 3000, 2500).length).toBe(4);
+    expect(buildShapeFromDetectedBounds('l_shape', 3000, 2500).length).toBe(6);
+    expect(buildShapeFromDetectedBounds('u_shape', 4000, 3000).length).toBe(8);
+  });
+});

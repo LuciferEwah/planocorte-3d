@@ -1,16 +1,37 @@
 import { useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Camera, CheckCircle2, Download, Film, Ruler, Upload, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Camera,
+  CheckCircle2,
+  Download,
+  Film,
+  Lock,
+  Unlock,
+  Upload,
+  X,
+} from 'lucide-react';
 import { isMobileCameraEnvironment, NeuralDepthClient } from '../core/neuralDepthWeb';
+import {
+  formatMeasureInput,
+  formatWallLength,
+  parseMeasureInputToMm,
+  resizeRoomWallWithLocks,
+  resizeSingleWallOnly,
+  type MeasureUnit,
+} from '../core/roomBounds';
 import { formatUncertaintyRange } from '../core/roomColorPalette';
 import {
-  calibrateVideoReportByWall,
+  buildShapeFromDetectedBounds,
   processVideoFileTo3D,
   type VideoTo3DReport,
 } from '../core/videoTo3D';
+import { computeFloorAreaM2 } from '../core/webxr';
 import type { Point2D } from '../core/types';
 
 interface VideoTo3DStudioProps {
   initialCeilingHeightMm: number;
+  measureUnit?: MeasureUnit;
+  onChangeMeasureUnit?: (unit: MeasureUnit) => void;
   onCancel: () => void;
   onApply: (payload: {
     name: string;
@@ -20,11 +41,17 @@ interface VideoTo3DStudioProps {
   }) => void;
 }
 
+type ShapeChoice = 'auto' | 'rect' | 'l_shape' | 'u_shape';
+
 export function VideoTo3DStudio({
   initialCeilingHeightMm,
+  measureUnit: propUnit,
+  onChangeMeasureUnit,
   onCancel,
   onApply,
 }: VideoTo3DStudioProps) {
+  const [localUnit, setLocalUnit] = useState<MeasureUnit>('cm');
+  const unit: MeasureUnit = propUnit ?? localUnit;
   const [spaceName, setSpaceName] = useState('Video 3D');
   const [cameraHeightM, setCameraHeightM] = useState('1.50');
   const [ceilingM, setCeilingM] = useState(((initialCeilingHeightMm || 2400) / 1000).toFixed(2));
@@ -33,13 +60,26 @@ export function VideoTo3DStudio({
   const [progressPct, setProgressPct] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [report, setReport] = useState<VideoTo3DReport | null>(null);
-  const [calibWallM, setCalibWallM] = useState('');
+  const [activeVertices, setActiveVertices] = useState<Point2D[]>([]);
+  const [activeShapeChoice, setActiveShapeChoice] = useState<ShapeChoice>('auto');
+  const [lockedWalls, setLockedWalls] = useState<number[]>([]);
+  const [editingWallIdx, setEditingWallIdx] = useState<number | null>(null);
+  const [editingWallInput, setEditingWallInput] = useState('');
+  const [lockConflict, setLockConflict] = useState<{
+    message: string;
+    wallIndices: number[];
+  } | null>(null);
   const [copiedHex, setCopiedHex] = useState<string | null>(null);
   const [useNeuralDepth, setUseNeuralDepth] = useState(true);
   const isMobileCamera = useMemo(() => isMobileCameraEnvironment(false), []);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const captureInputRef = useRef<HTMLInputElement | null>(null);
+
+  const activeAreaM2 = useMemo(
+    () => (activeVertices.length >= 3 ? computeFloorAreaM2(activeVertices) : 0),
+    [activeVertices]
+  );
 
   const handleDownloadPly = () => {
     if (!report || !report.plyText) return;
@@ -56,9 +96,13 @@ export function VideoTo3DStudio({
     if (!file) return;
     setErrorMsg(null);
     setReport(null);
+    setActiveVertices([]);
+    setLockedWalls([]);
+    setEditingWallIdx(null);
+    setLockConflict(null);
     setBusy(true);
     setProgressPct(5);
-    setProgressStage('Analizando video localmente...');
+    setProgressStage('Analizando forma de la pieza...');
     const neuralClient = useNeuralDepth ? new NeuralDepthClient() : null;
     try {
       let estimateDepth:
@@ -75,7 +119,7 @@ export function VideoTo3DStudio({
         if (ok) {
           estimateDepth = (rgba, w, h) => neuralClient.estimateFromRgba(rgba, w, h);
         } else {
-          setProgressStage('IA offline no disponible, usando reconstrucción geométrica...');
+          setProgressStage('IA offline no disponible, detectando forma geométrica...');
         }
       }
       const camMm = Math.round((Number(cameraHeightM.replace(',', '.')) || 1.5) * 1000);
@@ -89,10 +133,8 @@ export function VideoTo3DStudio({
         }
       );
       setReport(res);
-      if (res.vertices.length >= 2) {
-        const lenM = Math.hypot(res.vertices[1].x - res.vertices[0].x, res.vertices[1].y - res.vertices[0].y) / 1000;
-        setCalibWallM(lenM.toFixed(2));
-      }
+      setActiveVertices(res.vertices);
+      setActiveShapeChoice('auto');
       setSpaceName(file.name.replace(/\.[^.]+$/, '').slice(0, 28) || 'Video 3D');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo procesar el video.');
@@ -104,36 +146,110 @@ export function VideoTo3DStudio({
     }
   };
 
-  const handleCalibrate = () => {
+  const handleChooseShape = (choice: ShapeChoice) => {
     if (!report) return;
-    const m = Number(calibWallM.replace(',', '.'));
-    if (!Number.isFinite(m) || m < 0.4) return;
-    setReport(calibrateVideoReportByWall(report, 0, m));
+    setActiveShapeChoice(choice);
+    setLockedWalls([]);
+    setEditingWallIdx(null);
+    setLockConflict(null);
+    if (choice === 'auto') {
+      setActiveVertices(report.vertices);
+    } else {
+      setActiveVertices(
+        buildShapeFromDetectedBounds(choice, report.widthM * 1000, report.depthM * 1000)
+      );
+    }
+  };
+
+  const handleSelectUnit = (next: MeasureUnit) => {
+    if (next === unit) return;
+    if (editingWallIdx !== null && activeVertices[editingWallIdx]) {
+      const parsedMm = parseMeasureInputToMm(editingWallInput, unit);
+      if (parsedMm !== null) {
+        setEditingWallInput(formatMeasureInput(parsedMm, next));
+      } else {
+        const a = activeVertices[editingWallIdx];
+        const b = activeVertices[(editingWallIdx + 1) % activeVertices.length];
+        setEditingWallInput(formatMeasureInput(Math.hypot(b.x - a.x, b.y - a.y), next));
+      }
+    }
+    if (onChangeMeasureUnit) onChangeMeasureUnit(next);
+    else setLocalUnit(next);
+  };
+
+  const handleOpenWallEdit = (idx: number) => {
+    const a = activeVertices[idx];
+    const b = activeVertices[(idx + 1) % activeVertices.length];
+    if (!a || !b) return;
+    setEditingWallIdx(idx);
+    setEditingWallInput(formatMeasureInput(Math.hypot(b.x - a.x, b.y - a.y), unit));
+    setLockConflict(null);
+  };
+
+  const handleConfirmWall = (squareWalls: boolean) => {
+    if (editingWallIdx === null || activeVertices.length < 3) return;
+    const targetMm = parseMeasureInputToMm(editingWallInput, unit);
+    if (targetMm === null) return;
+    let nextVerts: Point2D[];
+    if (squareWalls) {
+      const res = resizeRoomWallWithLocks(activeVertices, editingWallIdx, targetMm, lockedWalls, 10);
+      if (!res.applied) {
+        if (res.violatedLocks.length > 0) {
+          const names = res.violatedLocks.map((i) => `Muro ${i + 1}`).join(', ');
+          setLockConflict({
+            message: `No se pudo cuadrar sin mover ${names} (bloqueado).`,
+            wallIndices: res.violatedLocks,
+          });
+        }
+        return;
+      }
+      nextVerts = res.vertices;
+    } else {
+      nextVerts = resizeSingleWallOnly(activeVertices, editingWallIdx, targetMm, 10);
+    }
+    setActiveVertices(nextVerts);
+    setLockedWalls((prev) =>
+      prev.includes(editingWallIdx) ? prev : [...prev, editingWallIdx].sort((a, b) => a - b)
+    );
+    setLockConflict(null);
+    setEditingWallIdx(null);
   };
 
   const previewSvg = (() => {
-    if (!report || report.vertices.length < 3) return null;
-    const xs = report.vertices.map((p) => p.x);
-    const ys = report.vertices.map((p) => p.y);
+    if (activeVertices.length < 3) return null;
+    const xs = activeVertices.map((p) => p.x);
+    const ys = activeVertices.map((p) => p.y);
     const minX = Math.min(...xs);
     const minY = Math.min(...ys);
     const w = Math.max(500, Math.max(...xs) - minX);
     const h = Math.max(500, Math.max(...ys) - minY);
-    const pad = Math.max(400, Math.max(w, h) * 0.16);
+    const maxSpan = Math.max(w, h);
+    const pad = Math.max(480, maxSpan * 0.22);
+    const labelSize = Math.max(115, Math.min(220, maxSpan * 0.044));
     return {
       vb: `${minX - pad} ${minY - pad} ${w + pad * 2} ${h + pad * 2}`,
-      pts: report.vertices.map((p) => `${p.x},${p.y}`).join(' '),
-      strokeW: Math.max(40, Math.max(w, h) * 0.018),
+      pts: activeVertices.map((p) => `${p.x},${p.y}`).join(' '),
+      strokeW: Math.max(40, maxSpan * 0.018),
+      labelSize,
     };
   })();
+
+  const shapeLabelEs =
+    report?.detectedShape === 'l_shape'
+      ? 'Forma L'
+      : report?.detectedShape === 'u_shape'
+        ? 'Forma U'
+        : report?.detectedShape === 'rect'
+          ? 'Rectángulo'
+          : 'Irregular';
 
   return (
     <div className="card video3d-card">
       <div className="card-header between">
         <div>
-          <h2 className="panel-title">Video a 3D (Local, sin servidor)</h2>
+          <h2 className="panel-title">Video a 3D (Forma primero)</h2>
           <span className="muted-text">
-            Inspirado en <code>Srijjit-V/video-to-3d</code>: frames nítidos, consenso 2+ vistas y rangos de confianza reales.
+            Enfocado en detectar la forma de tu pieza (Rectángulo, L, U). Luego ajustas las medidas exactas a mano tocando cada muro.
           </span>
         </div>
         <button type="button" className="measure-icon-btn small" onClick={onCancel} aria-label="Volver">
@@ -233,16 +349,63 @@ export function VideoTo3DStudio({
         <div className="video3d-report">
           <div className="video3d-badge-row">
             <span className={`conf-badge ${report.confidenceLabel}`}>
-              <CheckCircle2 size={13} /> Confianza {report.confidenceLabel} ({report.confidenceScore}/100)
+              <CheckCircle2 size={13} /> {shapeLabelEs} · {activeVertices.length} muros
             </span>
             <span className="measure-pill mono">
               {report.usedNeuralDepth ? 'IA Depth V2 · ' : ''}
-              {report.keyframesUsed} frames · {report.fusedPointsCount} pts 3D · {report.coveragePct}%
+              {report.keyframesUsed} frames · {report.coveragePct}%
             </span>
           </div>
 
+          <div className="sketcher-toolbar">
+            <button
+              type="button"
+              className={`chip-btn ${activeShapeChoice === 'auto' ? 'active-chip' : ''}`}
+              onClick={() => handleChooseShape('auto')}
+            >
+              Detectada ({report.vertices.length})
+            </button>
+            <button
+              type="button"
+              className={`chip-btn ${activeShapeChoice === 'rect' ? 'active-chip' : ''}`}
+              onClick={() => handleChooseShape('rect')}
+            >
+              Rectángulo
+            </button>
+            <button
+              type="button"
+              className={`chip-btn ${activeShapeChoice === 'l_shape' ? 'active-chip' : ''}`}
+              onClick={() => handleChooseShape('l_shape')}
+            >
+              Forma L
+            </button>
+            <button
+              type="button"
+              className={`chip-btn ${activeShapeChoice === 'u_shape' ? 'active-chip' : ''}`}
+              onClick={() => handleChooseShape('u_shape')}
+            >
+              Forma U
+            </button>
+            {lockedWalls.length > 0 && (
+              <button
+                type="button"
+                className="chip-btn active-chip"
+                onClick={() => {
+                  setLockedWalls([]);
+                  setLockConflict(null);
+                }}
+              >
+                <Unlock size={12} /> Soltar ({lockedWalls.length})
+              </button>
+            )}
+          </div>
+
+          <span className="muted-text">
+            Toca cualquier medida para escribir el largo real. Cada pared editada se bloquea (🔒).
+          </span>
+
           {previewSvg && (
-            <svg viewBox={previewSvg.vb} className="calib-preview-svg">
+            <svg viewBox={previewSvg.vb} className="calib-preview-svg interactive-plan">
               <polygon
                 points={previewSvg.pts}
                 fill="rgba(56, 189, 248, 0.16)"
@@ -250,29 +413,151 @@ export function VideoTo3DStudio({
                 strokeWidth={previewSvg.strokeW}
                 strokeLinejoin="round"
               />
-              <line
-                x1={report.vertices[0].x}
-                y1={report.vertices[0].y}
-                x2={report.vertices[1].x}
-                y2={report.vertices[1].y}
-                stroke="#22c55e"
-                strokeWidth={previewSvg.strokeW * 1.4}
-              />
+              {activeVertices.map((a, idx) => {
+                const b = activeVertices[(idx + 1) % activeVertices.length];
+                const mx = (a.x + b.x) * 0.5;
+                const my = (a.y + b.y) * 0.5;
+                const lenMm = Math.hypot(b.x - a.x, b.y - a.y);
+                const isLocked = lockedWalls.includes(idx);
+                const isEdit = editingWallIdx === idx;
+                const pillW = Math.max(isLocked ? 860 : 760, previewSvg.labelSize * (isLocked ? 5.6 : 4.9));
+                const pillH = Math.max(240, previewSvg.labelSize * 1.55);
+                const txt = `${isLocked ? '🔒 ' : ''}${formatWallLength(lenMm, unit)}`;
+                return (
+                  <g
+                    key={`vw-${idx}`}
+                    className="floorplan-wall-pill"
+                    onClick={() => handleOpenWallEdit(idx)}
+                  >
+                    <rect
+                      x={mx - pillW * 0.5}
+                      y={my - pillH * 0.5}
+                      width={pillW}
+                      height={pillH}
+                      rx={pillH * 0.5}
+                      fill={isEdit ? '#15803d' : 'rgba(15, 23, 42, 0.94)'}
+                      stroke={isEdit ? '#4ade80' : isLocked ? '#22c55e' : '#38bdf8'}
+                      strokeWidth={Math.max(16, previewSvg.labelSize * (isLocked ? 0.16 : 0.12))}
+                    />
+                    <text
+                      x={mx}
+                      y={my}
+                      fill="#f8fafc"
+                      fontSize={Math.round(previewSvg.labelSize * 0.88)}
+                      fontWeight="700"
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      pointerEvents="none"
+                    >
+                      {txt}
+                    </text>
+                  </g>
+                );
+              })}
             </svg>
+          )}
+
+          {editingWallIdx !== null && (
+            <div className="sketcher-inline-edit">
+              <strong>Muro {editingWallIdx + 1}:</strong>
+              <input
+                type="text"
+                inputMode="decimal"
+                placeholder={unit === 'cm' ? 'Ej: 295' : 'Ej: 2,95'}
+                value={editingWallInput}
+                onChange={(e) => setEditingWallInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleConfirmWall(true);
+                  if (e.key === 'Escape') setEditingWallIdx(null);
+                }}
+              />
+              <div className="unit-toggle" role="group" aria-label="Unidad">
+                <button
+                  type="button"
+                  className={`unit-toggle-btn ${unit === 'm' ? 'active' : ''}`}
+                  onClick={() => handleSelectUnit('m')}
+                >
+                  m
+                </button>
+                <button
+                  type="button"
+                  className={`unit-toggle-btn ${unit === 'cm' ? 'active' : ''}`}
+                  onClick={() => handleSelectUnit('cm')}
+                >
+                  cm
+                </button>
+              </div>
+              <button
+                type="button"
+                className="btn-primary compact"
+                onClick={() => handleConfirmWall(true)}
+              >
+                Cuadrar paredes
+              </button>
+              <button
+                type="button"
+                className="btn-secondary compact"
+                onClick={() => handleConfirmWall(false)}
+              >
+                Solo este muro
+              </button>
+              <button
+                type="button"
+                className={`chip-btn ${lockedWalls.includes(editingWallIdx) ? 'active-chip' : ''}`}
+                onClick={() => {
+                  setLockedWalls((prev) =>
+                    prev.includes(editingWallIdx)
+                      ? prev.filter((i) => i !== editingWallIdx)
+                      : [...prev, editingWallIdx].sort((a, b) => a - b)
+                  );
+                  setLockConflict(null);
+                }}
+              >
+                {lockedWalls.includes(editingWallIdx) ? (
+                  <>
+                    <Lock size={12} /> Bloqueado
+                  </>
+                ) : (
+                  <>
+                    <Unlock size={12} /> Libre
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                className="banner-close"
+                onClick={() => {
+                  setEditingWallIdx(null);
+                  setLockConflict(null);
+                }}
+                aria-label="Cerrar editor"
+              >
+                <X size={15} />
+              </button>
+            </div>
+          )}
+
+          {lockConflict && (
+            <div className="lock-conflict-note" role="alert">
+              <span>🔒 {lockConflict.message}</span>
+              <button
+                type="button"
+                className="btn-danger-compact"
+                onClick={() => {
+                  const drop = new Set(lockConflict.wallIndices);
+                  setLockedWalls((prev) => prev.filter((i) => !drop.has(i)));
+                  setLockConflict(null);
+                }}
+              >
+                <Unlock size={12} /> Desbloquear conflicto
+              </button>
+            </div>
           )}
 
           <div className="video3d-metrics">
             <div>
-              <strong>Ancho:</strong> {report.widthM.toFixed(2)} m{' '}
-              <span className="muted-text">({formatUncertaintyRange(report.widthRangeM, 'm')})</span>
-            </div>
-            <div>
-              <strong>Largo:</strong> {report.depthM.toFixed(2)} m{' '}
-              <span className="muted-text">({formatUncertaintyRange(report.depthRangeM, 'm')})</span>
-            </div>
-            <div>
-              <strong>Área:</strong> {report.areaM2} m²{' '}
-              <span className="muted-text">({formatUncertaintyRange(report.areaRangeM2, 'm²')})</span>
+              <strong>Área actual:</strong> {activeAreaM2} m²{' '}
+              <span className="muted-text">(ref. video: {formatUncertaintyRange(report.areaRangeM2, 'm²')})</span>
             </div>
           </div>
 
@@ -310,22 +595,6 @@ export function VideoTo3DStudio({
             </div>
           )}
 
-          <div className="sketcher-inline-edit">
-            <Ruler size={14} />
-            <span>Muro verde (m):</span>
-            <input
-              type="number"
-              min={0.4}
-              max={40}
-              step={0.05}
-              value={calibWallM}
-              onChange={(e) => setCalibWallM(e.target.value)}
-            />
-            <button type="button" className="btn-secondary" onClick={handleCalibrate}>
-              Calibrar
-            </button>
-          </div>
-
           <label className="field">
             <span>Nombre del espacio</span>
             <input type="text" value={spaceName} onChange={(e) => setSpaceName(e.target.value)} />
@@ -346,13 +615,13 @@ export function VideoTo3DStudio({
               onClick={() =>
                 onApply({
                   name: spaceName.trim() || 'Video 3D',
-                  vertices: report.vertices,
+                  vertices: activeVertices.length >= 3 ? activeVertices : report.vertices,
                   ceilingHeightMm: report.ceilingHeightMm,
-                  meshObjText: report.meshObjText,
+                  meshObjText: undefined,
                 })
               }
             >
-              Abrir plano 3D ({report.areaM2} m²)
+              Abrir plano 3D ({activeAreaM2} m²)
             </button>
           </div>
         </div>
