@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { Lock, Plus, Redo2, Ruler, Sparkles, Trash2, Undo2, Unlock, X } from 'lucide-react';
 import {
+  clampModelPositionToRoom,
   formatMeasureInput,
   formatWallLength,
+  getModelFootprintCorners,
   getRoomBounds,
   parseMeasureInputToMm,
   removeCollinearRoomVertices,
@@ -47,20 +49,13 @@ interface ViewBoxMetrics {
 }
 
 function getFootprintCorners(model: CustomModel): Point2D[] {
-  const hw = model.widthMm / 2;
-  const hd = model.depthMm / 2;
-  const rad = (-model.rotationDeg * Math.PI) / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
-  return [
-    { x: -hw, y: -hd },
-    { x: hw, y: -hd },
-    { x: hw, y: hd },
-    { x: -hw, y: hd },
-  ].map((p) => ({
-    x: model.posXMm + p.x * cos - p.y * sin,
-    y: model.posZMm + p.x * sin + p.y * cos,
-  }));
+  return getModelFootprintCorners(
+    model.widthMm,
+    model.depthMm,
+    model.rotationDeg,
+    model.posXMm,
+    model.posZMm
+  );
 }
 
 function transformScanPoint(
@@ -319,11 +314,16 @@ export function Floorplan2DEditor({
     if (draggingModelId && onMoveModel) {
       const pt = clientToWorld(move.clientX, move.clientY);
       if (!pt) return;
-      const nextX = snapToGridMm(pt.x + dragOffsetRef.current.x, snapStepMm);
-      const nextZ = snapToGridMm(pt.y + dragOffsetRef.current.y, snapStepMm);
+      const snappedX = snapToGridMm(pt.x + dragOffsetRef.current.x, snapStepMm);
+      const snappedZ = snapToGridMm(pt.y + dragOffsetRef.current.y, snapStepMm);
       const current = models.find((m) => m.id === draggingModelId);
-      if (current && current.posXMm === nextX && current.posZMm === nextZ) return;
-      onMoveModel(draggingModelId, nextX, nextZ);
+      if (!current) return;
+      const clamped = clampModelPositionToRoom(room.vertices, current, snappedX, snappedZ, {
+        x: current.posXMm,
+        y: current.posZMm,
+      });
+      if (current.posXMm === clamped.posXMm && current.posZMm === clamped.posZMm) return;
+      onMoveModel(draggingModelId, clamped.posXMm, clamped.posZMm);
     }
   };
 
@@ -467,7 +467,7 @@ export function Floorplan2DEditor({
               : roomTool === 'add_point'
                 ? 'Toca + en un muro para agregar una esquina intermedia.'
                 : 'Toca un punto rojo (×) para quitarlo del contorno.'
-            : 'Arrastra los muebles para ubicarlos en planta. Doble toque: rotar 90°.'}
+            : 'Arrastra los muebles dentro del perímetro. Doble toque: rotar 90°.'}
         </span>
         <span className="pill">{areaM2} m²</span>
       </div>

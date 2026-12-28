@@ -1942,3 +1942,68 @@ describe('v0.12.8 locked walls constraint solver (measurements stay immovable)',
     expect(remapWallIndices(r2.vertices, rotated, [2, 3, 4])).toEqual([0, 1, 2]);
   });
 });
+
+describe('v0.12.9 furniture clamping inside room perimeter', () => {
+  it('clamps furniture flush inside outer walls, L-notches, rotations, and oversized fallback', async () => {
+    const { clampModelPositionToRoom, isModelFootprintInsidePolygon } = await import('../roomBounds');
+    const { checkModelRoomWarnings } = await import('../modelGenerator');
+    const { createModelPreset } = await import('../types');
+
+    // Habitación en L del usuario: 295×267 cm con recorte inferior-izquierdo 62×59 cm
+    const lRoomVerts = [
+      { x: 0, y: 0 },
+      { x: 2950, y: 0 },
+      { x: 2950, y: 2670 },
+      { x: 620, y: 2670 },
+      { x: 620, y: 2080 },
+      { x: 0, y: 2080 },
+    ];
+    const room = {
+      name: 'Pieza L',
+      vertices: lRoomVerts,
+      ceilingHeightMm: 2400,
+      wallThicknessMm: 120,
+      openings: [],
+    };
+
+    const desk = createModelPreset('escritorio', 'd1');
+    desk.widthMm = 1200;
+    desk.depthMm = 600;
+    desk.rotationDeg = 0;
+
+    // 1) Arrastrar hacia esquina superior-derecha más allá de los muros -> al ras en (2350, 300)
+    const c1 = clampModelPositionToRoom(lRoomVerts, desk, 2800, -150, { x: 1500, y: 800 });
+    expect(c1.clamped).toBe(true);
+    expect(c1.posXMm).toBe(2350);
+    expect(c1.posZMm).toBe(300);
+    expect(
+      checkModelRoomWarnings(room, [{ ...desk, posXMm: c1.posXMm, posZMm: c1.posZMm }])
+    ).toEqual([]);
+
+    // 2) Arrastrar dentro del recorte inferior-izquierdo (62×59 cm) -> queda al ras sin entrar
+    const c2 = clampModelPositionToRoom(lRoomVerts, desk, 600, 2370, { x: 1220, y: 1780 });
+    expect(c2.clamped).toBe(true);
+    expect(
+      isModelFootprintInsidePolygon(lRoomVerts, desk.widthMm, desk.depthMm, 0, c2.posXMm, c2.posZMm)
+    ).toBe(true);
+    expect(
+      checkModelRoomWarnings(room, [{ ...desk, posXMm: c2.posXMm, posZMm: c2.posZMm }])
+    ).toEqual([]);
+
+    // 3) Rotar 90° pegado al muro superior -> empuja hacia adentro para que quepan las 4 esquinas
+    const rotatedDesk = { ...desk, rotationDeg: 90 };
+    const c3 = clampModelPositionToRoom(lRoomVerts, rotatedDesk, c1.posXMm, c1.posZMm);
+    expect(c3.clamped).toBe(true);
+    expect(c3.posZMm).toBe(600);
+    expect(
+      checkModelRoomWarnings(room, [{ ...rotatedDesk, posXMm: c3.posXMm, posZMm: c3.posZMm }])
+    ).toEqual([]);
+
+    // 4) Mueble más grande que el cuarto no explota y devuelve posición acotada al centro
+    const huge = { widthMm: 5000, depthMm: 5000, rotationDeg: 0 };
+    const c4 = clampModelPositionToRoom(lRoomVerts, huge, 9000, -4000);
+    expect(c4.clamped).toBe(true);
+    expect(Number.isFinite(c4.posXMm)).toBe(true);
+    expect(Number.isFinite(c4.posZMm)).toBe(true);
+  });
+});

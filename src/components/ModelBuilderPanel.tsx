@@ -3,6 +3,7 @@ import { AlertTriangle, Anchor, Copy, Plus, RotateCw, Scale, Trash2 } from 'luci
 import { Floorplan2DEditor } from './Floorplan2DEditor';
 import { checkModelRoomWarnings, generateModelPieces } from '../core/modelGenerator';
 import { analyzeModelPhysics, WALL_SUBSTRATES, WALL_SUBSTRATE_ORDER } from '../core/physicsEngine';
+import { clampModelPositionToRoom, getRoomBounds } from '../core/roomBounds';
 import {
   ALL_MODEL_TYPES,
   createModelPreset,
@@ -50,32 +51,76 @@ export function ModelBuilderPanel({
   );
   const physics = useMemo(() => (selected ? analyzeModelPhysics(selected) : null), [selected]);
 
+  const roomBounds = useMemo(() => getRoomBounds(room), [room]);
+  const clampModel = (model: CustomModel, anchor?: Point2D): CustomModel => {
+    const res = clampModelPositionToRoom(
+      room.vertices,
+      model,
+      model.posXMm,
+      model.posZMm,
+      anchor
+    );
+    if (!res.clamped && res.posXMm === model.posXMm && res.posZMm === model.posZMm) return model;
+    return { ...model, posXMm: res.posXMm, posZMm: res.posZMm };
+  };
+
+  const selectedBoundsExtents = useMemo(() => {
+    if (!selected) return null;
+    const rad = (-selected.rotationDeg * Math.PI) / 180;
+    const cos = Math.abs(Math.cos(rad));
+    const sin = Math.abs(Math.sin(rad));
+    const halfW = Math.round(selected.widthMm * 0.5 * cos + selected.depthMm * 0.5 * sin);
+    const halfD = Math.round(selected.widthMm * 0.5 * sin + selected.depthMm * 0.5 * cos);
+    return {
+      minX: Math.round(roomBounds.minX + halfW),
+      maxX: Math.round(roomBounds.maxX - halfW),
+      minZ: Math.round(roomBounds.minY + halfD),
+      maxZ: Math.round(roomBounds.maxY - halfD),
+    };
+  }, [selected, roomBounds]);
+
   const updateField = <K extends keyof CustomModel>(field: K, value: CustomModel[K]) => {
     if (!selected) return;
-    onUpdateModel({ ...selected, [field]: value });
+    const next: CustomModel = { ...selected, [field]: value };
+    if (field === 'widthMm' || field === 'depthMm' || field === 'rotationDeg') {
+      onUpdateModel(clampModel(next, { x: selected.posXMm, y: selected.posZMm }));
+      return;
+    }
+    if (field === 'posXMm' || field === 'posZMm') {
+      const prevVal = Number(selected[field]);
+      const nextVal = Number(value);
+      if (Number.isFinite(prevVal) && Number.isFinite(nextVal) && Math.abs(nextVal - prevVal) <= 100) {
+        onUpdateModel(clampModel(next, { x: selected.posXMm, y: selected.posZMm }));
+        return;
+      }
+    }
+    onUpdateModel(next);
   };
 
   const duplicateSelected = () => {
     if (!selected) return;
-    const copy: CustomModel = {
+    const offsetX = selected.posXMm + 400 + selected.widthMm * 0.5 <= roomBounds.maxX ? 400 : -400;
+    const copy: CustomModel = clampModel({
       ...selected,
       id: `${selected.type}-${Date.now()}`,
       name: `${selected.name} (copia)`,
-      posXMm: selected.posXMm + 400,
-    };
+      posXMm: selected.posXMm + offsetX,
+    });
     onAddModel(copy);
   };
 
   const handleMoveModel = (id: string, posXMm: number, posZMm: number) => {
     const target = models.find((m) => m.id === id);
     if (!target) return;
-    onUpdateModel({ ...target, posXMm, posZMm });
+    onUpdateModel(
+      clampModel({ ...target, posXMm, posZMm }, { x: target.posXMm, y: target.posZMm })
+    );
   };
 
   const handleRotateModel90 = (id: string) => {
     const target = models.find((m) => m.id === id);
     if (!target) return;
-    onUpdateModel({ ...target, rotationDeg: (target.rotationDeg + 90) % 360 });
+    onUpdateModel(clampModel({ ...target, rotationDeg: (target.rotationDeg + 90) % 360 }));
   };
 
   const supportsDrawers =
@@ -118,7 +163,16 @@ export function ModelBuilderPanel({
               type="button"
               className="chip-btn"
               title={MODEL_TYPE_META[type].description}
-              onClick={() => onAddModel(createModelPreset(type))}
+              onClick={() => {
+                const preset = createModelPreset(type);
+                onAddModel(
+                  clampModel({
+                    ...preset,
+                    posXMm: Math.round(roomBounds.centerX),
+                    posZMm: Math.round(roomBounds.centerY),
+                  })
+                );
+              }}
             >
               <Plus size={13} /> {MODEL_TYPE_META[type].label}
             </button>
@@ -432,8 +486,14 @@ export function ModelBuilderPanel({
               <input
                 type="number"
                 step={50}
+                min={selectedBoundsExtents && selectedBoundsExtents.minX <= selectedBoundsExtents.maxX ? selectedBoundsExtents.minX : undefined}
+                max={selectedBoundsExtents && selectedBoundsExtents.minX <= selectedBoundsExtents.maxX ? selectedBoundsExtents.maxX : undefined}
                 value={selected.posXMm}
                 onChange={(e) => updateField('posXMm', Number(e.target.value) || 0)}
+                onBlur={() => onUpdateModel(clampModel(selected))}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') onUpdateModel(clampModel(selected));
+                }}
               />
             </label>
             <label className="field">
@@ -441,8 +501,14 @@ export function ModelBuilderPanel({
               <input
                 type="number"
                 step={50}
+                min={selectedBoundsExtents && selectedBoundsExtents.minZ <= selectedBoundsExtents.maxZ ? selectedBoundsExtents.minZ : undefined}
+                max={selectedBoundsExtents && selectedBoundsExtents.minZ <= selectedBoundsExtents.maxZ ? selectedBoundsExtents.maxZ : undefined}
                 value={selected.posZMm}
                 onChange={(e) => updateField('posZMm', Number(e.target.value) || 0)}
+                onBlur={() => onUpdateModel(clampModel(selected))}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') onUpdateModel(clampModel(selected));
+                }}
               />
             </label>
             <label className="field">

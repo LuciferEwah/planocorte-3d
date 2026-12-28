@@ -422,3 +422,297 @@ export function parseMeasureInputToMm(raw: string, unit: MeasureUnit): number | 
   if (mm < 200 || mm > 40000) return null;
   return Math.round(mm);
 }
+
+// ===== v0.12.9: Límite estricto del perímetro para muebles =====
+export function getModelFootprintCorners(
+  widthMm: number,
+  depthMm: number,
+  rotationDeg: number,
+  posXMm: number,
+  posZMm: number
+): Point2D[] {
+  const hw = widthMm * 0.5;
+  const hd = depthMm * 0.5;
+  const rad = (-rotationDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  return [
+    { x: -hw, y: -hd },
+    { x: hw, y: -hd },
+    { x: hw, y: hd },
+    { x: -hw, y: hd },
+  ].map((p) => ({
+    x: posXMm + p.x * cos - p.y * sin,
+    y: posZMm + p.x * sin + p.y * cos,
+  }));
+}
+
+function cross2D(ax: number, ay: number, bx: number, by: number): number {
+  return ax * by - ay * bx;
+}
+
+function pointToSegmentDistMm(p: Point2D, a: Point2D, b: Point2D): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) return Math.hypot(p.x - a.x, p.y - a.y);
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+
+function closestPointOnSegment(p: Point2D, a: Point2D, b: Point2D): Point2D {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) return { x: a.x, y: a.y };
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  return { x: a.x + t * dx, y: a.y + t * dy };
+}
+
+function isPointInsideOrOnPolygon(point: Point2D, polygon: Point2D[], toleranceMm: number): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const xi = polygon[i].x;
+    const yi = polygon[i].y;
+    const xj = polygon[j].x;
+    const yj = polygon[j].y;
+    const intersect =
+      yi > point.y !== yj > point.y &&
+      point.x < ((xj - xi) * (point.y - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  if (inside) return true;
+  for (let i = 0; i < polygon.length; i++) {
+    if (pointToSegmentDistMm(point, polygon[i], polygon[(i + 1) % polygon.length]) <= toleranceMm) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function segmentsProperlyCross(a: Point2D, b: Point2D, c: Point2D, d: Point2D, tol: number): boolean {
+  const abLen = Math.hypot(b.x - a.x, b.y - a.y);
+  const cdLen = Math.hypot(d.x - c.x, d.y - c.y);
+  if (abLen < 1e-6 || cdLen < 1e-6) return false;
+  const dc = cross2D(b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y) / abLen;
+  const dd = cross2D(b.x - a.x, b.y - a.y, d.x - a.x, d.y - a.y) / abLen;
+  if (!((dc > tol && dd < -tol) || (dc < -tol && dd > tol))) return false;
+  const da = cross2D(d.x - c.x, d.y - c.y, a.x - c.x, a.y - c.y) / cdLen;
+  const db = cross2D(d.x - c.x, d.y - c.y, b.x - c.x, b.y - c.y) / cdLen;
+  return (da > tol && db < -tol) || (da < -tol && db > tol);
+}
+
+/**
+ * Verifica de forma exacta si un mueble rectangular (posiblemente rotado) cabe completo
+ * dentro de un polígono arbitrario (rectángulo, L, U, nichos), permitiendo contacto al ras.
+ */
+export function isModelFootprintInsidePolygon(
+  polygon: Point2D[],
+  widthMm: number,
+  depthMm: number,
+  rotationDeg: number,
+  posXMm: number,
+  posZMm: number,
+  toleranceMm = 1.5
+): boolean {
+  if (polygon.length < 3) return true;
+  const hw = widthMm * 0.5;
+  const hd = depthMm * 0.5;
+  const corners = getModelFootprintCorners(widthMm, depthMm, rotationDeg, posXMm, posZMm);
+
+  for (const c of corners) {
+    if (!isPointInsideOrOnPolygon(c, polygon, toleranceMm)) return false;
+  }
+  if (!isPointInsideOrOnPolygon({ x: posXMm, y: posZMm }, polygon, toleranceMm)) return false;
+
+  const n = polygon.length;
+  for (let i = 0; i < 4; i++) {
+    const a = corners[i];
+    const b = corners[(i + 1) % 4];
+    for (let j = 0; j < n; j++) {
+      const c = polygon[j];
+      const d = polygon[(j + 1) % n];
+      if (segmentsProperlyCross(a, b, c, d, toleranceMm)) return false;
+    }
+  }
+
+  const rad = (-rotationDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  for (const v of polygon) {
+    const vx = v.x - posXMm;
+    const vy = v.y - posZMm;
+    const lx = vx * cos + vy * sin;
+    const ly = -vx * sin + vy * cos;
+    if (Math.abs(lx) < hw - toleranceMm && Math.abs(ly) < hd - toleranceMm) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Limita la posición de un mueble dentro del perímetro real del cuarto (incluyendo L/U/nichos),
+ * deslizando suavemente al ras de las paredes al arrastrar o reubicar al interior al rotar.
+ */
+export function clampModelPositionToRoom(
+  polygon: Point2D[],
+  model: { widthMm: number; depthMm: number; rotationDeg: number },
+  targetXMm: number,
+  targetZMm: number,
+  currentAnchor?: Point2D
+): { posXMm: number; posZMm: number; clamped: boolean } {
+  const rx = Math.round(targetXMm);
+  const rz = Math.round(targetZMm);
+  if (polygon.length < 3) {
+    return { posXMm: rx, posZMm: rz, clamped: false };
+  }
+
+  const isValid = (x: number, z: number) =>
+    isModelFootprintInsidePolygon(polygon, model.widthMm, model.depthMm, model.rotationDeg, x, z);
+
+  if (isValid(targetXMm, targetZMm)) {
+    return { posXMm: rx, posZMm: rz, clamped: false };
+  }
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const v of polygon) {
+    if (v.x < minX) minX = v.x;
+    if (v.x > maxX) maxX = v.x;
+    if (v.y < minY) minY = v.y;
+    if (v.y > maxY) maxY = v.y;
+  }
+
+  const hw = model.widthMm * 0.5;
+  const hd = model.depthMm * 0.5;
+  const rad = (-model.rotationDeg * Math.PI) / 180;
+  const cos = Math.abs(Math.cos(rad));
+  const sin = Math.abs(Math.sin(rad));
+  const halfW = hw * cos + hd * sin;
+  const halfD = hw * sin + hd * cos;
+
+  const usableMinX = minX + halfW;
+  const usableMaxX = maxX - halfW;
+  const usableMinZ = minY + halfD;
+  const usableMaxZ = maxY - halfD;
+
+  const aabbX =
+    usableMinX <= usableMaxX
+      ? Math.max(usableMinX, Math.min(usableMaxX, targetXMm))
+      : (minX + maxX) * 0.5;
+  const aabbZ =
+    usableMinZ <= usableMaxZ
+      ? Math.max(usableMinZ, Math.min(usableMaxZ, targetZMm))
+      : (minY + maxY) * 0.5;
+
+  if (isValid(aabbX, aabbZ)) {
+    return { posXMm: Math.round(aabbX), posZMm: Math.round(aabbZ), clamped: true };
+  }
+
+  const binarySlideAxis = (fromX: number, fromZ: number, toX: number, toZ: number): Point2D => {
+    if (Math.abs(toX - fromX) < 1e-4 && Math.abs(toZ - fromZ) < 1e-4) {
+      return { x: fromX, y: fromZ };
+    }
+    if (isValid(toX, toZ)) return { x: toX, y: toZ };
+    let lo = 0;
+    let hi = 1;
+    for (let step = 0; step < 12; step++) {
+      const mid = (lo + hi) * 0.5;
+      const mx = fromX + (toX - fromX) * mid;
+      const mz = fromZ + (toZ - fromZ) * mid;
+      if (isValid(mx, mz)) lo = mid;
+      else hi = mid;
+    }
+    return {
+      x: fromX + (toX - fromX) * lo,
+      y: fromZ + (toZ - fromZ) * lo,
+    };
+  };
+
+  const slideXZ = (ax: number, az: number, tx: number, tz: number): Point2D => {
+    const p1 = binarySlideAxis(ax, az, tx, az);
+    return binarySlideAxis(p1.x, p1.y, p1.x, tz);
+  };
+
+  const slideZX = (ax: number, az: number, tx: number, tz: number): Point2D => {
+    const p1 = binarySlideAxis(ax, az, ax, tz);
+    return binarySlideAxis(p1.x, p1.y, tx, p1.y);
+  };
+
+  const distSqToTarget = (p: Point2D) =>
+    (p.x - targetXMm) * (p.x - targetXMm) + (p.y - targetZMm) * (p.y - targetZMm);
+
+  if (currentAnchor && isValid(currentAnchor.x, currentAnchor.y)) {
+    const cXZ = slideXZ(currentAnchor.x, currentAnchor.y, aabbX, aabbZ);
+    const cZX = slideZX(currentAnchor.x, currentAnchor.y, aabbX, aabbZ);
+    const best = distSqToTarget(cXZ) <= distSqToTarget(cZX) ? cXZ : cZX;
+    return { posXMm: Math.round(best.x), posZMm: Math.round(best.y), clamped: true };
+  }
+
+  // Recuperación cuando no hay ancla válida (rotación, redimensión, agregar o duplicar)
+  const candidates: Point2D[] = [];
+  const corners = getModelFootprintCorners(model.widthMm, model.depthMm, model.rotationDeg, aabbX, aabbZ);
+  for (const c of corners) {
+    if (isPointInsideOrOnPolygon(c, polygon, 1.5)) continue;
+    let bestEdgePt: Point2D | null = null;
+    let bestDist = Infinity;
+    for (let i = 0; i < polygon.length; i++) {
+      const cp = closestPointOnSegment(c, polygon[i], polygon[(i + 1) % polygon.length]);
+      const d = Math.hypot(cp.x - c.x, cp.y - c.y);
+      if (d < bestDist) {
+        bestDist = d;
+        bestEdgePt = cp;
+      }
+    }
+    if (bestEdgePt) {
+      candidates.push({
+        x: aabbX + (bestEdgePt.x - c.x),
+        y: aabbZ + (bestEdgePt.y - c.y),
+      });
+    }
+  }
+
+  const maxSpan = Math.max(maxX - minX, maxY - minY, 600);
+  const ringRadii = [0.06, 0.14, 0.25, 0.4].map((f) => maxSpan * f);
+  for (const r of ringRadii) {
+    for (let k = 0; k < 12; k++) {
+      const ang = (k / 12) * Math.PI * 2;
+      candidates.push({ x: aabbX + Math.cos(ang) * r, y: aabbZ + Math.sin(ang) * r });
+    }
+  }
+
+  if (usableMinX <= usableMaxX && usableMinZ <= usableMaxZ) {
+    const steps = 12;
+    for (let ix = 0; ix <= steps; ix++) {
+      const px = usableMinX + ((usableMaxX - usableMinX) * ix) / steps;
+      for (let iz = 0; iz <= steps; iz++) {
+        const pz = usableMinZ + ((usableMaxZ - usableMinZ) * iz) / steps;
+        candidates.push({ x: px, y: pz });
+      }
+    }
+  }
+
+  let bestValid: Point2D | null = null;
+  let bestDistSq = Infinity;
+  for (const cand of candidates) {
+    if (!isValid(cand.x, cand.y)) continue;
+    const dSq = distSqToTarget(cand);
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestValid = cand;
+    }
+  }
+
+  if (bestValid) {
+    const rXZ = slideXZ(bestValid.x, bestValid.y, aabbX, aabbZ);
+    const rZX = slideZX(bestValid.x, bestValid.y, aabbX, aabbZ);
+    const refined = distSqToTarget(rXZ) <= distSqToTarget(rZX) ? rXZ : rZX;
+    return { posXMm: Math.round(refined.x), posZMm: Math.round(refined.y), clamped: true };
+  }
+
+  return { posXMm: Math.round(aabbX), posZMm: Math.round(aabbZ), clamped: true };
+}
