@@ -200,3 +200,56 @@ export function scaleRoomVerticesProportional(
   const scaled = vertices.map((v) => ({ x: v.x * factor, y: v.y * factor }));
   return normalizePolygonOrigin(scaled, snapMm);
 }
+
+// ===== v0.12.5: Unidades m (con coma) / cm =====
+export type MeasureUnit = 'm' | 'cm';
+
+export function formatWallLength(mm: number, unit: MeasureUnit): string {
+  if (unit === 'cm') {
+    const cm = Math.round(mm) / 10;
+    if (Math.abs(cm - Math.round(cm)) < 0.05) {
+      return `${Math.round(cm)} cm`;
+    }
+    return `${cm.toFixed(1).replace('.', ',')} cm`;
+  }
+  return `${(mm / 1000).toFixed(2).replace('.', ',')} m`;
+}
+
+export function formatMeasureInput(mm: number, unit: MeasureUnit): string {
+  if (unit === 'cm') {
+    const cm = Math.round(mm) / 10;
+    if (Math.abs(cm - Math.round(cm)) < 0.05) {
+      return `${Math.round(cm)}`;
+    }
+    return cm.toFixed(1).replace('.', ',');
+  }
+  return (mm / 1000).toFixed(2).replace('.', ',');
+}
+
+/**
+ * Parsea una medida escrita por el usuario aceptando coma `,` o punto `.` decimal y sufijo
+ * opcional (`cm` o `m`). Devuelve milímetros en `[200, 40000]` o `null` si es inválida.
+ */
+export function parseMeasureInputToMm(raw: string, unit: MeasureUnit): number | null {
+  const cleaned = raw.trim().toLowerCase();
+  if (!cleaned) return null;
+
+  let effectiveUnit: MeasureUnit = unit;
+  let numStr = cleaned;
+  if (numStr.endsWith('cm')) {
+    effectiveUnit = 'cm';
+    numStr = numStr.slice(0, -2).trim();
+  } else if (numStr.endsWith('m')) {
+    effectiveUnit = 'm';
+    numStr = numStr.slice(0, -1).trim();
+  }
+
+  const normalized = numStr.replace(',', '.');
+  if (!/^\d+(\.\d+)?$/.test(normalized)) return null;
+  const val = Number(normalized);
+  if (!Number.isFinite(val) || val <= 0) return null;
+
+  const mm = effectiveUnit === 'cm' ? val * 10 : val * 1000;
+  if (mm < 200 || mm > 40000) return null;
+  return Math.round(mm);
+}

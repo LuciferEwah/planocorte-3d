@@ -19,6 +19,7 @@ import {
 import { CapturePanel } from './components/CapturePanel';
 import type { SubHistoryController } from './components/FreehandRoomSketcher';
 import { InstallBanner } from './components/InstallBanner';
+import type { MeasureUnit } from './core/roomBounds';
 import {
   createInitialProjectState,
   DEFAULT_SCAN_TRANSFORM,
@@ -67,6 +68,7 @@ interface ToastState {
 const LEGACY_STORAGE_KEY = 'planocorte-3d-state-v1';
 const LIBRARY_STORAGE_KEY = 'planocorte-3d-library-v2';
 const ACTIVE_ID_KEY = 'planocorte-3d-active-id-v2';
+const UNIT_STORAGE_KEY = 'planocorte-3d-unit-v1';
 const MAX_HISTORY = 40;
 
 function loadLibrary(): { entries: StoredProjectEntry[]; activeId: string } {
@@ -136,6 +138,20 @@ export function App() {
   const { project, past, future } = history;
 
   const [showProjectsMenu, setShowProjectsMenu] = useState(false);
+  const [measureUnit, setMeasureUnit] = useState<MeasureUnit>(() => {
+    try {
+      return window.localStorage.getItem(UNIT_STORAGE_KEY) === 'cm' ? 'cm' : 'm';
+    } catch {
+      return 'm';
+    }
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(UNIT_STORAGE_KEY, measureUnit);
+    } catch {
+      // Ignorar
+    }
+  }, [measureUnit]);
   const [subHistory, setSubHistory] = useState<SubHistoryController | null>(null);
   const subHistoryRef = useRef<SubHistoryController | null>(null);
   const handleRegisterSubHistory = useCallback((ctrl: SubHistoryController | null) => {
@@ -576,11 +592,29 @@ export function App() {
             <h1>PlanoCorte 3D</h1>
             <span className="brand-sub">
               {project.room.name}
-              {roomAreaM2 > 0 ? ` · ${roomAreaM2} m²` : ''} · v0.12.4
+              {roomAreaM2 > 0 ? ` · ${roomAreaM2} m²` : ''} · v0.12.5
             </span>
           </div>
         </div>
         <div className="hud-actions">
+          <div className="unit-toggle" role="group" aria-label="Unidad de medida">
+            <button
+              type="button"
+              className={`unit-toggle-btn ${measureUnit === 'm' ? 'active' : ''}`}
+              onClick={() => setMeasureUnit('m')}
+              title="Mostrar medidas en metros con coma (ej: 2,90 m)"
+            >
+              m
+            </button>
+            <button
+              type="button"
+              className={`unit-toggle-btn ${measureUnit === 'cm' ? 'active' : ''}`}
+              onClick={() => setMeasureUnit('cm')}
+              title="Mostrar medidas en centímetros (ej: 290 cm)"
+            >
+              cm
+            </button>
+          </div>
           <button
             type="button"
             className="hud-icon-btn"
@@ -727,6 +761,8 @@ export function App() {
                 room={project.room}
                 onChangeRoom={(room, opts) => commitProject((prev) => ({ ...prev, room }), opts)}
                 onRegisterHistory={handleRegisterSubHistory}
+                measureUnit={measureUnit}
+                onChangeMeasureUnit={setMeasureUnit}
                 onAppendModels={(extra) =>
                   commitProject(
                     (prev) => ({ ...prev, models: [...prev.models, ...extra] }),
@@ -825,6 +861,8 @@ export function App() {
                           snapStepMm={snapStepMm}
                           scanFootprint2D={scanFootprint2D}
                           scanTransform={scanTransform}
+                          measureUnit={measureUnit}
+                          onChangeMeasureUnit={setMeasureUnit}
                           canUndo={past.length > 0}
                           canRedo={future.length > 0}
                           onUndo={handleUndo}

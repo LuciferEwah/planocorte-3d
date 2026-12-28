@@ -1806,3 +1806,25 @@ describe('v0.12.4 inner-notch wall resize preserves outer room walls', () => {
     expect(wallLen(2)).toBe(1060); // Tramo inferior complementario (480 + 1060 = 1540)
   });
 });
+
+describe('v0.12.5 measure unit formatting and comma parsing (m / cm)', () => {
+  it('formats and parses meters with comma and centimeters accurately', async () => {
+    const { formatMeasureInput, formatWallLength, parseMeasureInputToMm } = await import('../roomBounds');
+
+    expect(formatWallLength(2900, 'm')).toBe('2,90 m');
+    expect(formatWallLength(490, 'm')).toBe('0,49 m');
+    expect(formatWallLength(2900, 'cm')).toBe('290 cm');
+    expect(formatWallLength(495, 'cm')).toBe('49,5 cm');
+
+    expect(formatMeasureInput(2900, 'm')).toBe('2,90');
+    expect(formatMeasureInput(2900, 'cm')).toBe('290');
+
+    expect(parseMeasureInputToMm('2,90', 'm')).toBe(2900);
+    expect(parseMeasureInputToMm('0,49', 'm')).toBe(490);
+    expect(parseMeasureInputToMm('2.9', 'm')).toBe(2900);
+    expect(parseMeasureInputToMm('49', 'cm')).toBe(490);
+    expect(parseMeasureInputToMm('49,5', 'cm')).toBe(495);
+    expect(parseMeasureInputToMm('154 cm', 'm')).toBe(1540);
+    expect(parseMeasureInputToMm('abc', 'm')).toBeNull();
+  });
+});

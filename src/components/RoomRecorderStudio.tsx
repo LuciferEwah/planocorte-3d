@@ -62,6 +62,7 @@ import { computeFloorAreaM2 } from '../core/webxr';
 import type { CustomModel, Point2D, WallOpening } from '../core/types';
 
 import type { SubHistoryController } from './FreehandRoomSketcher';
+import type { MeasureUnit } from '../core/roomBounds';
 
 interface RoomRecorderStudioProps {
   currentRoomName: string;
@@ -69,6 +70,8 @@ interface RoomRecorderStudioProps {
   xrSupported: boolean;
   onStartWebXR: () => void;
   onRegisterHistory?: (ctrl: SubHistoryController | null) => void;
+  measureUnit?: MeasureUnit;
+  onChangeMeasureUnit?: (unit: MeasureUnit) => void;
   onApplyCapturedRoom: (payload: {
     name: string;
     vertices: Point2D[];
@@ -108,6 +111,8 @@ export function RoomRecorderStudio({
   currentRoomName,
   currentCeilingHeightMm,
   onRegisterHistory,
+  measureUnit,
+  onChangeMeasureUnit,
   onApplyCapturedRoom,
 }: RoomRecorderStudioProps) {
   const [mode, setMode] = useState<StudioMode>('idle');
@@ -1010,7 +1015,7 @@ export function RoomRecorderStudio({
           {!nativeAR?.available && (
             <p className="scanner-status-note">
               ¿Android? Para <strong>Espacio de Puntos 3D con Auto-VR + IA offline</strong>, instala el APK en{' '}
-              <strong>Releases v0.12.4</strong>.
+              <strong>Releases v0.12.5</strong>.
             </p>
           )}
           {statusMsg && <p className="scanner-status-note">{statusMsg}</p>}
@@ -1022,6 +1027,8 @@ export function RoomRecorderStudio({
           <FreehandRoomSketcher
             initialCeilingHeightMm={ceilingHeightMm}
             onRegisterHistory={onRegisterHistory}
+            measureUnit={measureUnit}
+            onChangeMeasureUnit={onChangeMeasureUnit}
             onCancel={() => setMode('idle')}
             onApply={(payload) => {
               setMode('idle');

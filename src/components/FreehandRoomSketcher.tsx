@@ -33,7 +33,14 @@ import {
   type SketchHistoryState,
   type SketchSnapshot,
 } from '../core/freehandSketch';
-import { resizeRoomWallLength, scaleRoomVerticesProportional } from '../core/roomBounds';
+import {
+  formatMeasureInput,
+  formatWallLength,
+  parseMeasureInputToMm,
+  resizeRoomWallLength,
+  scaleRoomVerticesProportional,
+  type MeasureUnit,
+} from '../core/roomBounds';
 import type { CustomModel, Point2D, WallOpening } from '../core/types';
 import { computeFloorAreaM2 } from '../core/webxr';
 
@@ -48,6 +55,8 @@ interface FreehandRoomSketcherProps {
   initialCeilingHeightMm: number;
   onCancel: () => void;
   onRegisterHistory?: (ctrl: SubHistoryController | null) => void;
+  measureUnit?: MeasureUnit;
+  onChangeMeasureUnit?: (unit: MeasureUnit) => void;
   onApply: (payload: {
     name: string;
     vertices: Point2D[];
@@ -63,10 +72,16 @@ export function FreehandRoomSketcher({
   initialCeilingHeightMm,
   onCancel,
   onRegisterHistory,
+  measureUnit: propUnit,
+  onChangeMeasureUnit,
   onApply,
 }: FreehandRoomSketcherProps) {
+  const [localUnit, setLocalUnit] = useState<MeasureUnit>('m');
+  const unit: MeasureUnit = propUnit ?? localUnit;
   const [spaceName, setSpaceName] = useState('Plano dibujado');
-  const [ceilingM, setCeilingM] = useState(((initialCeilingHeightMm || 2400) / 1000).toFixed(2));
+  const [ceilingM, setCeilingM] = useState(
+    ((initialCeilingHeightMm || 2400) / 1000).toFixed(2).replace('.', ',')
+  );
   const [tool, setTool] = useState<SketchTool>('pan');
   const [cam, setCam] = useState<SketchCamera>({ x: 0, y: 0, size: SKETCH_DEFAULT_VIEW_MM });
   const [autoStraighten, setAutoStraighten] = useState(true);
@@ -456,18 +471,34 @@ export function FreehandRoomSketcher({
     }
     const a = finalVertices[idx];
     const b = finalVertices[(idx + 1) % finalVertices.length];
-    const lenM = Math.hypot(b.x - a.x, b.y - a.y) / 1000;
+    const lenMm = Math.hypot(b.x - a.x, b.y - a.y);
     setEditingWallIdx(idx);
-    setEditingWallMeters(lenM.toFixed(2));
+    setEditingWallMeters(formatMeasureInput(lenMm, unit));
+  };
+
+  const handleSelectUnit = (next: MeasureUnit) => {
+    if (next === unit) return;
+    if (editingWallIdx !== null && finalVertices[editingWallIdx]) {
+      const parsedMm = parseMeasureInputToMm(editingWallMeters, unit);
+      if (parsedMm !== null) {
+        setEditingWallMeters(formatMeasureInput(parsedMm, next));
+      } else {
+        const a = finalVertices[editingWallIdx];
+        const b = finalVertices[(editingWallIdx + 1) % finalVertices.length];
+        setEditingWallMeters(formatMeasureInput(Math.hypot(b.x - a.x, b.y - a.y), next));
+      }
+    }
+    if (onChangeMeasureUnit) onChangeMeasureUnit(next);
+    else setLocalUnit(next);
   };
 
   const handleConfirmWallLength = (proportional: boolean) => {
     if (editingWallIdx === null || finalVertices.length < 3) return;
-    const meters = Number(editingWallMeters.replace(',', '.'));
-    if (!Number.isFinite(meters) || meters < 0.2 || meters > 40) return;
+    const targetMm = parseMeasureInputToMm(editingWallMeters, unit);
+    if (targetMm === null) return;
     const nextVerts = proportional
-      ? scaleRoomVerticesProportional(finalVertices, editingWallIdx, meters * 1000, 10)
-      : resizeRoomWallLength(finalVertices, editingWallIdx, meters * 1000, 10);
+      ? scaleRoomVerticesProportional(finalVertices, editingWallIdx, targetMm, 10)
+      : resizeRoomWallLength(finalVertices, editingWallIdx, targetMm, 10);
     const ox = extracted.originOffsetX;
     const oy = extracted.originOffsetY;
     const shifted = nextVerts.map((v) => ({ x: v.x + ox, y: v.y + oy }));
@@ -759,7 +790,8 @@ export function FreehandRoomSketcher({
               const vb = finalVertices[(idx + 1) % finalVertices.length] ?? b;
               const mx = (a.x + b.x) * 0.5 + extracted.originOffsetX;
               const my = (a.y + b.y) * 0.5 + extracted.originOffsetY;
-              const lenM = Math.hypot(vb.x - va.x, vb.y - va.y) / 1000;
+              const lenMm = Math.hypot(vb.x - va.x, vb.y - va.y);
+              const labelTxt = formatWallLength(lenMm, unit);
               return (
                 <g
                   key={`lbl-${idx}`}
@@ -769,9 +801,9 @@ export function FreehandRoomSketcher({
                 >
                   <rect
                     data-wall-label="1"
-                    x={mx - 470 * scaleK}
+                    x={mx - 520 * scaleK}
                     y={my - 170 * scaleK}
-                    width={940 * scaleK}
+                    width={1040 * scaleK}
                     height={340 * scaleK}
                     rx={170 * scaleK}
                     fill={
@@ -789,12 +821,12 @@ export function FreehandRoomSketcher({
                     x={mx}
                     y={my}
                     fill="#f8fafc"
-                    fontSize={205 * scaleK}
+                    fontSize={200 * scaleK}
                     fontWeight="700"
                     textAnchor="middle"
                     dominantBaseline="central"
                   >
-                    {stampedDoors.includes(idx) ? `🚪 ${lenM.toFixed(2)}m` : `${lenM.toFixed(2)} m`}
+                    {stampedDoors.includes(idx) ? `🚪 ${labelTxt}` : labelTxt}
                   </text>
                 </g>
               );
@@ -806,7 +838,7 @@ export function FreehandRoomSketcher({
             if (renderPts.length < 2) return null;
             const p0 = renderPts[0];
             const p1 = renderPts[renderPts.length - 1];
-            const lenM = Math.hypot(p1.x - p0.x, p1.y - p0.y) / 1000;
+            const lenMm = Math.hypot(p1.x - p0.x, p1.y - p0.y);
             const deg = Math.round(((Math.atan2(p1.y - p0.y, p1.x - p0.x) * 180) / Math.PI + 360) % 180);
             const isOrtho = deg <= 14 || deg >= 166 || Math.abs(deg - 90) <= 14;
             return (
@@ -821,9 +853,9 @@ export function FreehandRoomSketcher({
                   strokeDasharray={`${140 * scaleK} ${90 * scaleK}`}
                 />
                 <rect
-                  x={(p0.x + p1.x) * 0.5 - 620 * scaleK}
+                  x={(p0.x + p1.x) * 0.5 - 660 * scaleK}
                   y={(p0.y + p1.y) * 0.5 - 420 * scaleK}
-                  width={1240 * scaleK}
+                  width={1320 * scaleK}
                   height={320 * scaleK}
                   rx={160 * scaleK}
                   fill="rgba(15,23,42,0.95)"
@@ -839,7 +871,7 @@ export function FreehandRoomSketcher({
                   textAnchor="middle"
                   dominantBaseline="central"
                 >
-                  {`${lenM.toFixed(2)} m · ${deg}°${isOrtho && autoStraighten ? ' ✓' : ''}`}
+                  {`${formatWallLength(lenMm, unit)} · ${deg}°${isOrtho && autoStraighten ? ' ✓' : ''}`}
                 </text>
               </g>
             );
@@ -863,19 +895,35 @@ export function FreehandRoomSketcher({
 
       {editingWallIdx !== null && (
         <div className="sketcher-inline-edit">
-          <span>Muro {editingWallIdx + 1} (m):</span>
+          <span>Muro {editingWallIdx + 1}:</span>
           <input
-            type="number"
-            min={0.2}
-            max={40}
-            step={0.05}
+            type="text"
+            inputMode="decimal"
+            placeholder={unit === 'cm' ? 'Ej: 290' : 'Ej: 2,90'}
             value={editingWallMeters}
             onChange={(e) => setEditingWallMeters(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') handleConfirmWallLength(false);
               if (e.key === 'Escape') setEditingWallIdx(null);
             }}
+            aria-label={`Largo muro en ${unit === 'cm' ? 'centímetros' : 'metros'}`}
           />
+          <div className="unit-toggle" role="group" aria-label="Unidad">
+            <button
+              type="button"
+              className={`unit-toggle-btn ${unit === 'm' ? 'active' : ''}`}
+              onClick={() => handleSelectUnit('m')}
+            >
+              m
+            </button>
+            <button
+              type="button"
+              className={`unit-toggle-btn ${unit === 'cm' ? 'active' : ''}`}
+              onClick={() => handleSelectUnit('cm')}
+            >
+              cm
+            </button>
+          </div>
           <button
             type="button"
             className="btn-primary compact"
@@ -924,10 +972,9 @@ export function FreehandRoomSketcher({
         <label className="field">
           <span>Altura cielo (m)</span>
           <input
-            type="number"
-            min={1.8}
-            max={5.0}
-            step={0.05}
+            type="text"
+            inputMode="decimal"
+            placeholder="Ej: 2,40"
             value={ceilingM}
             onChange={(e) => setCeilingM(e.target.value)}
           />

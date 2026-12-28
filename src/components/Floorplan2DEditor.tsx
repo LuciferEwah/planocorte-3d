@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { Plus, Redo2, Ruler, Sparkles, Trash2, Undo2, X } from 'lucide-react';
 import {
+  formatMeasureInput,
+  formatWallLength,
   getRoomBounds,
+  parseMeasureInputToMm,
   removeCollinearRoomVertices,
   resizeRoomWallLength,
   scaleRoomVerticesProportional,
+  type MeasureUnit,
 } from '../core/roomBounds';
 import { computeFloorAreaM2, computeWallLengthsMm, snapToGridMm } from '../core/webxr';
 import type { CustomModel, Point2D, RoomConfig, ScanTransform } from '../core/types';
@@ -20,6 +24,8 @@ interface Floorplan2DEditorProps {
   snapStepMm?: number;
   scanFootprint2D?: Point2D[];
   scanTransform?: ScanTransform;
+  measureUnit?: MeasureUnit;
+  onChangeMeasureUnit?: (unit: MeasureUnit) => void;
   canUndo?: boolean;
   canRedo?: boolean;
   onUndo?: () => void;
@@ -84,6 +90,8 @@ export function Floorplan2DEditor({
   snapStepMm = 50,
   scanFootprint2D = [],
   scanTransform,
+  measureUnit: propUnit,
+  onChangeMeasureUnit,
   canUndo = false,
   canRedo = false,
   onUndo,
@@ -94,6 +102,8 @@ export function Floorplan2DEditor({
   onRotateModel90,
 }: Floorplan2DEditorProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const [localUnit, setLocalUnit] = useState<MeasureUnit>('m');
+  const unit: MeasureUnit = propUnit ?? localUnit;
   const [roomTool, setRoomTool] = useState<RoomEditTool>('measure');
   const [editingWallIdx, setEditingWallIdx] = useState<number | null>(null);
   const [editingWallMeters, setEditingWallMeters] = useState('');
@@ -183,16 +193,28 @@ export function Floorplan2DEditor({
 
   const handleOpenWallEdit = (wallIndex: number) => {
     if (mode !== 'room' || !onChangeRoom) return;
-    const lenM = (wallLengths[wallIndex] ?? 0) / 1000;
     setEditingWallIdx(wallIndex);
-    setEditingWallMeters(lenM.toFixed(2));
+    setEditingWallMeters(formatMeasureInput(wallLengths[wallIndex] ?? 0, unit));
+  };
+
+  const handleSelectUnit = (next: MeasureUnit) => {
+    if (next === unit) return;
+    if (editingWallIdx !== null) {
+      const parsedMm = parseMeasureInputToMm(editingWallMeters, unit);
+      if (parsedMm !== null) {
+        setEditingWallMeters(formatMeasureInput(parsedMm, next));
+      } else {
+        setEditingWallMeters(formatMeasureInput(wallLengths[editingWallIdx] ?? 0, next));
+      }
+    }
+    if (onChangeMeasureUnit) onChangeMeasureUnit(next);
+    else setLocalUnit(next);
   };
 
   const handleApplyWallMeasure = (proportional: boolean) => {
     if (editingWallIdx === null || !onChangeRoom) return;
-    const meters = Number(editingWallMeters.replace(',', '.'));
-    if (!Number.isFinite(meters) || meters < 0.2 || meters > 40) return;
-    const targetMm = meters * 1000;
+    const targetMm = parseMeasureInputToMm(editingWallMeters, unit);
+    if (targetMm === null) return;
     const nextVerts = proportional
       ? scaleRoomVerticesProportional(room.vertices, editingWallIdx, targetMm, snapStepMm)
       : resizeRoomWallLength(room.vertices, editingWallIdx, targetMm, snapStepMm);
@@ -529,8 +551,9 @@ export function Floorplan2DEditor({
           const mx = (a.x + b.x) / 2;
           const my = (a.y + b.y) / 2;
           const isEditingThis = editingWallIdx === i;
-          const pillW = Math.max(660, labelSize * 4.5);
+          const pillW = Math.max(760, labelSize * 5.0);
           const pillH = Math.max(240, labelSize * 1.55);
+          const wallLabel = formatWallLength(wallLengths[i], unit);
           return (
             <g key={`lbl-${i}`}>
               {mode === 'room' && onChangeRoom ? (
@@ -555,13 +578,13 @@ export function Floorplan2DEditor({
                     x={mx}
                     y={my}
                     fill="#f8fafc"
-                    fontSize={Math.round(labelSize * 0.9)}
+                    fontSize={Math.round(labelSize * 0.88)}
                     textAnchor="middle"
                     dominantBaseline="central"
                     fontWeight="700"
                     pointerEvents="none"
                   >
-                    {(wallLengths[i] / 1000).toFixed(2)}m
+                    {wallLabel}
                   </text>
                 </g>
               ) : (
@@ -575,7 +598,7 @@ export function Floorplan2DEditor({
                   fontWeight="600"
                   pointerEvents="none"
                 >
-                  {(wallLengths[i] / 1000).toFixed(2)}m
+                  {wallLabel}
                 </text>
               )}
               {mode === 'room' &&
@@ -661,19 +684,33 @@ export function Floorplan2DEditor({
             {((editingWallIdx + 1) % room.vertices.length) + 1}):
           </strong>
           <input
-            type="number"
-            min={0.2}
-            max={40}
-            step={0.05}
+            type="text"
+            inputMode="decimal"
+            placeholder={unit === 'cm' ? 'Ej: 290' : 'Ej: 2,90'}
             value={editingWallMeters}
             onChange={(e) => setEditingWallMeters(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') handleApplyWallMeasure(false);
               if (e.key === 'Escape') setEditingWallIdx(null);
             }}
-            aria-label="Largo en metros"
+            aria-label={`Largo en ${unit === 'cm' ? 'centímetros' : 'metros'}`}
           />
-          <span className="muted-text">m</span>
+          <div className="unit-toggle" role="group" aria-label="Unidad">
+            <button
+              type="button"
+              className={`unit-toggle-btn ${unit === 'm' ? 'active' : ''}`}
+              onClick={() => handleSelectUnit('m')}
+            >
+              m
+            </button>
+            <button
+              type="button"
+              className={`unit-toggle-btn ${unit === 'cm' ? 'active' : ''}`}
+              onClick={() => handleSelectUnit('cm')}
+            >
+              cm
+            </button>
+          </div>
           <button
             type="button"
             className="btn-primary compact"

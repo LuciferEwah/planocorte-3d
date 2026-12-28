@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { DoorOpen, Plus, Ruler, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import type { SubHistoryController } from './FreehandRoomSketcher';
 import { RoomRecorderStudio } from './RoomRecorderStudio';
-import { getRoomBounds } from '../core/roomBounds';
+import { getRoomBounds, type MeasureUnit } from '../core/roomBounds';
 import {
   DEFAULT_SCAN_TRANSFORM,
   ROOM_PRESETS,
@@ -28,6 +28,8 @@ interface CapturePanelProps {
   onAppendModels?: (models: CustomModel[]) => void;
   onOpenPlan?: () => void;
   onRegisterHistory?: (ctrl: SubHistoryController | null) => void;
+  measureUnit?: MeasureUnit;
+  onChangeMeasureUnit?: (unit: MeasureUnit) => void;
   externalScanName: string | null;
   externalScanMeta: { boundsMm: { widthMm: number; heightMm: number; depthMm: number }; triangleCount: number } | null;
   scanFootprint2D: Point2D[];
@@ -44,6 +46,8 @@ export function CapturePanel({
   onAppendModels,
   onOpenPlan,
   onRegisterHistory,
+  measureUnit,
+  onChangeMeasureUnit,
   externalScanName,
   externalScanMeta,
   scanFootprint2D,
@@ -278,6 +282,8 @@ export function CapturePanel({
           xrSupported={Boolean(xrStatus?.supported)}
           onStartWebXR={handleARClick}
           onRegisterHistory={onRegisterHistory}
+          measureUnit={measureUnit}
+          onChangeMeasureUnit={onChangeMeasureUnit}
           onApplyCapturedRoom={handleApplyCapturedRoom}
         />
 
