@@ -939,3 +939,146 @@ export function moveSketchCornerWithSnap(
 
   return { segments: updated, snappedPt, guideX, guideY };
 }
+
+/**
+ * Mueve un muro completo (ambos extremos y todas las esquinas conectadas a ellos),
+ * manteniendo paralela la orientación con bloqueo perpendicular suave e imán a 90°
+ * respecto a las demás esquinas del plano.
+ */
+export function moveSketchSegmentWithSnap(
+  segments: SketchSegment[],
+  segId: string,
+  origA: Point2D,
+  origB: Point2D,
+  deltaX: number,
+  deltaY: number,
+  snapRadiusMm = 120
+): {
+  segments: SketchSegment[];
+  delta: Point2D;
+  guideX: number | null;
+  guideY: number | null;
+} {
+  const segExists = segments.some((s) => s.id === segId);
+  if (!segExists) {
+    return {
+      segments: segments.map((s) => ({ id: s.id, a: { ...s.a }, b: { ...s.b } })),
+      delta: { x: 0, y: 0 },
+      guideX: null,
+      guideY: null,
+    };
+  }
+
+  const near = (p: Point2D, q: Point2D) => Math.hypot(p.x - q.x, p.y - q.y) <= 60;
+  const matchA_a: boolean[] = [];
+  const matchA_b: boolean[] = [];
+  const matchB_a: boolean[] = [];
+  const matchB_b: boolean[] = [];
+  const externalCorners: Point2D[] = [];
+
+  for (const s of segments) {
+    const aIsOrigA = near(s.a, origA);
+    const aIsOrigB = !aIsOrigA && near(s.a, origB);
+    const bIsOrigA = near(s.b, origA);
+    const bIsOrigB = !bIsOrigA && near(s.b, origB);
+    matchA_a.push(aIsOrigA);
+    matchA_b.push(bIsOrigA);
+    matchB_a.push(aIsOrigB);
+    matchB_b.push(bIsOrigB);
+    if (!aIsOrigA && !aIsOrigB) externalCorners.push(s.a);
+    if (!bIsOrigA && !bIsOrigB) externalCorners.push(s.b);
+  }
+
+  let dx = deltaX;
+  let dy = deltaY;
+  const segDx = Math.abs(origB.x - origA.x);
+  const segDy = Math.abs(origB.y - origA.y);
+  const isVertical = segDx <= Math.max(80, segDy * 0.25);
+  const isHorizontal = segDy <= Math.max(80, segDx * 0.25);
+
+  if (isVertical && Math.abs(dy) <= snapRadiusMm * 1.1) {
+    dy = 0;
+  } else if (isHorizontal && Math.abs(dx) <= snapRadiusMm * 1.1) {
+    dx = 0;
+  }
+
+  const movedA = { x: origA.x + dx, y: origA.y + dy };
+  const movedB = { x: origB.x + dx, y: origB.y + dy };
+  let guideX: number | null = null;
+  let guideY: number | null = null;
+  let bestDx = snapRadiusMm + 1;
+  let bestDy = snapRadiusMm + 1;
+
+  for (const ext of externalCorners) {
+    for (const ep of [movedA, movedB]) {
+      const diffX = Math.abs(ep.x - ext.x);
+      if (diffX <= snapRadiusMm && diffX < bestDx) {
+        bestDx = diffX;
+        dx += ext.x - ep.x;
+        guideX = ext.x;
+      }
+      const diffY = Math.abs(ep.y - ext.y);
+      if (diffY <= snapRadiusMm && diffY < bestDy) {
+        bestDy = diffY;
+        dy += ext.y - ep.y;
+        guideY = ext.y;
+      }
+    }
+  }
+
+  const finalDx = Math.round(dx);
+  const finalDy = Math.round(dy);
+
+  const updated = segments.map((s, i) => ({
+    id: s.id,
+    a:
+      matchA_a[i] || matchB_a[i]
+        ? { x: Math.round(s.a.x + finalDx), y: Math.round(s.a.y + finalDy) }
+        : { ...s.a },
+    b:
+      matchA_b[i] || matchB_b[i]
+        ? { x: Math.round(s.b.x + finalDx), y: Math.round(s.b.y + finalDy) }
+        : { ...s.b },
+  }));
+
+  return { segments: updated, delta: { x: finalDx, y: finalDy }, guideX, guideY };
+}
+
+/**
+ * Endereza exactamente a 90° (vertical u horizontal según su orientación predominante)
+ * el muro indicado, moviendo ambos extremos y conservando soldadas las paredes adyacentes.
+ */
+export function straightenSketchSegment(
+  segments: SketchSegment[],
+  segId: string
+): SketchSegment[] {
+  const target = segments.find((s) => s.id === segId);
+  if (!target) return segments.map((s) => ({ id: s.id, a: { ...s.a }, b: { ...s.b } }));
+
+  const origA = { ...target.a };
+  const origB = { ...target.b };
+  const near = (p: Point2D, q: Point2D) => Math.hypot(p.x - q.x, p.y - q.y) <= 60;
+  const isVertical = Math.abs(origB.y - origA.y) >= Math.abs(origB.x - origA.x);
+
+  const alignedCoord = isVertical
+    ? Math.round(((origA.x + origB.x) * 0.5) / 10) * 10
+    : Math.round(((origA.y + origB.y) * 0.5) / 10) * 10;
+
+  return segments.map((s) => {
+    const moveA = near(s.a, origA) || near(s.a, origB);
+    const moveB = near(s.b, origA) || near(s.b, origB);
+    return {
+      id: s.id,
+      a: moveA
+        ? isVertical
+          ? { x: alignedCoord, y: s.a.y }
+          : { x: s.a.x, y: alignedCoord }
+        : { ...s.a },
+      b: moveB
+        ? isVertical
+          ? { x: alignedCoord, y: s.b.y }
+          : { x: s.b.x, y: alignedCoord }
+        : { ...s.b },
+    };
+  });
+}

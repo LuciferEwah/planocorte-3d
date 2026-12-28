@@ -2007,3 +2007,61 @@ describe('v0.12.9 furniture clamping inside room perimeter', () => {
     expect(Number.isFinite(c4.posZMm)).toBe(true);
   });
 });
+
+describe('v0.12.10 whole-wall segment drag & 90° straighten', () => {
+  it('moves both endpoints together with welded corners, axis-lock & straightens diagonals', async () => {
+    const { moveSketchSegmentWithSnap, straightenSketchSegment } = await import('../freehandSketch');
+
+    const segs = [
+      { id: 'top', a: { x: 0, y: 0 }, b: { x: 2100, y: 0 } },
+      { id: 'right', a: { x: 2100, y: 0 }, b: { x: 2100, y: 2670 } },
+      { id: 'bot', a: { x: 2100, y: 2670 }, b: { x: 0, y: 2670 } },
+      { id: 'left', a: { x: 0, y: 2670 }, b: { x: 0, y: 0 } },
+    ];
+
+    // Mover pared derecha +300 mm en X con leve temblor vertical (+40 mm -> se fija en 0)
+    const moved = moveSketchSegmentWithSnap(
+      segs,
+      'right',
+      { x: 2100, y: 0 },
+      { x: 2100, y: 2670 },
+      300,
+      40,
+      120
+    );
+    expect(moved.delta).toEqual({ x: 300, y: 0 });
+    const rightAfter = moved.segments.find((s) => s.id === 'right')!;
+    const topAfter = moved.segments.find((s) => s.id === 'top')!;
+    const botAfter = moved.segments.find((s) => s.id === 'bot')!;
+    expect(rightAfter.a).toEqual({ x: 2400, y: 0 });
+    expect(rightAfter.b).toEqual({ x: 2400, y: 2670 });
+    expect(topAfter.b).toEqual({ x: 2400, y: 0 }); // soldada
+    expect(botAfter.a).toEqual({ x: 2400, y: 2670 }); // soldada
+
+    // Imán contra esquina externa (ej. columna alineada en x=2900)
+    const snapped = moveSketchSegmentWithSnap(
+      [...segs, { id: 'ref', a: { x: 2900, y: 500 }, b: { x: 2900, y: 1200 } }],
+      'right',
+      { x: 2100, y: 0 },
+      { x: 2100, y: 2670 },
+      740,
+      0,
+      120
+    );
+    expect(snapped.guideX).toBe(2900);
+    expect(snapped.segments.find((s) => s.id === 'right')!.a.x).toBe(2900);
+    expect(snapped.segments.find((s) => s.id === 'right')!.b.x).toBe(2900);
+
+    // Enderezar pared inclinada (~268,2 cm como en captura del usuario)
+    const slanted = [
+      { id: 'top', a: { x: 0, y: 0 }, b: { x: 2100, y: 0 } },
+      { id: 'right', a: { x: 2100, y: 0 }, b: { x: 1850, y: 2670 } },
+      { id: 'bot', a: { x: 1850, y: 2670 }, b: { x: 0, y: 2670 } },
+    ];
+    const straight = straightenSketchSegment(slanted, 'right');
+    const sRight = straight.find((s) => s.id === 'right')!;
+    expect(sRight.a.x).toBe(sRight.b.x);
+    expect(straight.find((s) => s.id === 'top')!.b.x).toBe(sRight.a.x);
+    expect(straight.find((s) => s.id === 'bot')!.a.x).toBe(sRight.b.x);
+  });
+});

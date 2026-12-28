@@ -26,6 +26,7 @@ import {
   extractClosedRoomFromSketch,
   fitSketchCameraToSegments,
   moveSketchCornerWithSnap,
+  moveSketchSegmentWithSnap,
   panSketchCamera,
   redoSketchHistory,
   remapWallIndices,
@@ -33,6 +34,7 @@ import {
   SKETCH_DEFAULT_VIEW_MM,
   sketchObstaclesToCustomModels,
   snapAndMergeSegments,
+  straightenSketchSegment,
   strokeToStraightSegments,
   undoSketchHistory,
   zoomSketchCameraAt,
@@ -212,6 +214,15 @@ export function FreehandRoomSketcher({
   camRef.current = cam;
   const activeStrokeRef = useRef<Point2D[]>([]);
   const dragCornerRef = useRef<{ origin: Point2D; latestSegments: SketchSegment[] } | null>(null);
+  const dragSegmentRef = useRef<{
+    segId: string;
+    origA: Point2D;
+    origB: Point2D;
+    startWorld: Point2D;
+    startClient: { x: number; y: number };
+    moved: boolean;
+    latestSegments: SketchSegment[];
+  } | null>(null);
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchStateRef = useRef<{ dist: number; midX: number; midY: number } | null>(null);
   const wasMultiTouchRef = useRef(false);
@@ -358,11 +369,36 @@ export function FreehandRoomSketcher({
     if (tool !== 'pan') return;
     e.stopPropagation();
     svgRef.current?.setPointerCapture(e.pointerId);
+    dragSegmentRef.current = null;
     dragCornerRef.current = { origin: { ...pt }, latestSegments: segments };
     setSelectedSegId(null);
     setSelectedObstacleId(null);
     setEditingWallIdx(null);
     setDragCornerState({ previewSegments: segments, guideX: null, guideY: null });
+  };
+
+  const handleSegmentPointerDown = (seg: SketchSegment, e: React.PointerEvent<SVGLineElement>) => {
+    if (tool === 'erase') {
+      e.stopPropagation();
+      handleDeleteSegment(seg.id);
+      return;
+    }
+    if (tool !== 'pan') return;
+    e.stopPropagation();
+    setSelectedSegId(seg.id);
+    setSelectedObstacleId(null);
+    setEditingWallIdx(null);
+    svgRef.current?.setPointerCapture(e.pointerId);
+    dragCornerRef.current = null;
+    dragSegmentRef.current = {
+      segId: seg.id,
+      origA: { ...seg.a },
+      origB: { ...seg.b },
+      startWorld: toWorldMm(e.clientX, e.clientY),
+      startClient: { x: e.clientX, y: e.clientY },
+      moved: false,
+      latestSegments: segments,
+    };
   };
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -380,6 +416,7 @@ export function FreehandRoomSketcher({
     if (activePointersRef.current.size >= 2) {
       wasMultiTouchRef.current = true;
       dragCornerRef.current = null;
+      dragSegmentRef.current = null;
       setDragCornerState(null);
       activeStrokeRef.current = [];
       setActiveStroke([]);
@@ -451,6 +488,32 @@ export function FreehandRoomSketcher({
 
     // No dibujar mientras quede 1 dedo apoyado después de pellizcar
     if (wasMultiTouchRef.current) return;
+
+    // Arrastrando muro completo (ambos puntos juntos) con imán a 90°
+    if (dragSegmentRef.current) {
+      const ds = dragSegmentRef.current;
+      const distPx = Math.hypot(e.clientX - ds.startClient.x, e.clientY - ds.startClient.y);
+      if (!ds.moved && distPx < 6) return;
+      ds.moved = true;
+      const curWorld = toWorldMm(e.clientX, e.clientY);
+      const snapMm = Math.max(90, camRef.current.size * 0.018);
+      const res = moveSketchSegmentWithSnap(
+        segments,
+        ds.segId,
+        ds.origA,
+        ds.origB,
+        curWorld.x - ds.startWorld.x,
+        curWorld.y - ds.startWorld.y,
+        snapMm
+      );
+      ds.latestSegments = res.segments;
+      setDragCornerState({
+        previewSegments: res.segments,
+        guideX: res.guideX,
+        guideY: res.guideY,
+      });
+      return;
+    }
 
     // Arrastrando esquina verde con imán a 90°
     if (dragCornerRef.current) {
@@ -524,6 +587,22 @@ export function FreehandRoomSketcher({
       obstacleRafRef.current = null;
     }
     pendingObstaclePtRef.current = null;
+
+    if (dragSegmentRef.current) {
+      const ds = dragSegmentRef.current;
+      dragSegmentRef.current = null;
+      setDragCornerState(null);
+      if (ds.moved) {
+        commitSketch((cur) => ({
+          ...cur,
+          segments: ds.latestSegments,
+          lockedWalls: [],
+          scaleOverride: null,
+        }));
+        setLockConflict(null);
+      }
+      return;
+    }
 
     if (dragCornerRef.current) {
       const finalSegs = dragCornerRef.current.latestSegments;
@@ -1132,7 +1211,7 @@ export function FreehandRoomSketcher({
                   strokeLinecap="round"
                   pointerEvents="none"
                 />
-                {/* Área táctil ancha para seleccionar o borrar la línea con facilidad */}
+                {/* Área táctil ancha para seleccionar, arrastrar ambos puntos o borrar la línea */}
                 {(tool === 'pan' || tool === 'erase') && (
                   <line
                     data-sketch-seg={s.id}
@@ -1143,17 +1222,8 @@ export function FreehandRoomSketcher({
                     stroke="transparent"
                     strokeWidth={260 * scaleK}
                     strokeLinecap="round"
-                    style={{ cursor: 'pointer' }}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (tool === 'erase') {
-                        handleDeleteSegment(s.id);
-                      } else {
-                        setSelectedSegId(s.id);
-                        setSelectedObstacleId(null);
-                        setEditingWallIdx(null);
-                      }
-                    }}
+                    style={{ cursor: tool === 'pan' ? (isSel ? 'grabbing' : 'grab') : 'pointer' }}
+                    onPointerDown={(e) => handleSegmentPointerDown(s, e)}
                   />
                 )}
                 <circle
@@ -1161,8 +1231,8 @@ export function FreehandRoomSketcher({
                   cy={s.a.y}
                   r={(tool === 'pan' ? 98 : 85) * scaleK}
                   fill="#22c55e"
-                  stroke="#0f172a"
-                  strokeWidth={24 * scaleK}
+                  stroke={isSel ? '#f59e0b' : '#0f172a'}
+                  strokeWidth={(isSel ? 34 : 24) * scaleK}
                   className={tool === 'pan' ? 'sketcher-corner-handle' : undefined}
                   onPointerDown={(e) => handleCornerPointerDown(s.a, e)}
                 />
@@ -1171,8 +1241,8 @@ export function FreehandRoomSketcher({
                   cy={s.b.y}
                   r={(tool === 'pan' ? 98 : 85) * scaleK}
                   fill="#22c55e"
-                  stroke="#0f172a"
-                  strokeWidth={24 * scaleK}
+                  stroke={isSel ? '#f59e0b' : '#0f172a'}
+                  strokeWidth={(isSel ? 34 : 24) * scaleK}
                   className={tool === 'pan' ? 'sketcher-corner-handle' : undefined}
                   onPointerDown={(e) => handleCornerPointerDown(s.b, e)}
                 />
@@ -1299,14 +1369,35 @@ export function FreehandRoomSketcher({
         const seg = selectedSegId ? segments.find((s) => s.id === selectedSegId) : null;
         const ob = selectedObstacleId ? obstacles.find((o) => o.id === selectedObstacleId) : null;
         if (!seg && !ob) return null;
+        const isSlanted =
+          seg != null &&
+          Math.abs(seg.b.x - seg.a.x) > 15 &&
+          Math.abs(seg.b.y - seg.a.y) > 15;
         return (
           <div className="sketcher-select-bar" role="status">
             <span>
               {seg
-                ? `Línea seleccionada (${formatWallLength(Math.hypot(seg.b.x - seg.a.x, seg.b.y - seg.a.y), unit)})`
+                ? `Línea (${formatWallLength(Math.hypot(seg.b.x - seg.a.x, seg.b.y - seg.a.y), unit)}) · Arrastra la línea para mover ambos puntos`
                 : `Seleccionado: ${ob?.label}`}
             </span>
             <div className="row-actions">
+              {seg && isSlanted && (
+                <button
+                  type="button"
+                  className="chip-btn active-chip"
+                  onClick={() => {
+                    commitSketch((cur) => ({
+                      ...cur,
+                      segments: straightenSketchSegment(cur.segments, seg.id),
+                      lockedWalls: [],
+                      scaleOverride: null,
+                    }));
+                    setLockConflict(null);
+                  }}
+                >
+                  <Sparkles size={12} /> Enderezar 90°
+                </button>
+              )}
               <button
                 type="button"
                 className="btn-danger-compact"
