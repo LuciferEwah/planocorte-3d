@@ -6,7 +6,6 @@ import {
   EyeOff,
   Film,
   Pencil,
-  Plus,
   RotateCcw,
   ScanLine,
   Settings2,
@@ -42,9 +41,7 @@ import {
 import {
   estimateCeilingHeightMm,
   estimateFloorDistanceMm,
-  projectCornerPointMm,
   requestOrientationPermissionIfNeeded,
-  type CapturedCorner,
   type RecordedSpaceCapture,
 } from '../core/roomRecorder';
 import {
@@ -246,7 +243,7 @@ export function RoomRecorderStudio({
       vertices: entry.vertices,
       ceilingHeightMm: entry.ceilingHeightMm,
       openings: built.openings,
-      meshObjText: built.meshObjText,
+      meshObjText: undefined,
     });
     const srcLabel =
       built.source === 'corners'
@@ -256,7 +253,7 @@ export function RoomRecorderStudio({
           : 'planos verticales';
     const opLabel = built.openings.length > 0 ? ` · ${built.openings.length} abertura(s)` : '';
     setStatusMsg(
-      `Plano ARCore creado (${entry.areaM2} m² · ${srcLabel}${opLabel}${built.meshObjText ? ' + malla 3D .OBJ' : ''}).`
+      `Plano ARCore creado (${entry.areaM2} m² · ${srcLabel}${opLabel}).`
     );
   };
 
@@ -780,26 +777,6 @@ export function RoomRecorderStudio({
     }
   };
 
-  const handlePinManualCorner = () => {
-    if (!mapperRef.current) return;
-    const distMm = estimateFloorDistanceMm(
-      cameraHeightCmRef.current * 10,
-      Math.max(6, Math.min(82, poseRef.current.pitchDownDeg))
-    );
-    const heading = Math.round(poseRef.current.yawDeg);
-    const idx = mapperRef.current.getManualCorners().length + 1;
-    const corner: CapturedCorner = {
-      id: `pin-${Date.now()}-${idx}`,
-      label: `P${idx}`,
-      pointMm: projectCornerPointMm(distMm, heading),
-      distanceMm: distMm,
-      headingDeg: heading,
-      tiltDownDeg: Math.round(poseRef.current.pitchDownDeg),
-    };
-    mapperRef.current.addManualCorner(corner);
-    setManualCount(idx);
-  };
-
   const handleMeasureCeiling = () => {
     const tiltUpDeg = gyroActiveRef.current ? Math.max(8, poseRef.current.betaDeg - 90) : 32;
     const distMm = estimateFloorDistanceMm(
@@ -1109,7 +1086,7 @@ export function RoomRecorderStudio({
           {!nativeAR?.available && (
             <p className="scanner-status-note">
               ¿Android? Para <strong>Espacio de Puntos 3D con Auto-VR + IA offline</strong>, instala el APK en{' '}
-              <strong>Releases v0.13.2</strong>.
+              <strong>Releases v0.13.3</strong>.
             </p>
           )}
           {statusMsg && <p className="scanner-status-note">{statusMsg}</p>}
@@ -1306,16 +1283,6 @@ export function RoomRecorderStudio({
                 aria-label="Reiniciar mapa"
               >
                 <RotateCcw size={18} />
-              </button>
-
-              <button
-                type="button"
-                className="measure-round-btn"
-                onClick={handlePinManualCorner}
-                title="Fijar esquina manual opcional"
-                aria-label="Fijar esquina manual"
-              >
-                <Plus size={20} />
               </button>
 
               {manualCount > 0 && (

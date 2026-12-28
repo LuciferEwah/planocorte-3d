@@ -36,6 +36,12 @@ public class AROverlayView extends View {
     public static class OverlayState {
         public final List<float[]> verticalPlanePolys = new ArrayList<>();
         public final List<WallLabel> vrWallLabels = new ArrayList<>();
+        public final List<float[]> minimapWalls = new ArrayList<>();
+        public float camX = 0f;
+        public float camZ = 0f;
+        public float camDirX = 0f;
+        public float camDirZ = -1f;
+        public boolean hasCamPose = false;
         public final List<float[]> anchorScreenPts = new ArrayList<>();
         public final List<Float> segmentMeters = new ArrayList<>();
         public float[] aimScreenPt = null;
@@ -144,14 +150,14 @@ public class AROverlayView extends View {
             canvas.drawPath(tmpPath, planeStrokePaint);
         }
 
-        // 1b) Etiquetas flotantes sobre muros 3D VR + puertas/ventanas detectadas
+        // 1b) Etiquetas flotantes sobre muros verdes bloqueados + puertas/ventanas detectadas
         for (WallLabel wl : s.vrWallLabels) {
-            if (wl.kind == 1) {
-                drawPill(canvas, wl.x, wl.y, wl.text, 1, d);
+            if (wl.kind == 0) {
+                drawPill(canvas, wl.x, wl.y, wl.text, 1, d); // Verde = muro bloqueado
             } else if (wl.kind == 2) {
-                drawPill(canvas, wl.x, wl.y, wl.text, 2, d);
+                drawPill(canvas, wl.x, wl.y, wl.text, 2, d); // Ámbar = ventana
             } else {
-                drawPill(canvas, wl.x, wl.y, wl.text, 0, d);
+                drawPill(canvas, wl.x, wl.y, wl.text, 0, d); // Oscuro = puerta
             }
         }
 
@@ -215,6 +221,77 @@ public class AROverlayView extends View {
             readout = "Apunta a una pared o esquina";
         }
         drawPill(canvas, cx, cy + r + 20f * d, readout, s.snapToP1, d);
+
+        // 6) Minimapa 2D en tiempo real mostrando los muros verdes ya bloqueados + tu posición
+        if (s.hasCamPose) {
+            drawRealtimeMinimap(canvas, s, d);
+        }
+    }
+
+    private void drawRealtimeMinimap(Canvas canvas, OverlayState s, float d) {
+        float boxSize = 114f * d;
+        float right = getWidth() - 14f * d;
+        float left = right - boxSize;
+        float top = 86f * d;
+        float bottom = top + boxSize;
+        if (left < 10f * d || bottom > getHeight() - 110f * d) return;
+
+        tmpRect.set(left, top, right, bottom);
+        canvas.drawRoundRect(tmpRect, 14f * d, 14f * d, pillBgPaint);
+        planeStrokePaint.setColor(Color.argb(120, 74, 222, 128));
+        planeStrokePaint.setStrokeWidth(1.2f * d);
+        canvas.drawRoundRect(tmpRect, 14f * d, 14f * d, planeStrokePaint);
+
+        float minX = s.camX - 1.5f;
+        float maxX = s.camX + 1.5f;
+        float minZ = s.camZ - 1.5f;
+        float maxZ = s.camZ + 1.5f;
+        for (float[] w : s.minimapWalls) {
+            if (w == null || w.length < 4) continue;
+            minX = Math.min(minX, Math.min(w[0], w[2]));
+            maxX = Math.max(maxX, Math.max(w[0], w[2]));
+            minZ = Math.min(minZ, Math.min(w[1], w[3]));
+            maxZ = Math.max(maxZ, Math.max(w[1], w[3]));
+        }
+        float span = Math.max(Math.max(maxX - minX, maxZ - minZ), 2.5f);
+        float pad = 12f * d;
+        float inner = boxSize - pad * 2f - 12f * d;
+        float scale = inner / span;
+        float midX = (minX + maxX) * 0.5f;
+        float midZ = (minZ + maxZ) * 0.5f;
+        float cx = (left + right) * 0.5f;
+        float cy = top + pad + inner * 0.5f;
+
+        snapLinePaint.setStrokeWidth(3.0f * d);
+        snapLinePaint.setColor(Color.rgb(34, 197, 94));
+        for (float[] w : s.minimapWalls) {
+            if (w == null || w.length < 4) continue;
+            float x1 = cx + (w[0] - midX) * scale;
+            float y1 = cy + (w[1] - midZ) * scale;
+            float x2 = cx + (w[2] - midX) * scale;
+            float y2 = cy + (w[3] - midZ) * scale;
+            canvas.drawLine(x1, y1, x2, y2, snapLinePaint);
+        }
+
+        // Tu posición y dirección de mirada
+        float ux = cx + (s.camX - midX) * scale;
+        float uy = cy + (s.camZ - midZ) * scale;
+        float dirLen = (float) Math.hypot(s.camDirX, s.camDirZ);
+        if (dirLen > 0.05f) {
+            float dx = (s.camDirX / dirLen) * 12f * d;
+            float dy = (s.camDirZ / dirLen) * 12f * d;
+            planeStrokePaint.setColor(Color.rgb(56, 189, 248));
+            planeStrokePaint.setStrokeWidth(2.0f * d);
+            canvas.drawLine(ux, uy, ux + dx, uy + dy, planeStrokePaint);
+        }
+        anchorFillPaint.setColor(Color.WHITE);
+        canvas.drawCircle(ux, uy, 3.6f * d, anchorFillPaint);
+
+        labelPaint.setColor(Color.rgb(134, 239, 172));
+        labelPaint.setTextSize(9.5f * d);
+        canvas.drawText(s.minimapWalls.size() + " muros ✓", cx, bottom - 6f * d, labelPaint);
+        labelPaint.setColor(Color.WHITE);
+        labelPaint.setTextSize(11f * d);
     }
 
     private void drawPill(Canvas canvas, float cx, float cy, String text, boolean green, float d) {

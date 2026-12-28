@@ -161,9 +161,11 @@ public class ARCoreWallMeshRenderer {
                 int ec = edgeCounts[k];
                 if (fc > 0) {
                     if (k == 0) {
-                        GLES20.glUniform4f(colorLoc, 0.14f, 0.72f, 0.98f, 0.18f);
+                        // Muro bloqueado permanentemente: verde esmeralda translúcido
+                        GLES20.glUniform4f(colorLoc, 0.13f, 0.77f, 0.37f, 0.24f);
                     } else if (k == 1) {
-                        GLES20.glUniform4f(colorLoc, 0.13f, 0.80f, 0.45f, 0.28f);
+                        // Puerta detectada: cyan celeste para no confundir con muros bloqueados
+                        GLES20.glUniform4f(colorLoc, 0.14f, 0.72f, 0.98f, 0.28f);
                     } else {
                         GLES20.glUniform4f(colorLoc, 0.96f, 0.65f, 0.10f, 0.28f);
                     }
@@ -174,11 +176,11 @@ public class ARCoreWallMeshRenderer {
                     GLES20.glDisableVertexAttribArray(posLoc);
                 }
                 if (ec > 0) {
-                    GLES20.glLineWidth(Math.min(7f, (k == 0 ? 2.4f : 2.8f) * density));
+                    GLES20.glLineWidth(Math.min(7f, (k == 0 ? 2.8f : 2.6f) * density));
                     if (k == 0) {
-                        GLES20.glUniform4f(colorLoc, 0.35f, 0.88f, 1.0f, 0.94f);
+                        GLES20.glUniform4f(colorLoc, 0.20f, 0.94f, 0.48f, 0.96f);
                     } else if (k == 1) {
-                        GLES20.glUniform4f(colorLoc, 0.20f, 0.92f, 0.52f, 0.98f);
+                        GLES20.glUniform4f(colorLoc, 0.35f, 0.88f, 1.0f, 0.96f);
                     } else {
                         GLES20.glUniform4f(colorLoc, 0.98f, 0.75f, 0.18f, 0.98f);
                     }

@@ -153,9 +153,22 @@ pub struct DetectedOpening {
     pub sill_height_mm: i32,
 }
 
+#[derive(Clone, Debug)]
+struct LockedWall {
+    x1: f32,
+    z1: f32,
+    x2: f32,
+    z2: f32,
+    nx: f32,
+    nz: f32,
+    y_min: f32,
+    y_max: f32,
+}
+
 pub struct VoxelFusionEngine {
     voxels: FastMap<(i32, i32, i32), VoxelCell>,
     arcore_planes: Vec<ArVerticalPlane>,
+    locked_walls: Vec<LockedWall>,
     min_y: f32,
     max_y: f32,
     has_bounds: bool,
@@ -176,6 +189,7 @@ impl VoxelFusionEngine {
         Self {
             voxels: FastMap::with_capacity_and_hasher(8192, BuildHasherDefault::default()),
             arcore_planes: Vec::new(),
+            locked_walls: Vec::new(),
             min_y: f32::INFINITY,
             max_y: f32::NEG_INFINITY,
             has_bounds: false,
@@ -189,6 +203,7 @@ impl VoxelFusionEngine {
     pub fn reset(&mut self) {
         self.voxels.clear();
         self.arcore_planes.clear();
+        self.locked_walls.clear();
         self.min_y = f32::INFINITY;
         self.max_y = f32::NEG_INFINITY;
         self.has_bounds = false;
@@ -2311,10 +2326,112 @@ impl VoxelFusionEngine {
         openings
     }
 
+    /// Bloquea permanentemente cada muro detectado (`>= 0.70 m`) para que no se desplace ni
+    /// desaparezca al girar la cámara; si otro muro se detecta cerca de 90°, lo escuadra solo.
+    pub fn upsert_locked_walls(&mut self, candidates: &[(f32, f32, f32, f32, f32, f32)]) {
+        let cos_18 = 18.0f32.to_radians().cos();
+        for &(cx1, cz1, cx2, cz2, y_min, y_max) in candidates {
+            let dx = cx2 - cx1;
+            let dz = cz2 - cz1;
+            let len = (dx * dx + dz * dz).sqrt();
+            if !len.is_finite() || len < 0.70 {
+                continue;
+            }
+            let tx = dx / len;
+            let tz = dz / len;
+            let nx = -tz;
+            let nz = tx;
+            let mid_x = (cx1 + cx2) * 0.5;
+            let mid_z = (cz1 + cz2) * 0.5;
+
+            let mut matched_idx: Option<usize> = None;
+            for (idx, lw) in self.locked_walls.iter().enumerate() {
+                let dot_n = (nx * lw.nx + nz * lw.nz).abs();
+                if dot_n < 0.94 {
+                    continue;
+                }
+                let perp_dist = ((mid_x - lw.x1) * lw.nx + (mid_z - lw.z1) * lw.nz).abs();
+                if perp_dist < 0.35 {
+                    matched_idx = Some(idx);
+                    break;
+                }
+            }
+
+            if let Some(idx) = matched_idx {
+                let lw = &mut self.locked_walls[idx];
+                // Mantener inamovible el plano perpendicular del muro bloqueado; solo extender su largo
+                let lw_tx = lw.nz;
+                let lw_tz = -lw.nx;
+                let proj = |px: f32, pz: f32| (px - lw.x1) * lw_tx + (pz - lw.z1) * lw_tz;
+                let cur_t1 = proj(lw.x1, lw.z1);
+                let cur_t2 = proj(lw.x2, lw.z2);
+                let new_t1 = proj(cx1, cz1);
+                let new_t2 = proj(cx2, cz2);
+                let mut t_min = cur_t1.min(cur_t2).min(new_t1).min(new_t2);
+                let mut t_max = cur_t1.max(cur_t2).max(new_t1).max(new_t2);
+                if t_max - t_min > 15.0 {
+                    let center = (t_min + t_max) * 0.5;
+                    t_min = center - 7.5;
+                    t_max = center + 7.5;
+                }
+                let base_x = lw.x1;
+                let base_z = lw.z1;
+                lw.x1 = base_x + lw_tx * t_min;
+                lw.z1 = base_z + lw_tz * t_min;
+                lw.x2 = base_x + lw_tx * t_max;
+                lw.z2 = base_z + lw_tz * t_max;
+                lw.y_min = lw.y_min.min(y_min);
+                lw.y_max = lw.y_max.max(y_max);
+            } else if self.locked_walls.len() < 16 {
+                let (mut fx1, mut fz1, mut fx2, mut fz2, mut fnx, mut fnz) =
+                    (cx1, cz1, cx2, cz2, nx, nz);
+                if let Some(ref_wall) = self.locked_walls.first() {
+                    let rtx = ref_wall.nz;
+                    let rtz = -ref_wall.nx;
+                    let dot_par = (tx * rtx + tz * rtz).abs();
+                    let dot_perp = (tx * ref_wall.nx + tz * ref_wall.nz).abs();
+                    if dot_par >= cos_18 {
+                        let s = if tx * rtx + tz * rtz >= 0.0 { 1.0 } else { -1.0 };
+                        let stx = rtx * s;
+                        let stz = rtz * s;
+                        let half = len * 0.5;
+                        fx1 = mid_x - stx * half;
+                        fz1 = mid_z - stz * half;
+                        fx2 = mid_x + stx * half;
+                        fz2 = mid_z + stz * half;
+                        fnx = -stz;
+                        fnz = stx;
+                    } else if dot_perp >= cos_18 {
+                        let s = if tx * ref_wall.nx + tz * ref_wall.nz >= 0.0 { 1.0 } else { -1.0 };
+                        let stx = ref_wall.nx * s;
+                        let stz = ref_wall.nz * s;
+                        let half = len * 0.5;
+                        fx1 = mid_x - stx * half;
+                        fz1 = mid_z - stz * half;
+                        fx2 = mid_x + stx * half;
+                        fz2 = mid_z + stz * half;
+                        fnx = -stz;
+                        fnz = stx;
+                    }
+                }
+                self.locked_walls.push(LockedWall {
+                    x1: fx1,
+                    z1: fz1,
+                    x2: fx2,
+                    z2: fz2,
+                    nx: fnx,
+                    nz: fnz,
+                    y_min,
+                    y_max,
+                });
+            }
+        }
+    }
+
     /// Exporta muros 3D VR + puertas/ventanas detectadas en un array plano
     /// (7 floats por quad: `[x1, z1, x2, z2, y_bot, y_top, kind]`).
     pub fn export_live_vr_quads(
-        &self,
+        &mut self,
         floor_y_opt: Option<f32>,
         ceiling_y_opt: Option<f32>,
     ) -> Vec<f32> {
@@ -2330,18 +2447,24 @@ impl VoxelFusionEngine {
             .max(floor_y + 1.8);
 
         let walls = self.extract_live_wall_segments(Some(floor_y), Some(ceil_y));
+        let cands: Vec<(f32, f32, f32, f32, f32, f32)> = walls
+            .iter()
+            .map(|w| (w.x1, w.z1, w.x2, w.z2, w.y_bottom, w.y_top))
+            .collect();
+        self.upsert_locked_walls(&cands);
+
         let poly = self.extract_closed_perimeter_mm(Some(floor_y), Some(ceil_y));
         let openings = self.detect_wall_openings(&poly, floor_y, ceil_y);
 
-        let mut out = Vec::with_capacity((walls.len() + openings.len()) * 7);
-        for w in walls {
-            out.push(w.x1);
-            out.push(w.z1);
-            out.push(w.x2);
-            out.push(w.z2);
-            out.push(w.y_bottom);
-            out.push(w.y_top);
-            out.push(w.kind as f32);
+        let mut out = Vec::with_capacity((self.locked_walls.len() + openings.len()) * 7);
+        for lw in &self.locked_walls {
+            out.push(lw.x1);
+            out.push(lw.z1);
+            out.push(lw.x2);
+            out.push(lw.z2);
+            out.push(lw.y_min);
+            out.push(lw.y_max);
+            out.push(0.0);
         }
 
         for op in openings {
@@ -2835,7 +2958,7 @@ pub extern "system" fn Java_cl_planocorte_app_NativeVoxelEngine_nativeGetLiveWal
             None => return std::ptr::null_mut(),
         };
         let packed = {
-            let engine = match eng_arc.lock() {
+            let mut engine = match eng_arc.lock() {
                 Ok(g) => g,
                 Err(_) => return std::ptr::null_mut(),
             };
@@ -3600,5 +3723,27 @@ mod tests {
             &mat,
         );
         assert!(fused2 > 0, "segundo frame neuronal confirma vóxeles a ~2.5 m");
+    }
+
+    #[test]
+    fn locks_detected_walls_immutably_and_snaps_perpendicular() {
+        let mut eng = VoxelFusionEngine::new();
+        // Muro 1 horizontal (0,0) -> (2.0,0)
+        eng.upsert_locked_walls(&[(0.0, 0.0, 2.0, 0.0, 0.0, 2.4)]);
+        assert_eq!(eng.locked_walls.len(), 1);
+        let w0_z = eng.locked_walls[0].z1;
+
+        // Re-observar muro 1 con leve deriva (+0.15 m) y más largo: mantiene z fijo y extiende X
+        eng.upsert_locked_walls(&[(0.0, 0.15, 2.8, 0.15, 0.0, 2.4)]);
+        assert_eq!(eng.locked_walls.len(), 1);
+        assert!((eng.locked_walls[0].z1 - w0_z).abs() < 1e-4);
+        assert!((eng.locked_walls[0].x2 - 2.8).abs() < 0.05);
+
+        // Muro 2 casi perpendicular (inclinado 6°): se escuadra automáticamente a 90°
+        let tilt = 6.0f32.to_radians();
+        eng.upsert_locked_walls(&[(2.8, 0.0, 2.8 + tilt.sin() * 2.5, tilt.cos() * 2.5, 0.0, 2.4)]);
+        assert_eq!(eng.locked_walls.len(), 2);
+        let w1 = &eng.locked_walls[1];
+        assert!((w1.x1 - w1.x2).abs() < 1e-3, "muro perpendicular debe quedar bloqueado a 90°");
     }
 }

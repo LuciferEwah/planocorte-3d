@@ -90,7 +90,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
     private volatile int lastRawDepthPixStride = 0;
     private volatile int lastRawConfRowStride = 0;
     private volatile int lastRawConfPixStride = 0;
-    private volatile boolean showVoxelMesh = true;
+    private volatile boolean showVoxelMesh = false;
     private volatile int confirmedVoxels = 0;
     private volatile int liveWallCount = 0;
     private long lastDepthIngestMs = 0L;
@@ -240,29 +240,24 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
         dock.setPadding(Math.round(10 * d), pad, Math.round(10 * d), Math.round(28 * d));
 
         undoButton = new Button(this);
-        undoButton.setText("↩");
+        undoButton.setText("↺");
         undoButton.setTextColor(Color.WHITE);
-        undoButton.setTextSize(17f);
+        undoButton.setTextSize(18f);
         undoButton.setBackground(roundRect(Color.argb(195, 12, 12, 16), Color.argb(85, 255, 255, 255), 22 * d, d));
         undoButton.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-            pendingUndo.set(true);
-        });
-        undoButton.setOnLongClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
             pendingReset.set(true);
-            return true;
         });
-        LinearLayout.LayoutParams smallLp = new LinearLayout.LayoutParams(Math.round(44 * d), Math.round(44 * d));
+        LinearLayout.LayoutParams smallLp = new LinearLayout.LayoutParams(Math.round(46 * d), Math.round(46 * d));
         smallLp.rightMargin = Math.round(8 * d);
         dock.addView(undoButton, smallLp);
 
         meshToggleButton = new Button(this);
-        meshToggleButton.setText("Malla");
+        meshToggleButton.setText("Puntos");
         meshToggleButton.setAllCaps(false);
-        meshToggleButton.setTextColor(Color.rgb(125, 211, 252));
+        meshToggleButton.setTextColor(Color.WHITE);
         meshToggleButton.setTextSize(11.5f);
-        meshToggleButton.setBackground(roundRect(Color.argb(200, 14, 48, 72), Color.argb(160, 56, 189, 248), 22 * d, d));
+        meshToggleButton.setBackground(roundRect(Color.argb(195, 12, 12, 16), Color.argb(85, 255, 255, 255), 22 * d, d));
         meshToggleButton.setOnClickListener(v -> {
             showVoxelMesh = !showVoxelMesh;
             meshToggleButton.setTextColor(showVoxelMesh ? Color.rgb(125, 211, 252) : Color.WHITE);
@@ -285,23 +280,9 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             pendingCeiling.set(true);
         });
-        LinearLayout.LayoutParams ceilLp = new LinearLayout.LayoutParams(Math.round(54 * d), Math.round(44 * d));
+        LinearLayout.LayoutParams ceilLp = new LinearLayout.LayoutParams(Math.round(54 * d), Math.round(46 * d));
         ceilLp.rightMargin = Math.round(10 * d);
         dock.addView(ceilingBtn, ceilLp);
-
-        Button addBtn = new Button(this);
-        addBtn.setText("+");
-        addBtn.setTextColor(Color.rgb(9, 9, 11));
-        addBtn.setTextSize(28f);
-        addBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        addBtn.setBackground(roundRect(Color.WHITE, Color.argb(150, 255, 255, 255), 34 * d, d * 2));
-        addBtn.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-            pendingCapture.set(true);
-        });
-        LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(Math.round(66 * d), Math.round(66 * d));
-        addLp.rightMargin = Math.round(10 * d);
-        dock.addView(addBtn, addLp);
 
         finishButton = new Button(this);
         finishButton.setText("Escaneando...");
@@ -312,7 +293,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
         finishButton.setEnabled(false);
         finishButton.setBackground(roundRect(Color.argb(180, 30, 34, 42), Color.argb(80, 255, 255, 255), 22 * d, d));
         finishButton.setOnClickListener(v -> finishWithSuccess());
-        LinearLayout.LayoutParams finLp = new LinearLayout.LayoutParams(Math.round(108 * d), Math.round(46 * d));
+        LinearLayout.LayoutParams finLp = new LinearLayout.LayoutParams(Math.round(148 * d), Math.round(46 * d));
         dock.addView(finishButton, finLp);
 
         root.addView(dock, new FrameLayout.LayoutParams(
@@ -491,6 +472,9 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 hasLockedFloorAnchorY = false;
                 centerRawDepthMm = 0;
                 centerRawDepthMs = 0L;
+                centerNeuralDepthM = 0f;
+                centerNeuralDepthMs = 0L;
+                java.util.Arrays.fill(scannedYawSectors, false);
             }
 
             // 1) Fusión nativa Rust de Raw Depth 16-bit (~12 Hz) -> vóxeles 3D continuos en toda la sala
@@ -839,10 +823,11 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 } else if (kind == 2) {
                     overlay.vrWallLabels.add(new AROverlayView.WallLabel(proj[0], proj[1], "Ventana", 2));
                 } else {
+                    overlay.minimapWalls.add(new float[]{x1, z1, x2, z2});
                     float lenM = (float) Math.hypot(x2 - x1, z2 - z1);
                     if (lenM >= 0.5f) {
                         overlay.vrWallLabels.add(new AROverlayView.WallLabel(
-                            proj[0], proj[1], String.format(Locale.US, "%.2f m", lenM), 0));
+                            proj[0], proj[1], String.format(Locale.US, "✓ %.2f m", lenM), 0));
                     }
                 }
             }
@@ -867,6 +852,11 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 rayDy /= rayLen;
                 rayDz /= rayLen;
             }
+            overlay.camX = rayOx;
+            overlay.camZ = rayOz;
+            overlay.camDirX = rayDx;
+            overlay.camDirZ = rayDz;
+            overlay.hasCamPose = true;
 
             Pose hitPose = null;
             Plane hitPlane = null;
@@ -1145,9 +1135,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
             int coveragePct = Math.round((coveredCount / 12f) * 100f);
 
             String hint;
-            if (overlay.snapToP1) {
-                hint = "¡Cerca de P1! Toca + para cerrar el plano exacto";
-            } else if (coveragePct >= 83 && liveWallCount >= 3) {
+            if (coveragePct >= 83 && liveWallCount >= 3) {
                 hint = "¡Sala mapeada (" + coveragePct + "%)! Toca Crear plano ✓";
             } else if (liveWallCount >= 3) {
                 hint = "Gira despacio 360° (sin tocar nada) · " + coveragePct + "% · " + liveWallCount + " muros VR";
@@ -1207,7 +1195,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
             metricsText.setText(String.format(Locale.US,
                 "%d muros VR · %d vóx · %.2fm", vrWalls, vox, ceilMm / 1000f));
             hintText.setText(hint);
-            undoButton.setEnabled(anchorCount > 0);
+            undoButton.setEnabled(true);
             finishButton.setEnabled(ready);
             finishButton.setText(ready ? "Crear plano" : "Escaneando...");
             float d = getResources().getDisplayMetrics().density;
