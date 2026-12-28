@@ -3,7 +3,7 @@ import { generateModelPieces } from './modelGenerator';
 import { analyzeModelPhysics } from './physicsEngine';
 import { getRoomBounds } from './roomBounds';
 import { buildBoxesBatchWasm, type BoxBatchDescriptor } from './wasmBridge';
-import type { CustomModel, GrainDirection, RoomConfig, Vec3, WallOpening } from './types';
+import type { CustomModel, GrainDirection, Point2D, RoomConfig, Vec3, WallOpening } from './types';
 
 export { getRoomBounds };
 
@@ -174,6 +174,29 @@ function addWallBox(
   parent.add(mesh);
 }
 
+function computePolygonSignedArea(vertices: Point2D[]): number {
+  let signedArea = 0;
+  for (let i = 0; i < vertices.length; i++) {
+    const a = vertices[i];
+    const b = vertices[(i + 1) % vertices.length];
+    signedArea += a.x * b.y - b.x * a.y;
+  }
+  return signedArea;
+}
+
+function isCornerConvex(vertices: Point2D[], idx: number, normalSign: number): boolean {
+  const n = vertices.length;
+  if (n < 3) return false;
+  const prev = vertices[(idx - 1 + n) % n];
+  const curr = vertices[idx];
+  const next = vertices[(idx + 1) % n];
+  const v1x = curr.x - prev.x;
+  const v1y = curr.y - prev.y;
+  const v2x = next.x - curr.x;
+  const v2y = next.y - curr.y;
+  return normalSign * (v1x * v2y - v1y * v2x) > 1e-3;
+}
+
 /**
  * Construye el grupo 3D completo en escala 1:1 metros (ideal para Blender/FreeCAD).
  */
@@ -243,6 +266,7 @@ export function buildProjectGroup(
       });
       const edgeLineMat = new THREE.LineBasicMaterial({ color: 0x94a3b8 });
       const openings = room.openings ?? [];
+      const normalSign = computePolygonSignedArea(room.vertices) >= 0 ? 1 : -1;
 
       for (let i = 0; i < room.vertices.length; i++) {
         const a = room.vertices[i];
@@ -253,13 +277,17 @@ export function buildProjectGroup(
         const lenMm = lenM / MM_TO_M;
         if (lenM < 0.05) continue;
 
+        const outX = (dz / lenM) * normalSign;
+        const outZ = (-dx / lenM) * normalSign;
+        const midX = ((a.x + b.x) / 2) * MM_TO_M;
+        const midZ = ((a.y + b.y) / 2) * MM_TO_M;
+        const wallPosX = midX + outX * (wallT * 0.5);
+        const wallPosZ = midZ + outZ * (wallT * 0.5);
+        const leftExt = isCornerConvex(room.vertices, i, normalSign) ? wallT : 0;
+
         const wallGroup = new THREE.Group();
         wallGroup.name = `Muro_${i + 1}`;
-        wallGroup.position.set(
-          ((a.x + b.x) / 2) * MM_TO_M,
-          0,
-          ((a.y + b.y) / 2) * MM_TO_M
-        );
+        wallGroup.position.set(wallPosX, 0, wallPosZ);
         wallGroup.rotation.y = -Math.atan2(dz, dx);
 
         const wallOpenings = clampOpeningsForWall(
@@ -269,8 +297,31 @@ export function buildProjectGroup(
         );
 
         if (wallOpenings.length === 0) {
-          addWallBox(wallGroup, `Muro_${i + 1}_Solido`, lenM, wallH, wallT, 0, wallH / 2, wallMat, edgeLineMat);
+          addWallBox(
+            wallGroup,
+            `Muro_${i + 1}_Solido`,
+            lenM + leftExt,
+            wallH,
+            wallT,
+            -leftExt * 0.5,
+            wallH / 2,
+            wallMat,
+            edgeLineMat
+          );
         } else {
+          if (leftExt > 0.001) {
+            addWallBox(
+              wallGroup,
+              `Muro_${i + 1}_Esquina`,
+              leftExt,
+              wallH,
+              wallT,
+              -lenM * 0.5 - leftExt * 0.5,
+              wallH / 2,
+              wallMat,
+              edgeLineMat
+            );
+          }
           let cursorMm = 0;
           wallOpenings.forEach((opItem, opIdx) => {
             const { opening, startMm, endMm, sillMm, topMm } = opItem;
@@ -852,13 +903,7 @@ export function buildBatchedViewportGroup(
     roomGroup.add(floorMesh);
 
     if (showWalls) {
-      let signedArea = 0;
-      for (let i = 0; i < room.vertices.length; i++) {
-        const a = room.vertices[i];
-        const b = room.vertices[(i + 1) % room.vertices.length];
-        signedArea += a.x * b.y - b.x * a.y;
-      }
-      const normalSign = signedArea >= 0 ? 1 : -1;
+      const normalSign = computePolygonSignedArea(room.vertices) >= 0 ? 1 : -1;
 
       const wallHMm = Math.max(200, room.ceilingHeightMm);
       const wallH = wallHMm * MM_TO_M;
@@ -892,11 +937,17 @@ export function buildBatchedViewportGroup(
         const lenMm = lenM / MM_TO_M;
         if (lenM < 0.05) continue;
 
-        const wallGroup = new THREE.Group();
-        wallGroup.name = `Muro_${i + 1}`;
+        const outX = (dz / lenM) * normalSign;
+        const outZ = (-dx / lenM) * normalSign;
         const midX = ((a.x + b.x) / 2) * MM_TO_M;
         const midZ = ((a.y + b.y) / 2) * MM_TO_M;
-        wallGroup.position.set(midX, 0, midZ);
+        const wallPosX = midX + outX * (wallT * 0.5);
+        const wallPosZ = midZ + outZ * (wallT * 0.5);
+        const leftExt = isCornerConvex(room.vertices, i, normalSign) ? wallT : 0;
+
+        const wallGroup = new THREE.Group();
+        wallGroup.name = `Muro_${i + 1}`;
+        wallGroup.position.set(wallPosX, 0, wallPosZ);
         wallGroup.rotation.y = -Math.atan2(dz, dx);
 
         const wallBoxes: BoxBatchDescriptor[] = [];
@@ -908,8 +959,11 @@ export function buildBatchedViewportGroup(
         );
 
         if (wallOpenings.length === 0) {
-          pushWallBoxDescriptor(wallBoxes, lenM, wallH, wallT, 0, wallH / 2, wallCol);
+          pushWallBoxDescriptor(wallBoxes, lenM + leftExt, wallH, wallT, -leftExt * 0.5, wallH / 2, wallCol);
         } else {
+          if (leftExt > 0.001) {
+            pushWallBoxDescriptor(wallBoxes, leftExt, wallH, wallT, -lenM * 0.5 - leftExt * 0.5, wallH / 2, wallCol);
+          }
           let cursorMm = 0;
           wallOpenings.forEach((opItem) => {
             const { opening, startMm, endMm, sillMm, topMm } = opItem;
@@ -1000,10 +1054,10 @@ export function buildBatchedViewportGroup(
 
         cutawayWalls.push({
           group: wallGroup,
-          outwardNormalX: (dz / lenM) * normalSign,
-          outwardNormalZ: (-dx / lenM) * normalSign,
-          midX,
-          midZ,
+          outwardNormalX: outX,
+          outwardNormalZ: outZ,
+          midX: wallPosX,
+          midZ: wallPosZ,
         });
         roomGroup.add(wallGroup);
       }

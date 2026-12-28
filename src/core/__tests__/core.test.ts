@@ -2154,3 +2154,48 @@ describe('v0.13.0 mobile-only camera gate & neural metric depth-to-wall projecti
     expect(report.plyText).toContain('ply');
   });
 });
+
+describe('v0.13.1 walls aligned to interior line (no inward clipping)', () => {
+  it('places 3D walls strictly outside room.vertices with zero overlap against flush furniture', () => {
+    const room = {
+      name: 'Pieza 168x267',
+      vertices: [
+        { x: 0, y: 0 },
+        { x: 1680, y: 0 },
+        { x: 1680, y: 2670 },
+        { x: 0, y: 2670 },
+      ],
+      ceilingHeightMm: 2400,
+      wallThicknessMm: 120,
+      openings: [],
+    };
+    const desk = createModelPreset('escritorio', 'desk-flush');
+    desk.widthMm = 1200;
+    desk.depthMm = 600;
+    desk.posXMm = 1080; // pegado al muro derecho x=1680 (1080 + 600)
+    desk.posZMm = 300;  // pegado al muro superior z=0 (300 - 300)
+    desk.rotationDeg = 0;
+
+    // 1) buildProjectGroup (exportación/legacy)
+    const g1 = buildProjectGroup(room, [desk], 0, true);
+    g1.updateMatrixWorld(true);
+    const w1Top = g1.getObjectByName('Muro_1')!;
+    const w1Right = g1.getObjectByName('Muro_2')!;
+    const box1Top = new THREE.Box3().setFromObject(w1Top);
+    const box1Right = new THREE.Box3().setFromObject(w1Right);
+    expect(box1Top.max.z).toBeLessThanOrEqual(0.002);
+    expect(box1Right.min.x).toBeGreaterThanOrEqual(1.678);
+    disposeObject3D(g1);
+
+    // 2) buildBatchedViewportGroup (viewport 3D)
+    const batched = buildBatchedViewportGroup(room, [desk], 0, true);
+    batched.updateMatrixWorld(true);
+    const w2Top = batched.getObjectByName('Muro_1')!;
+    const w2Right = batched.getObjectByName('Muro_2')!;
+    const box2Top = new THREE.Box3().setFromObject(w2Top);
+    const box2Right = new THREE.Box3().setFromObject(w2Right);
+    expect(box2Top.max.z).toBeLessThanOrEqual(0.002);
+    expect(box2Right.min.x).toBeGreaterThanOrEqual(1.678);
+    disposeObject3D(batched);
+  });
+});

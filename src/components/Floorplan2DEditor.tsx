@@ -506,12 +506,19 @@ export function Floorplan2DEditor({
           />
         )}
 
+        {/* Espesor de muro estrictamente hacia afuera de la línea interior */}
+        <polygon
+          points={room.vertices.map((v) => `${v.x},${v.y}`).join(' ')}
+          fill="none"
+          stroke="#38bdf8"
+          strokeWidth={Math.max(40, room.wallThicknessMm * 0.72) * 2}
+          strokeLinejoin="round"
+        />
         <polygon
           points={room.vertices.map((v) => `${v.x},${v.y}`).join(' ')}
           fill="#1e293b"
-          fillOpacity={0.78}
-          stroke="#38bdf8"
-          strokeWidth={Math.max(40, room.wallThicknessMm * 0.72)}
+          stroke="#7dd3fc"
+          strokeWidth={16}
           strokeLinejoin="round"
         />
 
