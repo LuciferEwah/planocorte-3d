@@ -590,6 +590,7 @@ export interface SketchSnapshot {
   segments: SketchSegment[];
   obstacles: SketchObstacle[];
   stampedDoors: number[];
+  lockedWalls?: number[];
   scaleOverride: SketchScaleOverride | null;
 }
 
@@ -604,6 +605,7 @@ function cloneSketchSnapshot(snap: SketchSnapshot): SketchSnapshot {
     segments: snap.segments.map((s) => ({ ...s, a: { ...s.a }, b: { ...s.b } })),
     obstacles: snap.obstacles.map((o) => ({ ...o })),
     stampedDoors: snap.stampedDoors.slice(),
+    lockedWalls: snap.lockedWalls ? snap.lockedWalls.slice() : [],
     scaleOverride: snap.scaleOverride
       ? {
           factor: snap.scaleOverride.factor,
@@ -614,12 +616,18 @@ function cloneSketchSnapshot(snap: SketchSnapshot): SketchSnapshot {
 }
 
 function snapshotsEqual(a: SketchSnapshot, b: SketchSnapshot): boolean {
+  const la = a.lockedWalls ?? [];
+  const lb = b.lockedWalls ?? [];
   if (
     a.segments.length !== b.segments.length ||
     a.obstacles.length !== b.obstacles.length ||
-    a.stampedDoors.length !== b.stampedDoors.length
+    a.stampedDoors.length !== b.stampedDoors.length ||
+    la.length !== lb.length
   ) {
     return false;
+  }
+  for (let i = 0; i < la.length; i++) {
+    if (la[i] !== lb[i]) return false;
   }
   if (Boolean(a.scaleOverride) !== Boolean(b.scaleOverride)) return false;
   if (a.scaleOverride && b.scaleOverride) {
@@ -666,11 +674,63 @@ export function createEmptySketchHistory(): SketchHistoryState {
       segments: [],
       obstacles: [],
       stampedDoors: [],
+      lockedWalls: [],
       scaleOverride: null,
     },
     past: [],
     future: [],
   };
+}
+
+/**
+ * Remapea índices de muros bloqueados cuando el polígono se reconstruye y puede haber
+ * rotado su vértice inicial o invertido su orientación.
+ */
+export function remapWallIndices(
+  oldVerts: Point2D[],
+  newVerts: Point2D[],
+  indices: number[]
+): number[] {
+  if (oldVerts.length < 3 || newVerts.length < 3 || indices.length === 0) return [];
+
+  const norm = (verts: Point2D[]): Point2D[] => {
+    const minX = Math.min(...verts.map((v) => v.x));
+    const minY = Math.min(...verts.map((v) => v.y));
+    return verts.map((v) => ({ x: v.x - minX, y: v.y - minY }));
+  };
+
+  const ov = norm(oldVerts);
+  const nv = norm(newVerts);
+  const out = new Set<number>();
+
+  for (const oi of indices) {
+    if (oi < 0 || oi >= ov.length) continue;
+    const oa = ov[oi];
+    const ob = ov[(oi + 1) % ov.length];
+    const omx = (oa.x + ob.x) * 0.5;
+    const omy = (oa.y + ob.y) * 0.5;
+
+    let bestIdx = -1;
+    let bestScore = Infinity;
+    for (let ni = 0; ni < nv.length; ni++) {
+      const na = nv[ni];
+      const nb = nv[(ni + 1) % nv.length];
+      const direct = Math.hypot(oa.x - na.x, oa.y - na.y) + Math.hypot(ob.x - nb.x, ob.y - nb.y);
+      const rev = Math.hypot(oa.x - nb.x, oa.y - nb.y) + Math.hypot(ob.x - na.x, ob.y - na.y);
+      const nmx = (na.x + nb.x) * 0.5;
+      const nmy = (na.y + nb.y) * 0.5;
+      const score = Math.min(direct, rev) + Math.hypot(omx - nmx, omy - nmy) * 0.1;
+      if (score < bestScore) {
+        bestScore = score;
+        bestIdx = ni;
+      }
+    }
+    if (bestIdx >= 0 && bestScore <= 220) {
+      out.add(bestIdx);
+    }
+  }
+
+  return Array.from(out).sort((a, b) => a - b);
 }
 
 export function commitSketchSnapshot(

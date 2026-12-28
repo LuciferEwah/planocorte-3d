@@ -1891,3 +1891,54 @@ describe('v0.12.7 T-junction split, dangling tail trim & 90° magnetic corner dr
     expect(moved.snappedPt).toEqual({ x: 2000, y: 1000 });
   });
 });
+
+describe('v0.12.8 locked walls constraint solver (measurements stay immovable)', () => {
+  it('absorbs changes into unmeasured walls in both directions and rejects conflicts', async () => {
+    const { resizeRoomWallWithLocks } = await import('../roomBounds');
+    const { remapWallIndices } = await import('../freehandSketch');
+
+    // L-shape del usuario: 295×267 cm, escalón inferior 189 / 59 / 106 / 208 cm
+    const lRoom = [
+      { x: 0, y: 0 },       // P0
+      { x: 2950, y: 0 },    // P1  (muro 0: 295 cm)
+      { x: 2950, y: 2670 }, // P2  (muro 1: 267 cm)
+      { x: 1890, y: 2670 }, // P3  (muro 2: 106 cm)
+      { x: 1890, y: 2080 }, // P4  (muro 3: 59 cm)
+      { x: 0, y: 2080 },    // P5  (muro 4: 189 cm, muro 5: 208 cm)
+    ];
+    const lenOf = (verts: { x: number; y: number }[], i: number) => {
+      const a = verts[i];
+      const b = verts[(i + 1) % verts.length];
+      return Math.round(Math.hypot(b.x - a.x, b.y - a.y));
+    };
+
+    // 1) Bloquear 106 cm (muro 2) y 59 cm (muro 3), cambiar 189 → 210 cm (muro 4)
+    const r1 = resizeRoomWallWithLocks(lRoom, 4, 2100, [2, 3], 10);
+    expect(r1.applied).toBe(true);
+    expect(r1.violatedLocks).toEqual([]);
+    expect(lenOf(r1.vertices, 2)).toBe(1060);
+    expect(lenOf(r1.vertices, 3)).toBe(590);
+    expect(lenOf(r1.vertices, 4)).toBe(2100);
+    expect(lenOf(r1.vertices, 0)).toBe(3160); // superior absorbe 295 → 316 cm
+
+    // 2) También bloquear 210 cm (muro 4), cambiar 208 → 220 cm (muro 5)
+    const r2 = resizeRoomWallWithLocks(r1.vertices, 5, 2200, [2, 3, 4], 10);
+    expect(r2.applied).toBe(true);
+    expect(r2.violatedLocks).toEqual([]);
+    expect(lenOf(r2.vertices, 2)).toBe(1060);
+    expect(lenOf(r2.vertices, 3)).toBe(590);
+    expect(lenOf(r2.vertices, 4)).toBe(2100);
+    expect(lenOf(r2.vertices, 5)).toBe(2200);
+    expect(lenOf(r2.vertices, 1)).toBe(2790); // derecha absorbe 267 → 279 cm
+
+    // 3) Intentar cambiar muro superior 316 → 350 cm cuando ambos muros inferiores están bloqueados
+    const r3 = resizeRoomWallWithLocks(r2.vertices, 0, 3500, [2, 3, 4], 10);
+    expect(r3.applied).toBe(false);
+    expect(r3.violatedLocks.length).toBeGreaterThan(0);
+    expect(r3.vertices).toEqual(r2.vertices);
+
+    // Remapeo de índices tras rotación de vértice inicial
+    const rotated = [...r2.vertices.slice(2), ...r2.vertices.slice(0, 2)];
+    expect(remapWallIndices(r2.vertices, rotated, [2, 3, 4])).toEqual([0, 1, 2]);
+  });
+});

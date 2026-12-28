@@ -65,22 +65,28 @@ function normalizePolygonOrigin(vertices: Point2D[], snapMm = 10): Point2D[] {
   }));
 }
 
-/**
- * Redimensiona el largo exacto del muro `wallIndex` (Pi -> Pj) y **cuadra a 90°** la cadena de
- * muros adyacentes (evitando diagonales accidentales aunque haya pequeños desfases).
- * Si el muro conecta una esquina interior (nicho/L/U) con una pared exterior, mantiene fija
- * la pared exterior y mueve la esquina interior.
- */
-export function resizeRoomWallLength(
+export interface WallResizeResult {
+  vertices: Point2D[];
+  violatedLocks: number[];
+  applied: boolean;
+}
+
+function getPolygonWallLength(vertices: Point2D[], idx: number): number {
+  const n = vertices.length;
+  if (n < 2) return 0;
+  const a = vertices[idx];
+  const b = vertices[(idx + 1) % n];
+  return Math.hypot(b.x - a.x, b.y - a.y);
+}
+
+function applySquaredWallShift(
   vertices: Point2D[],
   wallIndex: number,
   targetMm: number,
-  snapMm = 10
+  moveFirst: boolean,
+  snapMm: number
 ): Point2D[] {
   const n = vertices.length;
-  if (n < 3 || wallIndex < 0 || wallIndex >= n || !Number.isFinite(targetMm) || targetMm < 200) {
-    return vertices.map((v) => ({ ...v }));
-  }
   const j = (wallIndex + 1) % n;
   const a = vertices[wallIndex];
   const b = vertices[j];
@@ -88,19 +94,6 @@ export function resizeRoomWallLength(
   const dy = b.y - a.y;
   const curLen = Math.hypot(dx, dy);
   if (curLen < 10) return vertices.map((v) => ({ ...v }));
-
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const v of vertices) {
-    if (v.x < minX) minX = v.x;
-    if (v.x > maxX) maxX = v.x;
-    if (v.y < minY) minY = v.y;
-    if (v.y > maxY) maxY = v.y;
-  }
-  const isInterior = (v: Point2D) =>
-    v.x > minX + 25 && v.x < maxX - 25 && v.y > minY + 25 && v.y < maxY - 25;
 
   const isHorizontal = Math.abs(dy) <= Math.max(40, Math.abs(dx) * 0.27);
   const isVertical = Math.abs(dx) <= Math.max(40, Math.abs(dy) * 0.27);
@@ -110,7 +103,6 @@ export function resizeRoomWallLength(
   const shiftY = (dy / curLen) * delta;
 
   const next = vertices.map((v) => ({ ...v }));
-  const moveFirst = isInterior(a) && !isInterior(b);
   const moveIdx = moveFirst ? wallIndex : j;
   const fixedIdx = moveFirst ? j : wallIndex;
   const step = moveFirst ? -1 : 1;
@@ -156,6 +148,110 @@ export function resizeRoomWallLength(
   }
 
   return normalizePolygonOrigin(next, snapMm);
+}
+
+/**
+ * Redimensiona el muro `wallIndex` cuadrando a 90° en **ambas direcciones** (`moveFirst = false`
+ * y `moveFirst = true`) y elige la solución que no modifique ningún otro muro bloqueado.
+ * Si ambas direcciones entran en conflicto con paredes bloqueadas, no altera la geometría.
+ */
+export function resizeRoomWallWithLocks(
+  vertices: Point2D[],
+  wallIndex: number,
+  targetMm: number,
+  lockedWallIndices: number[],
+  snapMm = 10
+): WallResizeResult {
+  const n = vertices.length;
+  if (n < 3 || wallIndex < 0 || wallIndex >= n || !Number.isFinite(targetMm) || targetMm < 200) {
+    return { vertices: vertices.map((v) => ({ ...v })), violatedLocks: [], applied: false };
+  }
+  const j = (wallIndex + 1) % n;
+  const a = vertices[wallIndex];
+  const b = vertices[j];
+  if (Math.hypot(b.x - a.x, b.y - a.y) < 10) {
+    return { vertices: vertices.map((v) => ({ ...v })), violatedLocks: [], applied: false };
+  }
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const v of vertices) {
+    if (v.x < minX) minX = v.x;
+    if (v.x > maxX) maxX = v.x;
+    if (v.y < minY) minY = v.y;
+    if (v.y > maxY) maxY = v.y;
+  }
+  const isInterior = (v: Point2D) =>
+    v.x > minX + 25 && v.x < maxX - 25 && v.y > minY + 25 && v.y < maxY - 25;
+
+  const otherLocks = Array.from(
+    new Set(lockedWallIndices.filter((li) => li >= 0 && li < n && li !== wallIndex))
+  );
+  const oldLengths = vertices.map((_, idx) => getPolygonWallLength(vertices, idx));
+
+  const evaluate = (moveFirst: boolean) => {
+    const candidate = applySquaredWallShift(vertices, wallIndex, targetMm, moveFirst, snapMm);
+    const violated = otherLocks.filter(
+      (li) => Math.abs(getPolygonWallLength(candidate, li) - oldLengths[li]) > 15
+    );
+    const editedLen = getPolygonWallLength(candidate, wallIndex);
+    let minWallLen = Infinity;
+    for (let idx = 0; idx < n; idx++) {
+      const l = getPolygonWallLength(candidate, idx);
+      if (l < minWallLen) minWallLen = l;
+    }
+    const valid = Math.abs(editedLen - targetMm) <= snapMm + 15 && minWallLen >= 150;
+    return { vertices: candidate, violated, valid };
+  };
+
+  const candB = evaluate(false);
+  const candA = evaluate(true);
+  const preferA = isInterior(a) && !isInterior(b);
+
+  const ordered = preferA ? [candA, candB] : [candB, candA];
+  const cleanMatch = ordered.find((c) => c.valid && c.violated.length === 0);
+  if (cleanMatch) {
+    return { vertices: cleanMatch.vertices, violatedLocks: [], applied: true };
+  }
+
+  const validCandidates = ordered.filter((c) => c.valid);
+  if (validCandidates.length > 0) {
+    const best = validCandidates.reduce((acc, cur) =>
+      cur.violated.length < acc.violated.length ? cur : acc
+    );
+    return {
+      vertices: vertices.map((v) => ({ ...v })),
+      violatedLocks: best.violated,
+      applied: false,
+    };
+  }
+
+  const fallback = ordered[0];
+  if (fallback.violated.length === 0) {
+    return { vertices: fallback.vertices, violatedLocks: [], applied: true };
+  }
+  return {
+    vertices: vertices.map((v) => ({ ...v })),
+    violatedLocks: fallback.violated,
+    applied: false,
+  };
+}
+
+/**
+ * Redimensiona el largo exacto del muro `wallIndex` (Pi -> Pj) y **cuadra a 90°** la cadena de
+ * muros adyacentes (evitando diagonales accidentales aunque haya pequeños desfases).
+ * Si el muro conecta una esquina interior (nicho/L/U) con una pared exterior, mantiene fija
+ * la pared exterior y mueve la esquina interior.
+ */
+export function resizeRoomWallLength(
+  vertices: Point2D[],
+  wallIndex: number,
+  targetMm: number,
+  snapMm = 10
+): Point2D[] {
+  return resizeRoomWallWithLocks(vertices, wallIndex, targetMm, [], snapMm).vertices;
 }
 
 /**

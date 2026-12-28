@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { Plus, Redo2, Ruler, Sparkles, Trash2, Undo2, X } from 'lucide-react';
+import { Lock, Plus, Redo2, Ruler, Sparkles, Trash2, Undo2, Unlock, X } from 'lucide-react';
 import {
   formatMeasureInput,
   formatWallLength,
   getRoomBounds,
   parseMeasureInputToMm,
   removeCollinearRoomVertices,
-  resizeRoomWallLength,
+  resizeRoomWallWithLocks,
   resizeSingleWallOnly,
   type MeasureUnit,
 } from '../core/roomBounds';
@@ -107,6 +107,11 @@ export function Floorplan2DEditor({
   const [roomTool, setRoomTool] = useState<RoomEditTool>('measure');
   const [editingWallIdx, setEditingWallIdx] = useState<number | null>(null);
   const [editingWallMeters, setEditingWallMeters] = useState('');
+  const [lockedWalls, setLockedWalls] = useState<number[]>([]);
+  const [lockConflict, setLockConflict] = useState<{
+    message: string;
+    wallIndices: number[];
+  } | null>(null);
   const [draggingVertexIdx, setDraggingVertexIdx] = useState<number | null>(null);
   const [draggingModelId, setDraggingModelId] = useState<string | null>(null);
   const dragOffsetRef = useRef<Point2D>({ x: 0, y: 0 });
@@ -126,7 +131,12 @@ export function Floorplan2DEditor({
   useEffect(() => {
     if (editingWallIdx !== null && editingWallIdx >= room.vertices.length) {
       setEditingWallIdx(null);
+      setLockConflict(null);
     }
+    setLockedWalls((prev) => {
+      const pruned = prev.filter((i) => i >= 0 && i < room.vertices.length);
+      return pruned.length === prev.length ? prev : pruned;
+    });
   }, [editingWallIdx, room.vertices.length]);
 
   const liveMetrics = useMemo<ViewBoxMetrics>(() => {
@@ -185,6 +195,8 @@ export function Floorplan2DEditor({
     const next = room.vertices.filter((_, i) => i !== index);
     const nextOpenings = (room.openings ?? []).filter((o) => o.wallIndex < next.length);
     setEditingWallIdx(null);
+    setLockedWalls([]);
+    setLockConflict(null);
     onChangeRoom({ ...room, vertices: next, openings: nextOpenings }, { coalesce: false });
     if (next.length <= 3 && roomTool === 'remove_point') {
       setRoomTool('measure');
@@ -195,6 +207,7 @@ export function Floorplan2DEditor({
     if (mode !== 'room' || !onChangeRoom) return;
     setEditingWallIdx(wallIndex);
     setEditingWallMeters(formatMeasureInput(wallLengths[wallIndex] ?? 0, unit));
+    setLockConflict(null);
   };
 
   const handleSelectUnit = (next: MeasureUnit) => {
@@ -215,17 +228,57 @@ export function Floorplan2DEditor({
     if (editingWallIdx === null || !onChangeRoom) return;
     const targetMm = parseMeasureInputToMm(editingWallMeters, unit);
     if (targetMm === null) return;
-    const nextVerts = squareWalls
-      ? resizeRoomWallLength(room.vertices, editingWallIdx, targetMm, snapStepMm)
-      : resizeSingleWallOnly(room.vertices, editingWallIdx, targetMm, snapStepMm);
+    let nextVerts: Point2D[];
+    if (squareWalls) {
+      const res = resizeRoomWallWithLocks(
+        room.vertices,
+        editingWallIdx,
+        targetMm,
+        lockedWalls,
+        snapStepMm
+      );
+      if (!res.applied) {
+        if (res.violatedLocks.length > 0) {
+          const names = res.violatedLocks.map((i) => `Muro ${i + 1}`).join(', ');
+          setLockConflict({
+            message: `No se pudo cuadrar sin mover ${names} (bloqueado).`,
+            wallIndices: res.violatedLocks,
+          });
+        }
+        return;
+      }
+      nextVerts = res.vertices;
+    } else {
+      nextVerts = resizeSingleWallOnly(room.vertices, editingWallIdx, targetMm, snapStepMm);
+    }
+    setLockedWalls((prev) =>
+      prev.includes(editingWallIdx) ? prev : [...prev, editingWallIdx].sort((a, b) => a - b)
+    );
+    setLockConflict(null);
     onChangeRoom({ ...room, vertices: nextVerts }, { coalesce: false });
     setEditingWallIdx(null);
+  };
+
+  const handleToggleWallLock = (idx: number) => {
+    setLockedWalls((prev) =>
+      prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx].sort((a, b) => a - b)
+    );
+    setLockConflict(null);
+  };
+
+  const handleUnlockConflict = () => {
+    if (!lockConflict) return;
+    const drop = new Set(lockConflict.wallIndices);
+    setLockedWalls((prev) => prev.filter((i) => !drop.has(i)));
+    setLockConflict(null);
   };
 
   const handleCleanCollinear = () => {
     if (!onChangeRoom || collinearCount <= 0) return;
     const nextOpenings = (room.openings ?? []).filter((o) => o.wallIndex < collinearVertices.length);
     setEditingWallIdx(null);
+    setLockedWalls([]);
+    setLockConflict(null);
     onChangeRoom(
       { ...room, vertices: collinearVertices, openings: nextOpenings },
       { coalesce: false }
@@ -304,6 +357,8 @@ export function Floorplan2DEditor({
     };
     const next = [...room.vertices];
     next.splice(wallIndex + 1, 0, mid);
+    setLockedWalls([]);
+    setLockConflict(null);
     onChangeRoom({ ...room, vertices: next }, { coalesce: false });
   };
 
@@ -386,6 +441,19 @@ export function Floorplan2DEditor({
               title="Eliminar puntos redundantes en líneas rectas"
             >
               <Sparkles size={13} /> Limpiar {collinearCount} extra
+            </button>
+          )}
+          {lockedWalls.length > 0 && (
+            <button
+              type="button"
+              className="chip-btn active-chip"
+              onClick={() => {
+                setLockedWalls([]);
+                setLockConflict(null);
+              }}
+              title="Quitar candado a todas las medidas bloqueadas"
+            >
+              <Unlock size={13} /> Soltar ({lockedWalls.length})
             </button>
           )}
         </div>
@@ -551,9 +619,11 @@ export function Floorplan2DEditor({
           const mx = (a.x + b.x) / 2;
           const my = (a.y + b.y) / 2;
           const isEditingThis = editingWallIdx === i;
-          const pillW = Math.max(760, labelSize * 5.0);
+          const isLocked = lockedWalls.includes(i);
+          const pillW = Math.max(isLocked ? 860 : 760, labelSize * (isLocked ? 5.7 : 5.0));
           const pillH = Math.max(240, labelSize * 1.55);
           const wallLabel = formatWallLength(wallLengths[i], unit);
+          const pillText = isLocked ? `🔒 ${wallLabel}` : wallLabel;
           return (
             <g key={`lbl-${i}`}>
               {mode === 'room' && onChangeRoom ? (
@@ -571,8 +641,8 @@ export function Floorplan2DEditor({
                     height={pillH}
                     rx={pillH * 0.5}
                     fill={isEditingThis ? '#15803d' : 'rgba(15, 23, 42, 0.92)'}
-                    stroke={isEditingThis ? '#4ade80' : '#38bdf8'}
-                    strokeWidth={Math.max(16, labelSize * 0.12)}
+                    stroke={isEditingThis ? '#4ade80' : isLocked ? '#22c55e' : '#38bdf8'}
+                    strokeWidth={Math.max(isLocked ? 22 : 16, labelSize * (isLocked ? 0.16 : 0.12))}
                   />
                   <text
                     x={mx}
@@ -584,7 +654,7 @@ export function Floorplan2DEditor({
                     fontWeight="700"
                     pointerEvents="none"
                   >
-                    {wallLabel}
+                    {pillText}
                   </text>
                 </g>
               ) : (
@@ -729,11 +799,43 @@ export function Floorplan2DEditor({
           </button>
           <button
             type="button"
+            className={`chip-btn ${lockedWalls.includes(editingWallIdx) ? 'active-chip' : ''}`}
+            onClick={() => handleToggleWallLock(editingWallIdx)}
+            title={
+              lockedWalls.includes(editingWallIdx)
+                ? 'Medida bloqueada: no se moverá al cuadrar otras paredes'
+                : 'Bloquear esta medida para que no cambie al cuadrar otras'
+            }
+          >
+            {lockedWalls.includes(editingWallIdx) ? (
+              <>
+                <Lock size={12} /> Bloqueado
+              </>
+            ) : (
+              <>
+                <Unlock size={12} /> Libre
+              </>
+            )}
+          </button>
+          <button
+            type="button"
             className="banner-close"
-            onClick={() => setEditingWallIdx(null)}
+            onClick={() => {
+              setEditingWallIdx(null);
+              setLockConflict(null);
+            }}
             aria-label="Cerrar editor de muro"
           >
             <X size={15} />
+          </button>
+        </div>
+      )}
+
+      {mode === 'room' && lockConflict && (
+        <div className="lock-conflict-note" role="alert">
+          <span>🔒 {lockConflict.message}</span>
+          <button type="button" className="btn-danger-compact" onClick={handleUnlockConflict}>
+            <Unlock size={12} /> Desbloquear conflicto
           </button>
         </div>
       )}

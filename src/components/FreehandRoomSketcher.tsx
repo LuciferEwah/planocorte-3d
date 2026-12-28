@@ -5,6 +5,7 @@ import {
   DoorOpen,
   Eraser,
   Hand,
+  Lock,
   Maximize2,
   Minus,
   Pencil,
@@ -15,6 +16,7 @@ import {
   Sparkles,
   Trash2,
   Undo2,
+  Unlock,
   X,
 } from 'lucide-react';
 import {
@@ -26,6 +28,7 @@ import {
   moveSketchCornerWithSnap,
   panSketchCamera,
   redoSketchHistory,
+  remapWallIndices,
   removeDanglingSketchSegments,
   SKETCH_DEFAULT_VIEW_MM,
   sketchObstaclesToCustomModels,
@@ -42,7 +45,7 @@ import {
   formatMeasureInput,
   formatWallLength,
   parseMeasureInputToMm,
-  resizeRoomWallLength,
+  resizeRoomWallWithLocks,
   resizeSingleWallOnly,
   type MeasureUnit,
 } from '../core/roomBounds';
@@ -131,6 +134,9 @@ export function FreehandRoomSketcher({
           stampedDoors: Array.isArray(initialDraft.present.stampedDoors)
             ? initialDraft.present.stampedDoors
             : [],
+          lockedWalls: Array.isArray(initialDraft.present.lockedWalls)
+            ? initialDraft.present.lockedWalls
+            : [],
           scaleOverride: initialDraft.present.scaleOverride ?? null,
         },
       };
@@ -138,6 +144,7 @@ export function FreehandRoomSketcher({
     return base;
   });
   const { segments, obstacles, stampedDoors, scaleOverride } = sketchHist.present;
+  const lockedWalls = sketchHist.present.lockedWalls ?? [];
   const canUndo = sketchHist.past.length > 0;
   const canRedo = sketchHist.future.length > 0;
   const [activeStroke, setActiveStroke] = useState<Point2D[]>([]);
@@ -158,6 +165,10 @@ export function FreehandRoomSketcher({
   } | null>(null);
   const [editingWallIdx, setEditingWallIdx] = useState<number | null>(null);
   const [editingWallMeters, setEditingWallMeters] = useState('');
+  const [lockConflict, setLockConflict] = useState<{
+    message: string;
+    wallIndices: number[];
+  } | null>(null);
 
   const commitSketch = useCallback(
     (updater: (cur: SketchSnapshot) => SketchSnapshot | null) => {
@@ -172,11 +183,13 @@ export function FreehandRoomSketcher({
   const handleUndo = useCallback(() => {
     setSketchHist((h) => undoSketchHistory(h));
     setEditingWallIdx(null);
+    setLockConflict(null);
   }, []);
 
   const handleRedo = useCallback(() => {
     setSketchHist((h) => redoSketchHistory(h));
     setEditingWallIdx(null);
+    setLockConflict(null);
   }, []);
 
   useEffect(() => {
@@ -285,9 +298,11 @@ export function FreehandRoomSketcher({
         ...cur,
         segments: cur.segments.filter((s) => s.id !== id),
         stampedDoors: [],
+        lockedWalls: [],
         scaleOverride: null,
       }));
       setSelectedSegId(null);
+      setLockConflict(null);
     },
     [commitSketch]
   );
@@ -514,7 +529,8 @@ export function FreehandRoomSketcher({
       const finalSegs = dragCornerRef.current.latestSegments;
       dragCornerRef.current = null;
       setDragCornerState(null);
-      commitSketch((cur) => ({ ...cur, segments: finalSegs, scaleOverride: null }));
+      commitSketch((cur) => ({ ...cur, segments: finalSegs, lockedWalls: [], scaleOverride: null }));
+      setLockConflict(null);
       return;
     }
 
@@ -535,8 +551,10 @@ export function FreehandRoomSketcher({
         commitSketch((cur) => ({
           ...cur,
           segments: snapAndMergeSegments(cur.segments, incoming, 340),
+          lockedWalls: [],
           scaleOverride: null,
         }));
+        setLockConflict(null);
       }
     } else if ((tool === 'pillar' || tool === 'builtin') && activeObstacleBox) {
       const x = Math.min(activeObstacleBox.x1, activeObstacleBox.x2);
@@ -579,9 +597,11 @@ export function FreehandRoomSketcher({
       segments: [],
       obstacles: [],
       stampedDoors: [],
+      lockedWalls: [],
       scaleOverride: null,
     }));
     setEditingWallIdx(null);
+    setLockConflict(null);
   };
 
   const handleCloseLoop = () => {
@@ -632,9 +652,11 @@ export function FreehandRoomSketcher({
       ...cur,
       segments: nextSegs,
       stampedDoors: [],
+      lockedWalls: [],
       scaleOverride: null,
     }));
     setEditingWallIdx(null);
+    setLockConflict(null);
     setCam(fitSketchCameraToSegments(nextSegs));
     setTool('pan');
   };
@@ -655,6 +677,7 @@ export function FreehandRoomSketcher({
     const lenMm = Math.hypot(b.x - a.x, b.y - a.y);
     setEditingWallIdx(idx);
     setEditingWallMeters(formatMeasureInput(lenMm, unit));
+    setLockConflict(null);
   };
 
   const handleSelectUnit = (next: MeasureUnit) => {
@@ -677,21 +700,72 @@ export function FreehandRoomSketcher({
     if (editingWallIdx === null || finalVertices.length < 3) return;
     const targetMm = parseMeasureInputToMm(editingWallMeters, unit);
     if (targetMm === null) return;
-    const nextVerts = squareWalls
-      ? resizeRoomWallLength(finalVertices, editingWallIdx, targetMm, 10)
-      : resizeSingleWallOnly(finalVertices, editingWallIdx, targetMm, 10);
+    let nextVerts: Point2D[];
+    if (squareWalls) {
+      const res = resizeRoomWallWithLocks(finalVertices, editingWallIdx, targetMm, lockedWalls, 10);
+      if (!res.applied) {
+        if (res.violatedLocks.length > 0) {
+          const names = res.violatedLocks.map((i) => `Muro ${i + 1}`).join(', ');
+          setLockConflict({
+            message: `No se pudo cuadrar sin mover ${names} (bloqueado).`,
+            wallIndices: res.violatedLocks,
+          });
+        }
+        return;
+      }
+      nextVerts = res.vertices;
+    } else {
+      nextVerts = resizeSingleWallOnly(finalVertices, editingWallIdx, targetMm, 10);
+    }
     const ox = extracted.originOffsetX;
     const oy = extracted.originOffsetY;
     const shifted = nextVerts.map((v) => ({ x: v.x + ox, y: v.y + oy }));
     const pairs = shifted.map((pt, idx) => ({ a: pt, b: shifted[(idx + 1) % shifted.length] }));
     const nextSegs = snapAndMergeSegments([], pairs, 10);
+    const rebuilt = extractClosedRoomFromSketch(nextSegs, 10);
+    const rawLocks = Array.from(new Set([...lockedWalls, editingWallIdx]));
+    const remappedLocks = rebuilt.closed
+      ? remapWallIndices(nextVerts, rebuilt.vertices, rawLocks)
+      : [];
     commitSketch((cur) => ({
       ...cur,
       segments: nextSegs,
+      lockedWalls: remappedLocks,
+      stampedDoors: rebuilt.closed
+        ? remapWallIndices(nextVerts, rebuilt.vertices, cur.stampedDoors)
+        : cur.stampedDoors,
       scaleOverride: null,
     }));
     setCam(fitSketchCameraToSegments(nextSegs));
     setEditingWallIdx(null);
+    setLockConflict(null);
+  };
+
+  const handleToggleWallLock = (idx: number) => {
+    commitSketch((cur) => {
+      const curLocks = cur.lockedWalls ?? [];
+      const nextLocks = curLocks.includes(idx)
+        ? curLocks.filter((i) => i !== idx)
+        : [...curLocks, idx].sort((a, b) => a - b);
+      return { ...cur, lockedWalls: nextLocks };
+    });
+    setLockConflict(null);
+  };
+
+  const handleUnlockConflict = () => {
+    if (!lockConflict) return;
+    const drop = new Set(lockConflict.wallIndices);
+    commitSketch((cur) => ({
+      ...cur,
+      lockedWalls: (cur.lockedWalls ?? []).filter((i) => !drop.has(i)),
+    }));
+    setLockConflict(null);
+  };
+
+  const handleUnlockAll = () => {
+    if (lockedWalls.length === 0) return;
+    commitSketch((cur) => ({ ...cur, lockedWalls: [] }));
+    setLockConflict(null);
   };
 
   const handleApplyRoom = () => {
@@ -788,17 +862,29 @@ export function FreehandRoomSketcher({
           <button
             type="button"
             className="chip-btn active-chip"
-            onClick={() =>
+            onClick={() => {
               commitSketch((cur) => ({
                 ...cur,
                 segments: cleanedDangles,
                 stampedDoors: [],
+                lockedWalls: [],
                 scaleOverride: null,
-              }))
-            }
+              }));
+              setLockConflict(null);
+            }}
             title="Recortar líneas sueltas que sobresalen del contorno"
           >
             <Scissors size={13} /> Recortar ({danglingCount})
+          </button>
+        )}
+        {lockedWalls.length > 0 && (
+          <button
+            type="button"
+            className="chip-btn active-chip"
+            onClick={handleUnlockAll}
+            title="Quitar candado a todas las medidas bloqueadas"
+          >
+            <Unlock size={13} /> Soltar ({lockedWalls.length})
           </button>
         )}
         <button
@@ -1104,6 +1190,10 @@ export function FreehandRoomSketcher({
               const my = (a.y + b.y) * 0.5 + extracted.originOffsetY;
               const lenMm = Math.hypot(vb.x - va.x, vb.y - va.y);
               const labelTxt = formatWallLength(lenMm, unit);
+              const isLocked = lockedWalls.includes(idx);
+              const hasDoor = stampedDoors.includes(idx);
+              const pillHalfW = (isLocked && hasDoor ? 690 : isLocked || hasDoor ? 600 : 520) * scaleK;
+              const pillText = `${hasDoor ? '🚪 ' : ''}${isLocked ? '🔒 ' : ''}${labelTxt}`;
               return (
                 <g
                   key={`lbl-${idx}`}
@@ -1113,20 +1203,20 @@ export function FreehandRoomSketcher({
                 >
                   <rect
                     data-wall-label="1"
-                    x={mx - 520 * scaleK}
+                    x={mx - pillHalfW}
                     y={my - 170 * scaleK}
-                    width={1040 * scaleK}
+                    width={pillHalfW * 2}
                     height={340 * scaleK}
                     rx={170 * scaleK}
                     fill={
-                      stampedDoors.includes(idx)
+                      hasDoor
                         ? '#15803d'
                         : editingWallIdx === idx
                           ? '#16a34a'
                           : 'rgba(15,23,42,0.92)'
                     }
-                    stroke={stampedDoors.includes(idx) ? '#4ade80' : '#38bdf8'}
-                    strokeWidth={24 * scaleK}
+                    stroke={hasDoor ? '#4ade80' : isLocked ? '#22c55e' : '#38bdf8'}
+                    strokeWidth={(isLocked ? 30 : 24) * scaleK}
                   />
                   <text
                     data-wall-label="1"
@@ -1138,7 +1228,7 @@ export function FreehandRoomSketcher({
                     textAnchor="middle"
                     dominantBaseline="central"
                   >
-                    {stampedDoors.includes(idx) ? `🚪 ${labelTxt}` : labelTxt}
+                    {pillText}
                   </text>
                 </g>
               );
@@ -1292,11 +1382,43 @@ export function FreehandRoomSketcher({
           </button>
           <button
             type="button"
+            className={`chip-btn ${lockedWalls.includes(editingWallIdx) ? 'active-chip' : ''}`}
+            onClick={() => handleToggleWallLock(editingWallIdx)}
+            title={
+              lockedWalls.includes(editingWallIdx)
+                ? 'Medida bloqueada: no se moverá al cuadrar otras paredes'
+                : 'Bloquear esta medida para que no cambie al cuadrar otras'
+            }
+          >
+            {lockedWalls.includes(editingWallIdx) ? (
+              <>
+                <Lock size={12} /> Bloqueado
+              </>
+            ) : (
+              <>
+                <Unlock size={12} /> Libre
+              </>
+            )}
+          </button>
+          <button
+            type="button"
             className="banner-close"
-            onClick={() => setEditingWallIdx(null)}
+            onClick={() => {
+              setEditingWallIdx(null);
+              setLockConflict(null);
+            }}
             aria-label="Cerrar editor de muro"
           >
             <X size={15} />
+          </button>
+        </div>
+      )}
+
+      {lockConflict && (
+        <div className="lock-conflict-note" role="alert">
+          <span>🔒 {lockConflict.message}</span>
+          <button type="button" className="btn-danger-compact" onClick={handleUnlockConflict}>
+            <Unlock size={12} /> Desbloquear conflicto
           </button>
         </div>
       )}
