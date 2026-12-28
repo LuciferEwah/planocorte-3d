@@ -4,7 +4,8 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
-  Map as MapIcon,
+  Film,
+  Pencil,
   Plus,
   RotateCcw,
   ScanLine,
@@ -13,6 +14,8 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
+import { FreehandRoomSketcher } from './FreehandRoomSketcher';
+import { VideoTo3DStudio } from './VideoTo3DStudio';
 import {
   buildRoomFromARCoreResult,
   checkNativeARCoreAvailability,
@@ -52,7 +55,7 @@ import {
   type VisualFeature,
 } from '../core/visualTracker';
 import { computeFloorAreaM2 } from '../core/webxr';
-import type { Point2D, WallOpening } from '../core/types';
+import type { CustomModel, Point2D, WallOpening } from '../core/types';
 
 interface RoomRecorderStudioProps {
   currentRoomName: string;
@@ -64,11 +67,12 @@ interface RoomRecorderStudioProps {
     vertices: Point2D[];
     ceilingHeightMm: number;
     openings?: WallOpening[];
+    extraModels?: CustomModel[];
     meshObjText?: string;
   }) => void;
 }
 
-type StudioMode = 'idle' | 'live' | 'calibrate';
+type StudioMode = 'idle' | 'live' | 'calibrate' | 'draw' | 'video3d';
 
 const EMPTY_SNAPSHOT: LiveMapSnapshot = {
   coveragePct: 0,
@@ -96,8 +100,6 @@ function normalizeDeg360(deg: number): number {
 export function RoomRecorderStudio({
   currentRoomName,
   currentCeilingHeightMm,
-  xrSupported,
-  onStartWebXR,
   onApplyCapturedRoom,
 }: RoomRecorderStudioProps) {
   const [mode, setMode] = useState<StudioMode>('idle');
@@ -932,72 +934,101 @@ export function RoomRecorderStudio({
           <div className="card-header">
             <ScanLine size={20} />
             <div>
-              <h2 className="panel-title">Mapeo de paredes en vivo</h2>
+              <h2 className="panel-title">Elige cómo mapear tu espacio</h2>
               <span className="muted-text">
-                Detecta las <strong>paredes incluso detrás de muebles</strong> usando el borde
-                cielo-pared. Los muebles se ignoran para darte un plano recto y limpio.
+                3 modos limpios que soportan habitaciones rectas, en L, en U, nichos y pilares fijos.
               </span>
             </div>
           </div>
 
-          <div className="semantic-legend">
-            <span className="legend-chip wall">Paredes (detrás de muebles)</span>
-            <span className="legend-chip floor">Piso despejado</span>
-          </div>
-
-          {nativeAR?.available && (
+          <div className="map-modes-grid">
             <button
               type="button"
-              className="btn-scanner-start full-width"
-              onClick={handleStartNativeARCore}
+              className="map-mode-card primary"
+              onClick={() => {
+                if (nativeAR?.available) {
+                  void handleStartNativeARCore();
+                } else {
+                  void handleStartLiveMapping();
+                }
+              }}
             >
-              <Camera size={17} /> Escaneo Auto-VR + IA (Depth/Seg)
+              <div className="map-mode-icon">
+                {nativeAR?.available ? <Camera size={22} /> : <ScanLine size={22} />}
+              </div>
+              <div className="map-mode-copy">
+                <strong>Espacio de Puntos 3D</strong>
+                <span>
+                  {nativeAR?.available
+                    ? 'Auto-VR + IA neuronal offline (ARCore + Rust 3D).'
+                    : 'Escaneo en vivo con cámara (ignora muebles).'}
+                </span>
+              </div>
             </button>
-          )}
 
-          <button
-            type="button"
-            className={`${nativeAR?.available ? 'btn-secondary' : 'btn-scanner-start'} full-width`}
-            onClick={handleStartLiveMapping}
-          >
-            <ScanLine size={17} />{' '}
-            {nativeAR?.available ? 'Modo cámara web (sin ARCore)' : 'Iniciar mapeo de paredes'}
-          </button>
+            <button
+              type="button"
+              className="map-mode-card"
+              onClick={() => setMode('draw')}
+            >
+              <div className="map-mode-icon">
+                <Pencil size={22} />
+              </div>
+              <div className="map-mode-copy">
+                <strong>Dibujo a Mano</strong>
+                <span>
+                  Dibuja cualquier forma (L, U, nichos). Endereza, une esquinas y agrega pilares/muebles fijos.
+                </span>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              className="map-mode-card"
+              onClick={() => setMode('video3d')}
+            >
+              <div className="map-mode-icon">
+                <Film size={22} />
+              </div>
+              <div className="map-mode-copy">
+                <strong>Video a 3D (Local)</strong>
+                <span>
+                  Sube un video recorrido: consenso 2+ vistas, nube 3D .OBJ y rangos de confianza reales.
+                </span>
+              </div>
+            </button>
+          </div>
 
           {!nativeAR?.available && (
             <p className="scanner-status-note">
-              ¿Usas Android? Para <strong>malla 3D real en vóxeles con Rust ARM64 + Google ARCore Raw Depth 16-bit</strong>,
-              instala el APK nativo desde <strong>Releases v0.9.0</strong>.
+              ¿Android? Para <strong>Espacio de Puntos 3D con Auto-VR + IA offline</strong>, instala el APK en{' '}
+              <strong>Releases v0.10.0</strong>.
             </p>
           )}
-
-          <div className="grid-2">
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={onStartWebXR}
-              disabled={!xrSupported}
-              title={xrSupported ? 'Escaneo ARCore WebXR' : 'Requiere Android con ARCore'}
-            >
-              <Camera size={15} /> {xrSupported ? 'WebXR ARCore' : 'ARCore (Android)'}
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={handleOpenCalibration}
-              disabled={!hudSnapshot.isReadyToBuild}
-              style={{ opacity: hudSnapshot.isReadyToBuild ? 1 : 0.45 }}
-            >
-              <MapIcon size={15} /> Ver último mapa
-            </button>
-          </div>
-
-          <p className="muted-text">
-            Tip: apunta hacia el encuentro de la pared con el techo y gira 360°; el plano ignora
-            sillas, escritorios y cajas automáticamente.
-          </p>
           {statusMsg && <p className="scanner-status-note">{statusMsg}</p>}
         </div>
+      )}
+
+      {mode === 'draw' && (
+        <FreehandRoomSketcher
+          initialCeilingHeightMm={ceilingHeightMm}
+          onCancel={() => setMode('idle')}
+          onApply={(payload) => {
+            setMode('idle');
+            onApplyCapturedRoom(payload);
+          }}
+        />
+      )}
+
+      {mode === 'video3d' && (
+        <VideoTo3DStudio
+          initialCeilingHeightMm={ceilingHeightMm}
+          onCancel={() => setMode('idle')}
+          onApply={(payload) => {
+            setMode('idle');
+            onApplyCapturedRoom(payload);
+          }}
+        />
       )}
 
       {mode === 'live' && (

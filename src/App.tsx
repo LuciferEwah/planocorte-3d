@@ -430,7 +430,7 @@ export function App() {
           <img src="./icon.svg" alt="PlanoCorte 3D" className="brand-icon" />
           <div>
             <h1>PlanoCorte 3D</h1>
-            <span className="brand-sub">{project.room.name} · v0.9.0</span>
+            <span className="brand-sub">{project.room.name} · v0.10.0</span>
           </div>
         </div>
         <div className="hud-actions">
@@ -537,6 +537,12 @@ export function App() {
                 section="record"
                 room={project.room}
                 onChangeRoom={(room, opts) => commitProject((prev) => ({ ...prev, room }), opts)}
+                onAppendModels={(extra) =>
+                  commitProject(
+                    (prev) => ({ ...prev, models: [...prev.models, ...extra] }),
+                    { coalesce: false }
+                  )
+                }
                 onOpenPlan={handleOpenPlan3D}
                 externalScanName={externalScanName}
                 externalScanMeta={externalScanMeta}

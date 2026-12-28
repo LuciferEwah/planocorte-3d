@@ -288,21 +288,48 @@ export class VisualRoomTracker {
 
     this.ctx.drawImage(video, 0, 0, this.width, this.height);
     const img = this.ctx.getImageData(0, 0, this.width, this.height).data;
-    this.lastRgba = img;
-    const total = this.width * this.height;
+    return this.processRgba(img, this.width, this.height, maxFeatures);
+  }
 
-    for (let i = 0; i < total; i++) {
-      const o = i * 4;
-      // Luminancia BT.601 entera rápida
-      this.currGray[i] = (img[o] * 77 + img[o + 1] * 150 + img[o + 2] * 29) >> 8;
+  /** Procesa directamente un buffer RGBA (útil para Video-to-3D offline y pruebas unitarias). */
+  processRgba(
+    img: Uint8ClampedArray,
+    width: number,
+    height: number,
+    maxFeatures = 60
+  ): { features: VisualFeature[]; flow: OpticalFlowDelta } {
+    if (width <= 0 || height <= 0 || img.length < width * height * 4) {
+      return {
+        features: [],
+        flow: { dxNorm: 0, dyNorm: 0, deltaYawDeg: 0, deltaPitchDeg: 0, confidence: 0 },
+      };
+    }
+    if (width !== this.width || height !== this.height) {
+      const targetW = this.width;
+      const targetH = this.height;
+      for (let y = 0; y < targetH; y++) {
+        const sy = Math.min(height - 1, Math.floor((y * height) / targetH));
+        for (let x = 0; x < targetW; x++) {
+          const sx = Math.min(width - 1, Math.floor((x * width) / targetW));
+          const o = (sy * width + sx) * 4;
+          this.currGray[y * targetW + x] =
+            (img[o] * 77 + img[o + 1] * 150 + img[o + 2] * 29) >> 8;
+        }
+      }
+    } else {
+      const total = this.width * this.height;
+      for (let i = 0; i < total; i++) {
+        const o = i * 4;
+        this.currGray[i] = (img[o] * 77 + img[o + 1] * 150 + img[o + 2] * 29) >> 8;
+      }
     }
 
+    this.lastRgba = img;
     const features = detectVisualFeatures(this.currGray, this.width, this.height, maxFeatures);
     const flow = this.hasPrev
       ? estimateOpticalFlowDelta(this.prevGray, this.currGray, this.width, this.height)
       : { dxNorm: 0, dyNorm: 0, deltaYawDeg: 0, deltaPitchDeg: 0, confidence: 0 };
 
-    // Intercambiar buffers sin alojar memoria nueva en cada frame
     const tmp = this.prevGray;
     this.prevGray = this.currGray;
     this.currGray = tmp;

@@ -43,6 +43,20 @@ import {
   scaleRectRoomDimensions,
   scaleVerticesByReferenceWall,
 } from '../liveRoomMapper';
+import {
+  extractClosedRoomFromSketch,
+  rescalePolygonByWall,
+  sketchObstaclesToCustomModels,
+  snapAndMergeSegments,
+  strokeToStraightSegments,
+} from '../freehandSketch';
+import {
+  calibrateVideoReportByWall,
+  computeLaplacianSharpness,
+  filterFlyingPixels,
+  reconstructFromVideoFrames,
+  selectSharpKeyframes,
+} from '../videoTo3D';
 import { buildRoomFromARCoreResult } from '../nativeARCore';
 import { analyzeModelPhysics } from '../physicsEngine';
 import {
@@ -1251,5 +1265,157 @@ describe('v0.6.0 native Google ARCore Depth result builder', () => {
     expect(built!.openings[0].widthMm).toBe(900);
     expect(built!.openings[1].kind).toBe('window');
     expect(built!.openings[1].sillHeightMm).toBe(900);
+  });
+});
+
+describe('v0.10.0 freehand sketch, irregular rooms & local Video-to-3D', () => {
+  it('straightens crooked strokes, welds corners, closes U-shape & rescales by wall', () => {
+    // Trazo levemente chueco de 4000 mm -> debe enderezarse exactamente a horizontal (y=0)
+    const crooked = [
+      { x: 0, y: 0 },
+      { x: 1000, y: 80 },
+      { x: 2500, y: 120 },
+      { x: 4000, y: 180 },
+    ];
+    const segs = strokeToStraightSegments(crooked, {
+      autoStraighten: true,
+      snapGridMm: 50,
+      allow45Deg: true,
+    });
+    expect(segs.length).toBeGreaterThanOrEqual(1);
+    expect(Math.abs(segs[segs.length - 1].b.y - segs[0].a.y)).toBeLessThanOrEqual(50);
+
+    // Planta en L dibujada a mano con extremos levemente separados -> debe soldar y cerrar 6 vértices
+    const rawWallPairs = [
+      { a: { x: 0, y: 0 }, b: { x: 4000, y: 0 } },
+      { a: { x: 3920, y: 50 }, b: { x: 4000, y: 2000 } },
+      { a: { x: 4000, y: 2050 }, b: { x: 2000, y: 2000 } },
+      { a: { x: 1950, y: 2000 }, b: { x: 2000, y: 3500 } },
+      { a: { x: 2000, y: 3550 }, b: { x: 0, y: 3500 } },
+      { a: { x: 40, y: 3500 }, b: { x: 0, y: 60 } },
+    ];
+    const merged = snapAndMergeSegments([], rawWallPairs, 300);
+    const room = extractClosedRoomFromSketch(merged, 10);
+    expect(room.closed).toBe(true);
+    expect(room.vertices.length).toBe(6);
+    expect(room.areaM2).toBeGreaterThan(10);
+
+    // Re-escalar muro 0 a exactamente 6.00 m
+    const rescaled = rescalePolygonByWall(room.vertices, 0, 6000, 10);
+    const len0 = Math.hypot(rescaled[1].x - rescaled[0].x, rescaled[1].y - rescaled[0].y);
+    expect(Math.abs(len0 - 6000)).toBeLessThanOrEqual(30);
+
+    // Pilares/muebles fijos se convierten en modelos 3D sin romper el perímetro
+    const models = sketchObstaclesToCustomModels(
+      [
+        { id: 'p1', xMm: 1200, yMm: 800, widthMm: 300, depthMm: 300, heightMm: 2400, kind: 'pillar', label: 'Pilar 1' },
+      ],
+      room.originOffsetX,
+      room.originOffsetY,
+      1
+    );
+    expect(models).toHaveLength(1);
+    expect(models[0].name).toBe('Pilar 1');
+  });
+
+  it('ranks sharp keyframes, filters flying pixels, fuses 3D OBJ & reports honest ranges', () => {
+    const w = 32;
+    const h = 24;
+    const flat = new Uint8Array(w * h).fill(100);
+    const sharpGray = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        sharpGray[y * w + x] = (x + y) % 2 === 0 ? 20 : 230;
+      }
+    }
+    expect(computeLaplacianSharpness(sharpGray, w, h)).toBeGreaterThan(
+      computeLaplacianSharpness(flat, w, h)
+    );
+
+    const picked = selectSharpKeyframes(
+      [
+        { timeSec: 0.1, sharpness: 10 },
+        { timeSec: 0.4, sharpness: 250 },
+        { timeSec: 2.0, sharpness: 30 },
+        { timeSec: 2.3, sharpness: 400 },
+      ],
+      2
+    );
+    expect(picked).toHaveLength(2);
+    expect(picked[0].sharpness).toBe(250);
+    expect(picked[1].sharpness).toBe(400);
+
+    const cleaned = filterFlyingPixels(
+      [
+        { nx: 0.1, boundaryNy: 0.5, kind: 'wall', distanceMm: 3000, worldXMm: 0, worldYMm: 0, confidence: 1 },
+        { nx: 0.2, boundaryNy: 0.5, kind: 'wall', distanceMm: 850, worldXMm: 0, worldYMm: 0, confidence: 1 },
+        { nx: 0.3, boundaryNy: 0.5, kind: 'wall', distanceMm: 3050, worldXMm: 0, worldYMm: 0, confidence: 1 },
+      ],
+      650
+    );
+    expect(cleaned).toHaveLength(2);
+
+    const frameRgba = new Uint8ClampedArray(64 * 48 * 4);
+    for (let y = 0; y < 48; y++) {
+      for (let x = 0; x < 64; x++) {
+        const o = (y * 64 + x) * 4;
+        const isCeil = y < 12;
+        const isFloor = y > 34;
+        const v = isCeil ? 225 : isFloor ? 90 : ((x >> 3) % 2 === 0 ? 155 : 135);
+        frameRgba[o] = v;
+        frameRgba[o + 1] = v;
+        frameRgba[o + 2] = v;
+        frameRgba[o + 3] = 255;
+      }
+    }
+    const frames = Array.from({ length: 6 }, (_, i) => ({
+      rgba: frameRgba,
+      width: 64,
+      height: 48,
+      timeSec: i * 1.0,
+      sharpness: 160,
+    }));
+
+    const report = reconstructFromVideoFrames(frames, {
+      cameraHeightMm: 1500,
+      ceilingHeightMm: 2400,
+      durationSec: 6,
+    });
+    expect(report.vertices.length).toBeGreaterThanOrEqual(3);
+    expect(report.confidenceScore).toBeGreaterThanOrEqual(5);
+    expect(report.confidenceScore).toBeLessThanOrEqual(95);
+    expect(report.widthRangeM[0]).toBeLessThanOrEqual(report.widthM);
+    expect(report.widthRangeM[1]).toBeGreaterThanOrEqual(report.widthM);
+    expect(report.meshObjText).toContain('o Video3D_Walls');
+
+    const calibrated = calibrateVideoReportByWall(report, 0, 4.2);
+    expect(calibrated.confidenceScore).toBeGreaterThanOrEqual(report.confidenceScore);
+    const calWall0 = Math.hypot(
+      calibrated.vertices[1].x - calibrated.vertices[0].x,
+      calibrated.vertices[1].y - calibrated.vertices[0].y
+    );
+    expect(Math.abs(calWall0 - 4200)).toBeLessThanOrEqual(80);
+  });
+
+  it('fits irregular U-shaped rooms without flattening everything into a rectangle', () => {
+    const pts: Array<{ x: number; y: number }> = [];
+    const addLine = (x1: number, y1: number, x2: number, y2: number, steps: number) => {
+      for (let i = 0; i < steps; i++) {
+        const t = i / steps;
+        pts.push({ x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t });
+      }
+    };
+    addLine(-3000, -2000, -1000, -2000, 6);
+    addLine(-1000, -2000, -1000, 0, 6);
+    addLine(-1000, 0, 1000, 0, 6);
+    addLine(1000, 0, 1000, -2000, 6);
+    addLine(1000, -2000, 3000, -2000, 6);
+    addLine(3000, -2000, 3000, 2000, 10);
+    addLine(3000, 2000, -3000, 2000, 12);
+    addLine(-3000, 2000, -3000, -2000, 10);
+
+    const fit = fitArchitecturalRoomPolygon(pts, 50);
+    expect(fit.normalizedPolygon.length).toBeGreaterThanOrEqual(6);
+    expect(['l_shape', 'irregular']).toContain(fit.shapeKind);
   });
 });

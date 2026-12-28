@@ -1243,6 +1243,7 @@ impl VoxelFusionEngine {
 
         // Probar forma en L buscando el corte real en cada esquina vacía
         let rect_err = mean_dist_to_poly(&rot_pts, &rect);
+        let mut best_err = rect_err;
         let mut best_poly = rect;
         if rot_pts.len() >= 18 && rect_err > 0.12 {
             let mid_u = 0.5 * (min_u + max_u);
@@ -1278,7 +1279,6 @@ impl VoxelFusionEngine {
                 ),
             ];
 
-            let mut best_err = rect_err;
             for (empty_cnt, cut_u, cut_v, corner_id) in candidates {
                 if (empty_cnt as f32) / (rot_pts.len() as f32) >= 0.03 {
                     continue;
@@ -1321,6 +1321,17 @@ impl VoxelFusionEngine {
                 if err <= rect_err * 0.65 && err < best_err {
                     best_err = err;
                     best_poly = cand;
+                }
+            }
+        }
+
+        // Respaldo irregular (forma U, nichos o habitaciones con múltiples quiebres)
+        if rot_pts.len() >= 12 && best_err > 0.14 {
+            let simp = rdp_closed_f32(&rot_pts, 0.16);
+            if simp.len() >= 5 && simp.len() <= 14 {
+                let irr_err = mean_dist_to_poly(&rot_pts, &simp);
+                if irr_err <= best_err * 0.78 {
+                    best_poly = simp;
                 }
             }
         }
@@ -2321,6 +2332,52 @@ fn percentile_sorted(sorted: &[f32], p: f32) -> f32 {
     let hi = idx.ceil() as usize;
     let frac = idx - (lo as f32);
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+fn rdp_closed_f32(pts: &[(f32, f32)], eps: f32) -> Vec<(f32, f32)> {
+    if pts.len() <= 4 {
+        return pts.to_vec();
+    }
+    fn rdp_open(arr: &[(f32, f32)], eps: f32) -> Vec<(f32, f32)> {
+        if arr.len() <= 2 {
+            return arr.to_vec();
+        }
+        let a = arr[0];
+        let b = arr[arr.len() - 1];
+        let dx = b.0 - a.0;
+        let dz = b.1 - a.1;
+        let len_sq = dx * dx + dz * dz;
+        let mut max_d = -1.0f32;
+        let mut idx = 0usize;
+        for (i, &p) in arr.iter().enumerate().take(arr.len() - 1).skip(1) {
+            let t = if len_sq > 1e-6 {
+                (((p.0 - a.0) * dx + (p.1 - a.1) * dz) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let d = ((p.0 - (a.0 + dx * t)).powi(2) + (p.1 - (a.1 + dz * t)).powi(2)).sqrt();
+            if d > max_d {
+                max_d = d;
+                idx = i;
+            }
+        }
+        if max_d > eps && idx > 0 {
+            let mut left = rdp_open(&arr[..=idx], eps);
+            let right = rdp_open(&arr[idx..], eps);
+            left.pop();
+            left.extend(right);
+            left
+        } else {
+            vec![a, b]
+        }
+    }
+    let mut closed = pts.to_vec();
+    closed.push(pts[0]);
+    let mut res = rdp_open(&closed, eps);
+    if res.len() > 3 {
+        res.pop();
+    }
+    res
 }
 
 fn mean_dist_to_poly(pts: &[(f32, f32)], poly: &[(f32, f32)]) -> f32 {
@@ -3375,5 +3432,45 @@ mod tests {
         let poly = vec![(0, 0), (4000, 0), (4000, 3000), (0, 3000)];
         let ops = eng.detect_wall_openings(&poly, 0.0, 2.4);
         assert!(ops.iter().any(|o| o.kind == "door" && o.wall_index == 0), "debe detectar puerta cerrada por CNN: {ops:?}");
+    }
+
+    #[test]
+    fn extracts_irregular_u_shape_without_flattening_to_rectangle() {
+        let mut eng = VoxelFusionEngine::new();
+        let ins = |e: &mut VoxelFusionEngine, x: f32, y: f32, z: f32| {
+            let key = VoxelFusionEngine::world_to_voxel(x, y, z);
+            e.voxels.insert(
+                key,
+                VoxelCell {
+                    mean_x: x,
+                    mean_y: y,
+                    mean_z: z,
+                    count: 3,
+                    last_frame: 4,
+                    sem_class: SEM_WALL,
+                    sem_votes: 2,
+                    _pad: 0,
+                },
+            );
+            if y < e.min_y { e.min_y = y; }
+            if y > e.max_y { e.max_y = y; }
+            e.has_bounds = true;
+        };
+
+        // Planta en U (con nicho central superior): (0,0)-(2,0)-(2,2)-(4,2)-(4,0)-(6,0)-(6,4)-(0,4)
+        for yi in 10..=22 {
+            let y = yi as f32 * 0.10;
+            for i in 0..=20 { ins(&mut eng, i as f32 * 0.10, y, 0.0); }
+            for i in 0..=20 { ins(&mut eng, 2.0, y, i as f32 * 0.10); }
+            for i in 20..=40 { ins(&mut eng, i as f32 * 0.10, y, 2.0); }
+            for i in 0..=20 { ins(&mut eng, 4.0, y, i as f32 * 0.10); }
+            for i in 40..=60 { ins(&mut eng, i as f32 * 0.10, y, 0.0); }
+            for i in 0..=40 { ins(&mut eng, 6.0, y, i as f32 * 0.10); }
+            for i in 0..=60 { ins(&mut eng, i as f32 * 0.10, y, 4.0); }
+            for i in 0..=40 { ins(&mut eng, 0.0, y, i as f32 * 0.10); }
+        }
+
+        let poly = eng.extract_closed_perimeter_mm(Some(0.0), Some(2.4));
+        assert!(poly.len() >= 6, "no debe aplanar planta en U a 4 esquinas: poly={poly:?}");
     }
 }

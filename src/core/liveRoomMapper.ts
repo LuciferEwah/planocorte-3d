@@ -8,7 +8,7 @@ import { createModelPreset, type CustomModel, type ModelPresetType, type Point2D
 import { computeFloorAreaM2 } from './webxr';
 
 export type ColumnSampleKind = 'wall' | 'wall_behind_furniture' | 'furniture_occluded' | 'unknown';
-export type RoomShapeKind = 'rect' | 'l_shape' | 'manual' | 'none';
+export type RoomShapeKind = 'rect' | 'l_shape' | 'irregular' | 'manual' | 'none';
 
 export interface WallColumnSample {
   nx: number;
@@ -471,10 +471,82 @@ function meanDistToPolygonEdges(pts: Point2D[], poly: Point2D[]): number {
   return pts.length > 0 ? total / pts.length : 0;
 }
 
+function rdpClosedContour(pts: Point2D[], eps: number): Point2D[] {
+  if (pts.length <= 4) return pts.slice();
+  const closed = pts.concat([{ ...pts[0] }]);
+  const run = (arr: Point2D[]): Point2D[] => {
+    if (arr.length <= 2) return arr;
+    const a = arr[0];
+    const b = arr[arr.length - 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    let maxD = -1;
+    let idx = 0;
+    for (let i = 1; i < arr.length - 1; i++) {
+      const p = arr[i];
+      const t = lenSq > 1e-6 ? clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq, 0, 1) : 0;
+      const d = Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
+      if (d > maxD) {
+        maxD = d;
+        idx = i;
+      }
+    }
+    if (maxD > eps && idx > 0) {
+      return run(arr.slice(0, idx + 1)).slice(0, -1).concat(run(arr.slice(idx)));
+    }
+    return [a, b];
+  };
+  const simp = run(closed);
+  return simp.length > 3 ? simp.slice(0, -1) : pts.slice();
+}
+
+function buildOrthogonalIrregularPolygon(rotPts: Point2D[], snapMm: number): Point2D[] | null {
+  const simplified = rdpClosedContour(rotPts, 180);
+  if (simplified.length < 4 || simplified.length > 16) return null;
+
+  // Enderezar aristas cercanas a horizontal/vertical (<= 18°) y colapsar colineales
+  const snapped: Point2D[] = simplified.map((p) => ({
+    x: Math.round(p.x / snapMm) * snapMm,
+    y: Math.round(p.y / snapMm) * snapMm,
+  }));
+
+  for (let i = 0; i < snapped.length; i++) {
+    const a = snapped[i];
+    const b = snapped[(i + 1) % snapped.length];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 100) continue;
+    const ang = (Math.abs(Math.atan2(dy, dx)) * 180) / Math.PI;
+    if (ang <= 18 || ang >= 162) {
+      const midY = Math.round(((a.y + b.y) * 0.5) / snapMm) * snapMm;
+      a.y = midY;
+      b.y = midY;
+    } else if (Math.abs(ang - 90) <= 18) {
+      const midX = Math.round(((a.x + b.x) * 0.5) / snapMm) * snapMm;
+      a.x = midX;
+      b.x = midX;
+    }
+  }
+
+  // Filtrar vértices casi idénticos o colineales
+  const clean: Point2D[] = [];
+  for (let i = 0; i < snapped.length; i++) {
+    const prev = clean[clean.length - 1];
+    const cur = snapped[i];
+    if (!prev || Math.hypot(cur.x - prev.x, cur.y - prev.y) >= 180) {
+      clean.push(cur);
+    }
+  }
+  if (clean.length < 4 || clean.length > 16) return null;
+  if (computeFloorAreaM2(clean) < 1.0) return null;
+  return clean;
+}
+
 /**
  * Ajusta un conjunto de puntos de pared ruidosos (con picos u oclusiones) a un plano
- * arquitectónico ortogonal limpio: rectángulo de 4 muros o forma en L de 6 muros.
- * Nunca genera estrellas ni auto-intersecciones.
+ * arquitectónico limpio: rectángulo, forma en L o polígono irregular (U, nichos, quiebres).
  */
 export function fitArchitecturalRoomPolygon(
   wallPointsWorld: Point2D[],
@@ -482,7 +554,7 @@ export function fitArchitecturalRoomPolygon(
 ): {
   worldPolygon: Point2D[];
   normalizedPolygon: Point2D[];
-  shapeKind: 'rect' | 'l_shape';
+  shapeKind: 'rect' | 'l_shape' | 'irregular';
   dominantAngleRad: number;
 } {
   if (wallPointsWorld.length < 3) {
@@ -581,7 +653,7 @@ export function fitArchitecturalRoomPolygon(
     { x: maxU, y: maxV },
     { x: minU, y: maxV },
   ];
-  let bestShape: 'rect' | 'l_shape' = 'rect';
+  let bestShape: 'rect' | 'l_shape' | 'irregular' = 'rect';
   const rectErr = meanDistToPolygonEdges(rotPts, bestPoly);
   let bestErr = rectErr;
 
@@ -664,6 +736,19 @@ export function fitArchitecturalRoomPolygon(
         bestErr = lErr;
         bestPoly = candidate;
         bestShape = 'l_shape';
+      }
+    }
+  }
+
+  // 5) Habitaciones irregulares (forma U, nichos, pilares salientes o closets empotrados)
+  if (rotPts.length >= 12 && bestErr > 160) {
+    const irregular = buildOrthogonalIrregularPolygon(rotPts, snapMm);
+    if (irregular) {
+      const irrErr = meanDistToPolygonEdges(rotPts, irregular);
+      if (irrErr <= bestErr * 0.78) {
+        bestErr = irrErr;
+        bestPoly = irregular;
+        bestShape = 'irregular';
       }
     }
   }

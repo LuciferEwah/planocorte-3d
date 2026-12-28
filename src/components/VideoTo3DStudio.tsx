@@ -1,0 +1,262 @@
+import { useRef, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Film, Ruler, Upload, X } from 'lucide-react';
+import {
+  calibrateVideoReportByWall,
+  processVideoFileTo3D,
+  type VideoTo3DReport,
+} from '../core/videoTo3D';
+import type { Point2D } from '../core/types';
+
+interface VideoTo3DStudioProps {
+  initialCeilingHeightMm: number;
+  onCancel: () => void;
+  onApply: (payload: {
+    name: string;
+    vertices: Point2D[];
+    ceilingHeightMm: number;
+    meshObjText?: string;
+  }) => void;
+}
+
+export function VideoTo3DStudio({
+  initialCeilingHeightMm,
+  onCancel,
+  onApply,
+}: VideoTo3DStudioProps) {
+  const [spaceName, setSpaceName] = useState('Video 3D');
+  const [cameraHeightM, setCameraHeightM] = useState('1.50');
+  const [ceilingM, setCeilingM] = useState(((initialCeilingHeightMm || 2400) / 1000).toFixed(2));
+  const [busy, setBusy] = useState(false);
+  const [progressStage, setProgressStage] = useState('');
+  const [progressPct, setProgressPct] = useState(0);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [report, setReport] = useState<VideoTo3DReport | null>(null);
+  const [calibWallM, setCalibWallM] = useState('');
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleFile = async (file: File | null) => {
+    if (!file) return;
+    setErrorMsg(null);
+    setReport(null);
+    setBusy(true);
+    setProgressPct(5);
+    setProgressStage('Analizando video localmente...');
+    try {
+      const camMm = Math.round((Number(cameraHeightM.replace(',', '.')) || 1.5) * 1000);
+      const ceilMm = Math.round((Number(ceilingM.replace(',', '.')) || 2.4) * 1000);
+      const res = await processVideoFileTo3D(
+        file,
+        { cameraHeightMm: camMm, ceilingHeightMm: ceilMm },
+        (stage, pct) => {
+          setProgressStage(stage);
+          setProgressPct(pct);
+        }
+      );
+      setReport(res);
+      if (res.vertices.length >= 2) {
+        const lenM = Math.hypot(res.vertices[1].x - res.vertices[0].x, res.vertices[1].y - res.vertices[0].y) / 1000;
+        setCalibWallM(lenM.toFixed(2));
+      }
+      setSpaceName(file.name.replace(/\.[^.]+$/, '').slice(0, 28) || 'Video 3D');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo procesar el video.');
+    } finally {
+      setBusy(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleCalibrate = () => {
+    if (!report) return;
+    const m = Number(calibWallM.replace(',', '.'));
+    if (!Number.isFinite(m) || m < 0.4) return;
+    setReport(calibrateVideoReportByWall(report, 0, m));
+  };
+
+  const previewSvg = (() => {
+    if (!report || report.vertices.length < 3) return null;
+    const xs = report.vertices.map((p) => p.x);
+    const ys = report.vertices.map((p) => p.y);
+    const minX = Math.min(...xs);
+    const minY = Math.min(...ys);
+    const w = Math.max(500, Math.max(...xs) - minX);
+    const h = Math.max(500, Math.max(...ys) - minY);
+    const pad = Math.max(400, Math.max(w, h) * 0.16);
+    return {
+      vb: `${minX - pad} ${minY - pad} ${w + pad * 2} ${h + pad * 2}`,
+      pts: report.vertices.map((p) => `${p.x},${p.y}`).join(' '),
+      strokeW: Math.max(40, Math.max(w, h) * 0.018),
+    };
+  })();
+
+  return (
+    <div className="card video3d-card">
+      <div className="card-header between">
+        <div>
+          <h2 className="panel-title">Video a 3D (Local, sin servidor)</h2>
+          <span className="muted-text">
+            Inspirado en <code>Srijjit-V/video-to-3d</code>: frames nítidos, consenso 2+ vistas y rangos de confianza reales.
+          </span>
+        </div>
+        <button type="button" className="measure-icon-btn small" onClick={onCancel} aria-label="Volver">
+          <X size={16} />
+        </button>
+      </div>
+
+      <div className="grid-2">
+        <label className="field">
+          <span>Altura cámara (m)</span>
+          <input
+            type="number"
+            min={0.6}
+            max={2.2}
+            step={0.05}
+            value={cameraHeightM}
+            onChange={(e) => setCameraHeightM(e.target.value)}
+            disabled={busy}
+          />
+        </label>
+        <label className="field">
+          <span>Altura cielo (m)</span>
+          <input
+            type="number"
+            min={1.8}
+            max={5.0}
+            step={0.05}
+            value={ceilingM}
+            onChange={(e) => setCeilingM(e.target.value)}
+            disabled={busy}
+          />
+        </label>
+      </div>
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="video/*"
+        style={{ display: 'none' }}
+        onChange={(e) => void handleFile(e.target.files?.[0] ?? null)}
+      />
+
+      <button
+        type="button"
+        className="btn-scanner-start full-width"
+        disabled={busy}
+        onClick={() => fileInputRef.current?.click()}
+      >
+        {busy ? <Film size={17} /> : <Upload size={17} />}
+        {busy ? 'Procesando en tu dispositivo...' : 'Elegir video recorrido (.mp4 / .mov / .webm)'}
+      </button>
+
+      {busy && (
+        <div className="video3d-progress">
+          <div className="video3d-progress-bar">
+            <div className="video3d-progress-fill" style={{ width: `${progressPct}%` }} />
+          </div>
+          <span className="muted-text">{progressStage} ({progressPct}%)</span>
+        </div>
+      )}
+
+      {errorMsg && <p className="scanner-status-note">{errorMsg}</p>}
+
+      {report && (
+        <div className="video3d-report">
+          <div className="video3d-badge-row">
+            <span className={`conf-badge ${report.confidenceLabel}`}>
+              <CheckCircle2 size={13} /> Confianza {report.confidenceLabel} ({report.confidenceScore}/100)
+            </span>
+            <span className="measure-pill mono">
+              {report.keyframesUsed} frames · {report.fusedPointsCount} pts 3D · {report.coveragePct}%
+            </span>
+          </div>
+
+          {previewSvg && (
+            <svg viewBox={previewSvg.vb} className="calib-preview-svg">
+              <polygon
+                points={previewSvg.pts}
+                fill="rgba(56, 189, 248, 0.16)"
+                stroke="#38bdf8"
+                strokeWidth={previewSvg.strokeW}
+                strokeLinejoin="round"
+              />
+              <line
+                x1={report.vertices[0].x}
+                y1={report.vertices[0].y}
+                x2={report.vertices[1].x}
+                y2={report.vertices[1].y}
+                stroke="#22c55e"
+                strokeWidth={previewSvg.strokeW * 1.4}
+              />
+            </svg>
+          )}
+
+          <div className="video3d-metrics">
+            <div>
+              <strong>Ancho:</strong> {report.widthM.toFixed(2)} m{' '}
+              <span className="muted-text">({report.widthRangeM[0]}–{report.widthRangeM[1]} m)</span>
+            </div>
+            <div>
+              <strong>Largo:</strong> {report.depthM.toFixed(2)} m{' '}
+              <span className="muted-text">({report.depthRangeM[0]}–{report.depthRangeM[1]} m)</span>
+            </div>
+            <div>
+              <strong>Área:</strong> {report.areaM2} m²{' '}
+              <span className="muted-text">({report.areaRangeM2[0]}–{report.areaRangeM2[1]} m²)</span>
+            </div>
+          </div>
+
+          {report.warnings.length > 0 && (
+            <div className="video3d-warnings">
+              {report.warnings.map((w, i) => (
+                <div key={i} className="video3d-warn-row">
+                  <AlertTriangle size={13} /> <span>{w}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="sketcher-inline-edit">
+            <Ruler size={14} />
+            <span>Muro verde (m):</span>
+            <input
+              type="number"
+              min={0.4}
+              max={40}
+              step={0.05}
+              value={calibWallM}
+              onChange={(e) => setCalibWallM(e.target.value)}
+            />
+            <button type="button" className="btn-secondary" onClick={handleCalibrate}>
+              Calibrar
+            </button>
+          </div>
+
+          <label className="field">
+            <span>Nombre del espacio</span>
+            <input type="text" value={spaceName} onChange={(e) => setSpaceName(e.target.value)} />
+          </label>
+
+          <button
+            type="button"
+            className="btn-finish-green full-width"
+            onClick={() =>
+              onApply({
+                name: spaceName.trim() || 'Video 3D',
+                vertices: report.vertices,
+                ceilingHeightMm: report.ceilingHeightMm,
+                meshObjText: report.meshObjText,
+              })
+            }
+          >
+            Abrir plano + nube 3D ({report.areaM2} m²)
+          </button>
+        </div>
+      )}
+
+      <p className="muted-text">
+        Privacidad total: tu video se procesa <strong>100% en tu teléfono/PC</strong> y nunca se sube a ningún servidor.
+      </p>
+    </div>
+  );
+}
