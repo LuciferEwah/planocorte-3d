@@ -76,8 +76,8 @@ jobs:
             -o android/app/src/main/assets/ai_models/segformer_b0_ade_q.onnx \
             "https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512/resolve/main/onnx/model_quantized.onnx"
           curl -fL --retry 3 --retry-delay 2 \
-            -o android/app/src/main/assets/ai_models/depth_anything_v2_small_int8.onnx \
-            "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_int8.onnx"
+            -o android/app/src/main/assets/ai_models/depth_anything_v2_metric_indoor_q.onnx \
+            "https://huggingface.co/Rishabh12j/depth-anything-v2-metric-indoor-small-ONNX/resolve/main/onnx/model_quantized.onnx"
           ls -lh android/app/src/main/assets/ai_models/
 
       - name: Build Debug APK

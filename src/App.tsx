@@ -592,7 +592,7 @@ export function App() {
             <h1>PlanoCorte 3D</h1>
             <span className="brand-sub">
               {project.room.name}
-              {roomAreaM2 > 0 ? ` · ${roomAreaM2} m²` : ''} · v0.13.1
+              {roomAreaM2 > 0 ? ` · ${roomAreaM2} m²` : ''} · v0.13.2
             </span>
           </div>
         </div>
@@ -949,6 +949,8 @@ export function App() {
                         selectedModelId={selectedModelId}
                         scanFootprint2D={scanFootprint2D}
                         scanTransform={scanTransform}
+                        measureUnit={measureUnit}
+                        onChangeMeasureUnit={setMeasureUnit}
                         onSelectModel={setSelectedModelId}
                         onAddModel={handleAddModel}
                         onUpdateModel={handleUpdateModel}

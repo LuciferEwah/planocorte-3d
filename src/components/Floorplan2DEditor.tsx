@@ -2,6 +2,9 @@ import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointer
 import { Lock, Plus, Redo2, Ruler, Sparkles, Trash2, Undo2, Unlock, X } from 'lucide-react';
 import {
   clampModelPositionToRoom,
+  computeModelClearances,
+  computeRoomFreeSpaceZones,
+  formatDetailLength,
   formatMeasureInput,
   formatWallLength,
   getModelFootprintCorners,
@@ -10,6 +13,8 @@ import {
   removeCollinearRoomVertices,
   resizeRoomWallWithLocks,
   resizeSingleWallOnly,
+  type DetailMeasureUnit,
+  type FreeSpaceZone,
   type MeasureUnit,
 } from '../core/roomBounds';
 import { computeFloorAreaM2, computeWallLengthsMm, snapToGridMm } from '../core/webxr';
@@ -28,6 +33,10 @@ interface Floorplan2DEditorProps {
   scanTransform?: ScanTransform;
   measureUnit?: MeasureUnit;
   onChangeMeasureUnit?: (unit: MeasureUnit) => void;
+  spaceOverlayMode?: 'zones' | 'total';
+  selectedZoneId?: string | null;
+  onSelectZone?: (zone: FreeSpaceZone | null) => void;
+  detailUnit?: DetailMeasureUnit;
   canUndo?: boolean;
   canRedo?: boolean;
   onUndo?: () => void;
@@ -87,6 +96,10 @@ export function Floorplan2DEditor({
   scanTransform,
   measureUnit: propUnit,
   onChangeMeasureUnit,
+  spaceOverlayMode = 'zones',
+  selectedZoneId = null,
+  onSelectZone,
+  detailUnit,
   canUndo = false,
   canRedo = false,
   onUndo,
@@ -117,6 +130,18 @@ export function Floorplan2DEditor({
   const bounds = useMemo(() => getRoomBounds(room), [room]);
   const wallLengths = useMemo(() => computeWallLengthsMm(room.vertices), [room.vertices]);
   const areaM2 = useMemo(() => computeFloorAreaM2(room.vertices), [room.vertices]);
+  const activeDetailUnit: DetailMeasureUnit = detailUnit ?? unit;
+  const freeSpaceReport = useMemo(
+    () => (mode === 'models' ? computeRoomFreeSpaceZones(room, models) : null),
+    [mode, room, models]
+  );
+  const selectedClearances = useMemo(
+    () =>
+      mode === 'models' && selectedModelId
+        ? computeModelClearances(room, models, selectedModelId)
+        : null,
+    [mode, room, models, selectedModelId]
+  );
   const collinearVertices = useMemo(
     () => removeCollinearRoomVertices(room.vertices),
     [room.vertices]
@@ -578,6 +603,66 @@ export function Floorplan2DEditor({
           );
         })}
 
+        {/* Zonas libres subdivididas en modo muebles */}
+        {mode === 'models' &&
+          spaceOverlayMode !== 'total' &&
+          freeSpaceReport?.zones.map((z) => {
+            const isSelZone = selectedZoneId === z.id;
+            const showLabel = z.widthMm >= 340 && z.depthMm >= 300;
+            const dimLabel = `${formatDetailLength(z.widthMm, activeDetailUnit)}×${formatDetailLength(
+              z.depthMm,
+              activeDetailUnit
+            )}`;
+            return (
+              <g
+                key={z.id}
+                style={{ cursor: onSelectZone ? 'pointer' : undefined }}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={() => onSelectZone?.(isSelZone ? null : z)}
+              >
+                <rect
+                  x={z.xMm + 12}
+                  y={z.yMm + 12}
+                  width={Math.max(40, z.widthMm - 24)}
+                  height={Math.max(40, z.depthMm - 24)}
+                  rx={36}
+                  fill={isSelZone ? 'rgba(16, 185, 129, 0.24)' : 'rgba(16, 185, 129, 0.09)'}
+                  stroke={isSelZone ? '#34d399' : 'rgba(16, 185, 129, 0.65)'}
+                  strokeWidth={isSelZone ? 26 : 16}
+                  strokeDasharray="60 40"
+                />
+                {showLabel && (
+                  <g pointerEvents="none">
+                    <text
+                      x={z.centerXMm}
+                      y={z.depthMm >= 520 ? z.centerZMm - labelSize * 0.34 : z.centerZMm}
+                      fill="#6ee7b7"
+                      fontSize={Math.max(66, Math.round(labelSize * 0.56))}
+                      fontWeight="700"
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                    >
+                      {dimLabel}
+                    </text>
+                    {z.depthMm >= 520 && (
+                      <text
+                        x={z.centerXMm}
+                        y={z.centerZMm + labelSize * 0.36}
+                        fill="#a7f3d0"
+                        fontSize={Math.max(58, Math.round(labelSize * 0.48))}
+                        fontWeight="600"
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                      >
+                        {`${z.areaM2.toFixed(2).replace('.', ',')} m²`}
+                      </text>
+                    )}
+                  </g>
+                )}
+              </g>
+            );
+          })}
+
         {models.map((m) => {
           const corners = getFootprintCorners(m);
           const isSelected = selectedModelId === m.id;
@@ -621,6 +706,61 @@ export function Floorplan2DEditor({
           );
         })}
 
+        {/* Líneas de distancia libre (4 lados) desde el mueble seleccionado */}
+        {mode === 'models' &&
+          selectedClearances &&
+          ([
+            selectedClearances.left,
+            selectedClearances.right,
+            selectedClearances.top,
+            selectedClearances.bottom,
+          ] as const).map((ray, rIdx) => {
+            if (ray.distanceMm < 25) return null;
+            const tight = ray.distanceMm < 600;
+            const stroke = tight ? '#f59e0b' : '#34d399';
+            const mx = (ray.from.x + ray.to.x) * 0.5;
+            const my = (ray.from.y + ray.to.y) * 0.5;
+            const txt = formatDetailLength(ray.distanceMm, activeDetailUnit);
+            const pW = Math.max(460, labelSize * 3.1);
+            const pH = Math.max(150, labelSize * 0.98);
+            return (
+              <g key={`clr-${rIdx}`} pointerEvents="none">
+                <line
+                  x1={ray.from.x}
+                  y1={ray.from.y}
+                  x2={ray.to.x}
+                  y2={ray.to.y}
+                  stroke={stroke}
+                  strokeWidth={20}
+                  strokeDasharray="48 32"
+                />
+                <circle cx={ray.from.x} cy={ray.from.y} r={32} fill={stroke} />
+                <circle cx={ray.to.x} cy={ray.to.y} r={32} fill={stroke} />
+                <rect
+                  x={mx - pW * 0.5}
+                  y={my - pH * 0.5}
+                  width={pW}
+                  height={pH}
+                  rx={pH * 0.5}
+                  fill="rgba(2, 6, 23, 0.92)"
+                  stroke={stroke}
+                  strokeWidth={14}
+                />
+                <text
+                  x={mx}
+                  y={my}
+                  fill={stroke}
+                  fontSize={Math.max(66, Math.round(labelSize * 0.58))}
+                  fontWeight="700"
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                >
+                  {txt}
+                </text>
+              </g>
+            );
+          })}
+
         {room.vertices.map((a, i) => {
           const b = room.vertices[(i + 1) % room.vertices.length];
           const mx = (a.x + b.x) / 2;
@@ -629,7 +769,10 @@ export function Floorplan2DEditor({
           const isLocked = lockedWalls.includes(i);
           const pillW = Math.max(isLocked ? 860 : 760, labelSize * (isLocked ? 5.7 : 5.0));
           const pillH = Math.max(240, labelSize * 1.55);
-          const wallLabel = formatWallLength(wallLengths[i], unit);
+          const wallLabel =
+            mode === 'models'
+              ? formatDetailLength(wallLengths[i], activeDetailUnit)
+              : formatWallLength(wallLengths[i], unit);
           const pillText = isLocked ? `🔒 ${wallLabel}` : wallLabel;
           return (
             <g key={`lbl-${i}`}>

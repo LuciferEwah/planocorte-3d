@@ -39,29 +39,32 @@ public class ARCoreNeuralEngine implements AutoCloseable {
     private static final String SEG_URL =
         "https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512/resolve/main/onnx/model_quantized.onnx";
 
-    private static final String DEPTH_ASSET = "ai_models/depth_anything_v2_small_int8.onnx";
-    private static final String DEPTH_FILE = "depth_anything_v2_small_int8.onnx";
+    private static final String DEPTH_ASSET = "ai_models/depth_anything_v2_metric_indoor_q.onnx";
+    private static final String DEPTH_FILE = "depth_anything_v2_metric_indoor_q.onnx";
     private static final String DEPTH_URL =
-        "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_int8.onnx";
+        "https://huggingface.co/Rishabh12j/depth-anything-v2-metric-indoor-small-ONNX/resolve/main/onnx/model_quantized.onnx";
+    private static final boolean DEPTH_IS_METRIC = true;
 
     private static final float[] MEAN = new float[]{0.485f, 0.456f, 0.406f};
     private static final float[] STD = new float[]{0.229f, 0.224f, 0.225f};
 
     public static class NeuralResult {
-        public final float[] depthSensorUv; // null si depth no corrió
+        public final float[] depthSensorUv; // null si depth no corrió (en metros inversos 1/z si es métrico)
         public final int ndW;
         public final int ndH;
         public final byte[] semSensorUv;    // null si seg no corrió
         public final int semW;
         public final int semH;
+        public final float centerDepthMeters;
 
-        NeuralResult(float[] depthSensorUv, int ndW, int ndH, byte[] semSensorUv, int semW, int semH) {
+        NeuralResult(float[] depthSensorUv, int ndW, int ndH, byte[] semSensorUv, int semW, int semH, float centerDepthMeters) {
             this.depthSensorUv = depthSensorUv;
             this.ndW = ndW;
             this.ndH = ndH;
             this.semSensorUv = semSensorUv;
             this.semW = semW;
             this.semH = semH;
+            this.centerDepthMeters = centerDepthMeters;
         }
     }
 
@@ -235,6 +238,7 @@ public class ARCoreNeuralEngine implements AutoCloseable {
         float[] depthOut = null;
         int outNdW = 0;
         int outNdH = 0;
+        float centerDepthM = 0f;
         if (depthReady && depthSession != null) {
             try {
                 fillNchwTensor(uprightRgb, rgbW, rgbH, depthInputBuf, depthW, depthH);
@@ -258,6 +262,36 @@ public class ARCoreNeuralEngine implements AutoCloseable {
                         if (oh > 0 && ow > 0 && fb.remaining() >= oh * ow) {
                             float[] uprightDepth = new float[oh * ow];
                             fb.get(uprightDepth, 0, oh * ow);
+                            if (DEPTH_IS_METRIC) {
+                                // Extraer mediana central métrica (metros) y convertir a metros inversos 1/z para Rust
+                                float[] patch = new float[25];
+                                int pCount = 0;
+                                int cx = ow / 2;
+                                int cy = Math.round(oh * 0.44f);
+                                for (int dy = -2; dy <= 2; dy++) {
+                                    for (int dx = -2; dx <= 2; dx++) {
+                                        int px = Math.max(0, Math.min(ow - 1, cx + dx));
+                                        int py = Math.max(0, Math.min(oh - 1, cy + dy));
+                                        float val = uprightDepth[py * ow + px];
+                                        if (Float.isFinite(val) && val >= 0.25f && val <= 12.0f) {
+                                            patch[pCount++] = val;
+                                        }
+                                    }
+                                }
+                                if (pCount > 0) {
+                                    java.util.Arrays.sort(patch, 0, pCount);
+                                    centerDepthM = patch[pCount / 2];
+                                }
+                                for (int k = 0; k < uprightDepth.length; k++) {
+                                    float z = uprightDepth[k];
+                                    if (Float.isFinite(z) && z >= 0.2f) {
+                                        float zClamped = Math.max(0.25f, Math.min(12.0f, z));
+                                        uprightDepth[k] = 1.0f / zClamped;
+                                    } else {
+                                        uprightDepth[k] = Float.NaN;
+                                    }
+                                }
+                            }
                             // Redimensionar/des-rotar a resolución ágil <= 128 px para fusión rápida en Rust
                             int targetW = (sensorRotationCw == 90 || sensorRotationCw == 270) ? Math.min(128, oh) : Math.min(128, ow);
                             int targetH = (sensorRotationCw == 90 || sensorRotationCw == 270) ? Math.min(128, ow) : Math.min(128, oh);
@@ -273,7 +307,7 @@ public class ARCoreNeuralEngine implements AutoCloseable {
         }
 
         if (semOut == null && depthOut == null) return null;
-        return new NeuralResult(depthOut, outNdW, outNdH, semOut, outSemW, outSemH);
+        return new NeuralResult(depthOut, outNdW, outNdH, semOut, outSemW, outSemH, centerDepthM);
     }
 
     private static int mapAde20kToSemantic(int cls) {

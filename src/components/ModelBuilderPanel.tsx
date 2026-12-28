@@ -1,9 +1,20 @@
-import { useMemo } from 'react';
-import { AlertTriangle, Anchor, Copy, Plus, RotateCw, Scale, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Anchor, Copy, Maximize2, Plus, RotateCw, Scale, Trash2 } from 'lucide-react';
 import { Floorplan2DEditor } from './Floorplan2DEditor';
 import { checkModelRoomWarnings, generateModelPieces } from '../core/modelGenerator';
 import { analyzeModelPhysics, WALL_SUBSTRATES, WALL_SUBSTRATE_ORDER } from '../core/physicsEngine';
-import { clampModelPositionToRoom, getRoomBounds } from '../core/roomBounds';
+import {
+  clampModelPositionToRoom,
+  computeModelClearances,
+  computeRoomFreeSpaceZones,
+  formatDetailInput,
+  formatDetailLength,
+  getRoomBounds,
+  parseDetailInputToMm,
+  type DetailMeasureUnit,
+  type FreeSpaceZone,
+  type MeasureUnit,
+} from '../core/roomBounds';
 import {
   ALL_MODEL_TYPES,
   createModelPreset,
@@ -25,10 +36,73 @@ interface ModelBuilderPanelProps {
   selectedModelId: string | null;
   scanFootprint2D?: Point2D[];
   scanTransform?: ScanTransform;
+  measureUnit?: MeasureUnit;
+  onChangeMeasureUnit?: (unit: MeasureUnit) => void;
   onSelectModel: (id: string | null) => void;
   onAddModel: (model: CustomModel) => void;
   onUpdateModel: (model: CustomModel) => void;
   onDeleteModel: (id: string) => void;
+}
+
+function UnitDimensionInput({
+  valueMm,
+  unit,
+  minMm,
+  maxMm,
+  stepMm = 10,
+  onCommitMm,
+  ariaLabel,
+}: {
+  valueMm: number;
+  unit: DetailMeasureUnit;
+  minMm: number;
+  maxMm: number;
+  stepMm?: number;
+  onCommitMm: (mm: number) => void;
+  ariaLabel?: string;
+}) {
+  const [draft, setDraft] = useState(() => formatDetailInput(valueMm, unit));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) setDraft(formatDetailInput(valueMm, unit));
+  }, [valueMm, unit, focused]);
+
+  const commit = (raw: string) => {
+    const parsed = parseDetailInputToMm(raw, unit, minMm, maxMm);
+    if (parsed !== null) {
+      onCommitMm(parsed);
+      setDraft(formatDetailInput(parsed, unit));
+    } else {
+      setDraft(formatDetailInput(valueMm, unit));
+    }
+  };
+
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      aria-label={ariaLabel}
+      value={draft}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => {
+        setFocused(false);
+        commit(draft);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.currentTarget.blur();
+        } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          const delta = e.key === 'ArrowUp' ? stepMm : -stepMm;
+          const next = Math.max(minMm, Math.min(maxMm, Math.round(valueMm + delta)));
+          onCommitMm(next);
+          setDraft(formatDetailInput(next, unit));
+        }
+      }}
+    />
+  );
 }
 
 export function ModelBuilderPanel({
@@ -37,14 +111,39 @@ export function ModelBuilderPanel({
   selectedModelId,
   scanFootprint2D = [],
   scanTransform,
+  measureUnit,
+  onChangeMeasureUnit,
   onSelectModel,
   onAddModel,
   onUpdateModel,
   onDeleteModel,
 }: ModelBuilderPanelProps) {
+  const [useMmOverride, setUseMmOverride] = useState(false);
+  const [spaceOverlayMode, setSpaceOverlayMode] = useState<'zones' | 'total'>('zones');
+  const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null);
+  const detailUnit: DetailMeasureUnit = useMmOverride ? 'mm' : (measureUnit ?? 'cm');
+
+  const handleSetDetailUnit = (next: DetailMeasureUnit) => {
+    if (next === 'mm') {
+      setUseMmOverride(true);
+    } else {
+      setUseMmOverride(false);
+      onChangeMeasureUnit?.(next);
+    }
+  };
+
   const selected = models.find((m) => m.id === selectedModelId) ?? models[0] ?? null;
   const warnings = useMemo(() => checkModelRoomWarnings(room, models), [room, models]);
   const warningModelIds = useMemo(() => new Set(warnings.map((w) => w.modelId)), [warnings]);
+  const freeSpace = useMemo(() => computeRoomFreeSpaceZones(room, models), [room, models]);
+  const selectedClearances = useMemo(
+    () => (selected ? computeModelClearances(room, models, selected.id) : null),
+    [room, models, selected]
+  );
+  const selectedZone: FreeSpaceZone | null = useMemo(
+    () => (selectedZoneId ? freeSpace.zones.find((z) => z.id === selectedZoneId) ?? null : null),
+    [freeSpace.zones, selectedZoneId]
+  );
   const pieceCountById = useMemo(
     () => new Map(models.map((m) => [m.id, generateModelPieces(m).length])),
     [models]
@@ -195,7 +294,87 @@ export function ModelBuilderPanel({
       )}
 
       <div className="card">
-        <strong>Distribución en planta (arrastra los muebles)</strong>
+        <div className="card-header between">
+          <strong>Distribución en planta</strong>
+          <div className="unit-toggle" role="group" aria-label="Vista de espacio libre">
+            <button
+              type="button"
+              className={`unit-toggle-btn ${spaceOverlayMode === 'zones' ? 'active' : ''}`}
+              onClick={() => setSpaceOverlayMode('zones')}
+            >
+              Subdividir zonas
+            </button>
+            <button
+              type="button"
+              className={`unit-toggle-btn ${spaceOverlayMode === 'total' ? 'active' : ''}`}
+              onClick={() => {
+                setSpaceOverlayMode('total');
+                setSelectedZoneId(null);
+              }}
+            >
+              Zona total
+            </button>
+          </div>
+        </div>
+
+        <div className="space-stats-bar">
+          <span>
+            <strong>Total:</strong> {freeSpace.roomAreaM2.toFixed(2).replace('.', ',')} m²
+          </span>
+          <span>
+            <strong>Muebles:</strong> {freeSpace.occupiedAreaM2.toFixed(2).replace('.', ',')} m²
+          </span>
+          <span>
+            <strong>Libre:</strong> {freeSpace.freeAreaM2.toFixed(2).replace('.', ',')} m² ({freeSpace.freePct}%)
+          </span>
+        </div>
+
+        {selected && selectedClearances && (
+          <div className="clearance-chips-row">
+            <span className={`clearance-chip ${selectedClearances.left.distanceMm < 600 ? 'tight' : ''}`}>
+              ← {formatDetailLength(selectedClearances.left.distanceMm, detailUnit)}
+            </span>
+            <span className={`clearance-chip ${selectedClearances.right.distanceMm < 600 ? 'tight' : ''}`}>
+              → {formatDetailLength(selectedClearances.right.distanceMm, detailUnit)}
+            </span>
+            <span className={`clearance-chip ${selectedClearances.top.distanceMm < 600 ? 'tight' : ''}`}>
+              ↑ {formatDetailLength(selectedClearances.top.distanceMm, detailUnit)}
+            </span>
+            <span className={`clearance-chip ${selectedClearances.bottom.distanceMm < 600 ? 'tight' : ''}`}>
+              ↓ {formatDetailLength(selectedClearances.bottom.distanceMm, detailUnit)}
+            </span>
+            <span className="clearance-chip">
+              Cielo: {formatDetailLength(selectedClearances.ceilingGapMm, detailUnit)}
+            </span>
+            {(selectedClearances.left.distanceMm + selectedClearances.right.distanceMm >= 50 ||
+              selectedClearances.top.distanceMm + selectedClearances.bottom.distanceMm >= 50) && (
+              <button
+                type="button"
+                className="chip-btn"
+                onClick={() => {
+                  const rot = ((selected.rotationDeg % 180) + 180) % 180;
+                  const isRot90 = Math.abs(rot - 90) <= 25;
+                  if (!isRot90) {
+                    const addX = selectedClearances.left.distanceMm + selectedClearances.right.distanceMm;
+                    if (addX < 20) return;
+                    const newW = Math.min(5000, selected.widthMm + addX);
+                    const shiftX = (selectedClearances.right.distanceMm - selectedClearances.left.distanceMm) * 0.5;
+                    onUpdateModel(clampModel({ ...selected, widthMm: newW, posXMm: Math.round(selected.posXMm + shiftX) }));
+                  } else {
+                    const addZ = selectedClearances.top.distanceMm + selectedClearances.bottom.distanceMm;
+                    if (addZ < 20) return;
+                    const newW = Math.min(5000, selected.widthMm + addZ);
+                    const shiftZ = (selectedClearances.bottom.distanceMm - selectedClearances.top.distanceMm) * 0.5;
+                    onUpdateModel(clampModel({ ...selected, widthMm: newW, posZMm: Math.round(selected.posZMm + shiftZ) }));
+                  }
+                }}
+              >
+                <Maximize2 size={12} /> Llenar ancho libre
+              </button>
+            )}
+          </div>
+        )}
+
         <Floorplan2DEditor
           mode="models"
           room={room}
@@ -204,10 +383,62 @@ export function ModelBuilderPanel({
           warningModelIds={warningModelIds}
           scanFootprint2D={scanFootprint2D}
           scanTransform={scanTransform}
+          spaceOverlayMode={spaceOverlayMode}
+          selectedZoneId={selectedZoneId}
+          onSelectZone={(z) => setSelectedZoneId(z?.id ?? null)}
+          detailUnit={detailUnit}
           onSelectModel={onSelectModel}
           onMoveModel={handleMoveModel}
           onRotateModel90={handleRotateModel90}
         />
+
+        {selected && selectedZone && (
+          <div className="zone-action-bar">
+            <span>
+              <strong>Zona libre:</strong> {formatDetailLength(selectedZone.widthMm, detailUnit)} ×{' '}
+              {formatDetailLength(selectedZone.depthMm, detailUnit)} ({selectedZone.areaM2.toFixed(2).replace('.', ',')} m²)
+            </span>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn-secondary compact"
+                onClick={() => {
+                  onUpdateModel(
+                    clampModel({
+                      ...selected,
+                      posXMm: selectedZone.centerXMm,
+                      posZMm: selectedZone.centerZMm,
+                    })
+                  );
+                }}
+              >
+                Mover aquí
+              </button>
+              <button
+                type="button"
+                className="btn-primary compact"
+                onClick={() => {
+                  const rot = ((selected.rotationDeg % 180) + 180) % 180;
+                  const isRot90 = Math.abs(rot - 90) <= 25;
+                  const nextW = Math.max(200, Math.min(5000, isRot90 ? selectedZone.depthMm : selectedZone.widthMm));
+                  const nextD = Math.max(60, Math.min(2000, isRot90 ? selectedZone.widthMm : selectedZone.depthMm));
+                  onUpdateModel(
+                    clampModel({
+                      ...selected,
+                      widthMm: nextW,
+                      depthMm: nextD,
+                      posXMm: selectedZone.centerXMm,
+                      posZMm: selectedZone.centerZMm,
+                    })
+                  );
+                  setSelectedZoneId(null);
+                }}
+              >
+                Ajustar a zona
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {models.length > 0 && (
@@ -229,7 +460,8 @@ export function ModelBuilderPanel({
                       {m.name} {warningModelIds.has(m.id) ? '⚠' : ''}
                     </div>
                     <div className="model-item-sub">
-                      {MODEL_TYPE_META[m.type].label} · {m.widthMm}×{m.heightMm}×{m.depthMm} mm ·{' '}
+                      {MODEL_TYPE_META[m.type].label} · {formatDetailLength(m.widthMm, detailUnit)} ×{' '}
+                      {formatDetailLength(m.heightMm, detailUnit)} × {formatDetailLength(m.depthMm, detailUnit)} ·{' '}
                       {count} piezas
                     </div>
                   </div>
@@ -250,6 +482,18 @@ export function ModelBuilderPanel({
           <div className="card-header between">
             <strong>Editando: {selected.name}</strong>
             <div className="row-actions">
+              <div className="unit-toggle" role="group" aria-label="Unidad del mueble">
+                {(['cm', 'm', 'mm'] as const).map((u) => (
+                  <button
+                    key={u}
+                    type="button"
+                    className={`unit-toggle-btn ${detailUnit === u ? 'active' : ''}`}
+                    onClick={() => handleSetDetailUnit(u)}
+                  >
+                    {u}
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
                 className="icon-subtle-btn"
@@ -350,38 +594,39 @@ export function ModelBuilderPanel({
 
           <div className="grid-2">
             <label className="field">
-              <span>Ancho (mm)</span>
-              <input
-                type="number"
-                min={200}
-                max={5000}
-                step={10}
-                value={selected.widthMm}
-                onChange={(e) => updateField('widthMm', Math.max(200, Number(e.target.value) || 200))}
+              <span>Ancho ({detailUnit})</span>
+              <UnitDimensionInput
+                valueMm={selected.widthMm}
+                unit={detailUnit}
+                minMm={200}
+                maxMm={5000}
+                stepMm={detailUnit === 'm' ? 50 : 10}
+                onCommitMm={(mm) => updateField('widthMm', mm)}
+                ariaLabel={`Ancho en ${detailUnit}`}
               />
             </label>
             <label className="field">
-              <span>Alto (mm)</span>
-              <input
-                type="number"
-                min={200}
-                max={4000}
-                step={10}
-                value={selected.heightMm}
-                onChange={(e) =>
-                  updateField('heightMm', Math.max(200, Number(e.target.value) || 200))
-                }
+              <span>Alto ({detailUnit})</span>
+              <UnitDimensionInput
+                valueMm={selected.heightMm}
+                unit={detailUnit}
+                minMm={200}
+                maxMm={4000}
+                stepMm={detailUnit === 'm' ? 50 : 10}
+                onCommitMm={(mm) => updateField('heightMm', mm)}
+                ariaLabel={`Alto en ${detailUnit}`}
               />
             </label>
             <label className="field">
-              <span>Profundidad (mm)</span>
-              <input
-                type="number"
-                min={60}
-                max={2000}
-                step={10}
-                value={selected.depthMm}
-                onChange={(e) => updateField('depthMm', Math.max(60, Number(e.target.value) || 60))}
+              <span>Profundidad ({detailUnit})</span>
+              <UnitDimensionInput
+                valueMm={selected.depthMm}
+                unit={detailUnit}
+                minMm={60}
+                maxMm={2000}
+                stepMm={detailUnit === 'm' ? 50 : 10}
+                onCommitMm={(mm) => updateField('depthMm', mm)}
+                ariaLabel={`Profundidad en ${detailUnit}`}
               />
             </label>
             <label className="field">
@@ -482,33 +727,43 @@ export function ModelBuilderPanel({
           <strong className="subhead">Ubicación dentro del cuarto</strong>
           <div className="grid-2">
             <label className="field">
-              <span>Pos X (mm)</span>
-              <input
-                type="number"
-                step={50}
-                min={selectedBoundsExtents && selectedBoundsExtents.minX <= selectedBoundsExtents.maxX ? selectedBoundsExtents.minX : undefined}
-                max={selectedBoundsExtents && selectedBoundsExtents.minX <= selectedBoundsExtents.maxX ? selectedBoundsExtents.maxX : undefined}
-                value={selected.posXMm}
-                onChange={(e) => updateField('posXMm', Number(e.target.value) || 0)}
-                onBlur={() => onUpdateModel(clampModel(selected))}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') onUpdateModel(clampModel(selected));
-                }}
+              <span>Pos X ({detailUnit})</span>
+              <UnitDimensionInput
+                valueMm={selected.posXMm}
+                unit={detailUnit}
+                minMm={
+                  selectedBoundsExtents && selectedBoundsExtents.minX <= selectedBoundsExtents.maxX
+                    ? selectedBoundsExtents.minX
+                    : 0
+                }
+                maxMm={
+                  selectedBoundsExtents && selectedBoundsExtents.minX <= selectedBoundsExtents.maxX
+                    ? selectedBoundsExtents.maxX
+                    : 40000
+                }
+                stepMm={50}
+                onCommitMm={(mm) => onUpdateModel(clampModel({ ...selected, posXMm: mm }))}
+                ariaLabel={`Posición X en ${detailUnit}`}
               />
             </label>
             <label className="field">
-              <span>Pos Z (mm)</span>
-              <input
-                type="number"
-                step={50}
-                min={selectedBoundsExtents && selectedBoundsExtents.minZ <= selectedBoundsExtents.maxZ ? selectedBoundsExtents.minZ : undefined}
-                max={selectedBoundsExtents && selectedBoundsExtents.minZ <= selectedBoundsExtents.maxZ ? selectedBoundsExtents.maxZ : undefined}
-                value={selected.posZMm}
-                onChange={(e) => updateField('posZMm', Number(e.target.value) || 0)}
-                onBlur={() => onUpdateModel(clampModel(selected))}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') onUpdateModel(clampModel(selected));
-                }}
+              <span>Pos Z ({detailUnit})</span>
+              <UnitDimensionInput
+                valueMm={selected.posZMm}
+                unit={detailUnit}
+                minMm={
+                  selectedBoundsExtents && selectedBoundsExtents.minZ <= selectedBoundsExtents.maxZ
+                    ? selectedBoundsExtents.minZ
+                    : 0
+                }
+                maxMm={
+                  selectedBoundsExtents && selectedBoundsExtents.minZ <= selectedBoundsExtents.maxZ
+                    ? selectedBoundsExtents.maxZ
+                    : 40000
+                }
+                stepMm={50}
+                onCommitMm={(mm) => onUpdateModel(clampModel({ ...selected, posZMm: mm }))}
+                ariaLabel={`Posición Z en ${detailUnit}`}
               />
             </label>
             <label className="field">
@@ -521,14 +776,15 @@ export function ModelBuilderPanel({
               />
             </label>
             <label className="field">
-              <span>Elevación piso (mm)</span>
-              <input
-                type="number"
-                min={0}
-                max={3000}
-                step={50}
-                value={selected.elevationMm ?? 0}
-                onChange={(e) => updateField('elevationMm', Math.max(0, Number(e.target.value) || 0))}
+              <span>Elevación piso ({detailUnit})</span>
+              <UnitDimensionInput
+                valueMm={selected.elevationMm ?? 0}
+                unit={detailUnit}
+                minMm={0}
+                maxMm={3000}
+                stepMm={50}
+                onCommitMm={(mm) => updateField('elevationMm', Math.max(0, mm))}
+                ariaLabel={`Elevación desde piso en ${detailUnit}`}
               />
             </label>
           </div>

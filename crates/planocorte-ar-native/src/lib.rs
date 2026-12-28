@@ -749,6 +749,21 @@ impl VoxelFusionEngine {
                     ),
                     None => (a_new, b_new),
                 });
+            } else if self.last_neural_calib.is_none() && pairs.len() < 20 {
+                // Depth Anything V2 Metric Indoor entrega metros inversos reales (1/z):
+                // si la pared lisa no tiene Raw Depth, inicializar directo en escala 1:1.
+                let mut inv_samples: Vec<f32> = neural_depth
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite() && *v > 0.08 && *v <= 3.3)
+                    .collect();
+                if inv_samples.len() >= 16 {
+                    inv_samples.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                    let med = inv_samples[inv_samples.len() / 2];
+                    if (0.08..=3.3).contains(&med) {
+                        self.last_neural_calib = Some((1.0, 0.0));
+                    }
+                }
             }
 
             // Rellenar paredes blancas / zonas sin Raw Depth confiable usando la escala calibrada
@@ -3557,5 +3572,33 @@ mod tests {
         eng.ingest_raw_depth(&depth, w * 2, 2, &conf, w, 1, w, h, 80.0, 80.0, 4.0, 4.0, &mat, 100, 1);
         let has_flying_1m = eng.voxels.values().any(|c| (c.mean_z + 1.0).abs() < 0.25);
         assert!(!has_flying_1m, "el flying pixel aislado a 1.0 m debe filtrarse");
+    }
+
+    #[test]
+    fn fuses_plain_wall_from_metric_neural_depth_without_raw_depth() {
+        let mut eng = VoxelFusionEngine::new();
+        let nd_w = 16usize;
+        let nd_h = 12usize;
+        // Pared lisa a 2.5 m -> metros inversos = 0.40
+        let neural_inv_m = vec![0.40f32; nd_w * nd_h];
+        let mat = identity_mat();
+
+        let fused1 = eng.ingest_neural_frame(
+            &[], 0, 0, &[], 0, 0, 0, 0,
+            &neural_inv_m, nd_w, nd_h,
+            &[], 0, 0,
+            16.0, 16.0, 8.0, 6.0,
+            &mat,
+        );
+        assert!(fused1 == 0 || !eng.voxels.is_empty());
+        assert!(!eng.voxels.is_empty(), "pared lisa debe fusionarse con Depth Metric sin Raw Depth");
+        let fused2 = eng.ingest_neural_frame(
+            &[], 0, 0, &[], 0, 0, 0, 0,
+            &neural_inv_m, nd_w, nd_h,
+            &[], 0, 0,
+            16.0, 16.0, 8.0, 6.0,
+            &mat,
+        );
+        assert!(fused2 > 0, "segundo frame neuronal confirma vóxeles a ~2.5 m");
     }
 }

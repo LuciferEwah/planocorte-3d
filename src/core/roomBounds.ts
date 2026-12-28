@@ -1,4 +1,4 @@
-import type { Point2D, RoomConfig } from './types';
+import type { CustomModel, Point2D, RoomConfig } from './types';
 
 export interface RoomBounds {
   minX: number;
@@ -715,4 +715,362 @@ export function clampModelPositionToRoom(
   }
 
   return { posXMm: Math.round(aabbX), posZMm: Math.round(aabbZ), clamped: true };
+}
+
+// ===== v0.13.2: Unidades de detalle (m / cm / mm), holguras 4 lados y zonas libres subdivididas =====
+export type DetailMeasureUnit = 'm' | 'cm' | 'mm';
+
+export function formatDetailLength(mm: number, unit: DetailMeasureUnit): string {
+  const safe = Number.isFinite(mm) ? mm : 0;
+  if (unit === 'mm') return `${Math.round(safe)} mm`;
+  if (unit === 'cm') {
+    const cm = Math.round(safe) / 10;
+    if (Math.abs(cm - Math.round(cm)) < 0.05) return `${Math.round(cm)} cm`;
+    return `${cm.toFixed(1).replace('.', ',')} cm`;
+  }
+  return `${(safe / 1000).toFixed(2).replace('.', ',')} m`;
+}
+
+export function formatDetailInput(mm: number, unit: DetailMeasureUnit): string {
+  const safe = Number.isFinite(mm) ? mm : 0;
+  if (unit === 'mm') return `${Math.round(safe)}`;
+  if (unit === 'cm') {
+    const cm = Math.round(safe) / 10;
+    if (Math.abs(cm - Math.round(cm)) < 0.05) return `${Math.round(cm)}`;
+    return cm.toFixed(1).replace('.', ',');
+  }
+  return (safe / 1000).toFixed(2).replace('.', ',');
+}
+
+export function parseDetailInputToMm(
+  raw: string,
+  unit: DetailMeasureUnit,
+  minMm = 0,
+  maxMm = 40000
+): number | null {
+  const cleaned = raw.trim().toLowerCase();
+  if (!cleaned) return null;
+
+  let eff: DetailMeasureUnit = unit;
+  let numStr = cleaned;
+  if (numStr.endsWith('mm')) {
+    eff = 'mm';
+    numStr = numStr.slice(0, -2).trim();
+  } else if (numStr.endsWith('cm')) {
+    eff = 'cm';
+    numStr = numStr.slice(0, -2).trim();
+  } else if (numStr.endsWith('m')) {
+    eff = 'm';
+    numStr = numStr.slice(0, -1).trim();
+  }
+
+  const normalized = numStr.replace(',', '.');
+  if (!/^-?\d+(\.\d+)?$/.test(normalized)) return null;
+  const val = Number(normalized);
+  if (!Number.isFinite(val)) return null;
+
+  const mm = eff === 'mm' ? val : eff === 'cm' ? val * 10 : val * 1000;
+  if (mm < minMm || mm > maxMm) return null;
+  return Math.round(mm);
+}
+
+interface AxisBox {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  label: string;
+}
+
+function getModelAxisBox(m: CustomModel): AxisBox {
+  const corners = getModelFootprintCorners(m.widthMm, m.depthMm, m.rotationDeg, m.posXMm, m.posZMm);
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const c of corners) {
+    if (c.x < minX) minX = c.x;
+    if (c.x > maxX) maxX = c.x;
+    if (c.y < minY) minY = c.y;
+    if (c.y > maxY) maxY = c.y;
+  }
+  return { minX, maxX, minY, maxY, label: m.name };
+}
+
+function polygonAreaM2Local(vertices: Point2D[]): number {
+  if (vertices.length < 3) return 0;
+  let sum = 0;
+  for (let i = 0; i < vertices.length; i++) {
+    const a = vertices[i];
+    const b = vertices[(i + 1) % vertices.length];
+    sum += a.x * b.y - b.x * a.y;
+  }
+  return Math.round((Math.abs(sum) * 0.5) / 1_000_000 * 100) / 100;
+}
+
+export interface ClearanceRay {
+  distanceMm: number;
+  from: Point2D;
+  to: Point2D;
+  hitKind: 'wall' | 'model';
+  hitLabel: string;
+}
+
+export interface ModelClearanceReport {
+  left: ClearanceRay;
+  right: ClearanceRay;
+  top: ClearanceRay;
+  bottom: ClearanceRay;
+  ceilingGapMm: number;
+}
+
+function rayHitDistAgainstSegment(
+  ox: number,
+  oy: number,
+  dx: number,
+  dy: number,
+  a: Point2D,
+  b: Point2D
+): number | null {
+  const sx = b.x - a.x;
+  const sy = b.y - a.y;
+  const denom = dx * sy - dy * sx;
+  if (Math.abs(denom) < 1e-6) return null;
+  const qpx = a.x - ox;
+  const qpy = a.y - oy;
+  const t = (qpx * sy - qpy * sx) / denom;
+  const u = (qpx * dy - qpy * dx) / denom;
+  if (t >= -1 && u >= -1e-4 && u <= 1 + 1e-4) {
+    return Math.max(0, t);
+  }
+  return null;
+}
+
+/**
+ * Calcula las 4 holguras reales (izquierda, derecha, arriba, abajo) desde el mueble seleccionado
+ * hacia el muro más cercano u otro mueble, más el espacio libre hasta el cielo.
+ */
+export function computeModelClearances(
+  room: RoomConfig,
+  models: CustomModel[],
+  selectedId: string
+): ModelClearanceReport | null {
+  const target = models.find((m) => m.id === selectedId);
+  if (!target || room.vertices.length < 3) return null;
+
+  const box = getModelAxisBox(target);
+  const others = models.filter((m) => m.id !== selectedId).map(getModelAxisBox);
+  const verts = room.vertices;
+
+  const castDir = (dx: number, dy: number): ClearanceRay => {
+    const fracs = [0.2, 0.5, 0.8];
+    let bestDist = Infinity;
+    let bestFrom: Point2D = {
+      x: (box.minX + box.maxX) * 0.5,
+      y: (box.minY + box.maxY) * 0.5,
+    };
+    let bestKind: 'wall' | 'model' = 'wall';
+    let bestLabel = 'Muro';
+
+    for (const f of fracs) {
+      let ox: number;
+      let oy: number;
+      if (dx < 0) {
+        ox = box.minX;
+        oy = box.minY + (box.maxY - box.minY) * f;
+      } else if (dx > 0) {
+        ox = box.maxX;
+        oy = box.minY + (box.maxY - box.minY) * f;
+      } else if (dy < 0) {
+        ox = box.minX + (box.maxX - box.minX) * f;
+        oy = box.minY;
+      } else {
+        ox = box.minX + (box.maxX - box.minX) * f;
+        oy = box.maxY;
+      }
+
+      for (let i = 0; i < verts.length; i++) {
+        const hit = rayHitDistAgainstSegment(ox, oy, dx, dy, verts[i], verts[(i + 1) % verts.length]);
+        if (hit !== null && hit < bestDist) {
+          bestDist = hit;
+          bestFrom = { x: ox, y: oy };
+          bestKind = 'wall';
+          bestLabel = `Muro ${i + 1}`;
+        }
+      }
+
+      for (const ob of others) {
+        if (dx !== 0 && oy >= ob.minY + 1 && oy <= ob.maxY - 1) {
+          const hit = dx > 0 ? ob.minX - ox : ox - ob.maxX;
+          if (hit >= -1 && hit < bestDist) {
+            bestDist = Math.max(0, hit);
+            bestFrom = { x: ox, y: oy };
+            bestKind = 'model';
+            bestLabel = ob.label;
+          }
+        } else if (dy !== 0 && ox >= ob.minX + 1 && ox <= ob.maxX - 1) {
+          const hit = dy > 0 ? ob.minY - oy : oy - ob.maxY;
+          if (hit >= -1 && hit < bestDist) {
+            bestDist = Math.max(0, hit);
+            bestFrom = { x: ox, y: oy };
+            bestKind = 'model';
+            bestLabel = ob.label;
+          }
+        }
+      }
+    }
+
+    const d = Number.isFinite(bestDist) ? Math.round(bestDist) : 0;
+    return {
+      distanceMm: d,
+      from: bestFrom,
+      to: { x: bestFrom.x + dx * d, y: bestFrom.y + dy * d },
+      hitKind: bestKind,
+      hitLabel: bestLabel,
+    };
+  };
+
+  return {
+    left: castDir(-1, 0),
+    right: castDir(1, 0),
+    top: castDir(0, -1),
+    bottom: castDir(0, 1),
+    ceilingGapMm: Math.max(0, Math.round(room.ceilingHeightMm - ((target.elevationMm ?? 0) + target.heightMm))),
+  };
+}
+
+export interface FreeSpaceZone {
+  id: string;
+  xMm: number;
+  yMm: number;
+  widthMm: number;
+  depthMm: number;
+  centerXMm: number;
+  centerZMm: number;
+  areaM2: number;
+}
+
+export interface RoomFreeSpaceReport {
+  roomAreaM2: number;
+  occupiedAreaM2: number;
+  freeAreaM2: number;
+  freePct: number;
+  zones: FreeSpaceZone[];
+}
+
+function dedupeSorted(vals: number[], eps = 15): number[] {
+  const sorted = vals.slice().sort((a, b) => a - b);
+  const out: number[] = [];
+  for (const v of sorted) {
+    if (out.length === 0 || Math.abs(v - out[out.length - 1]) > eps) {
+      out.push(Math.round(v));
+    }
+  }
+  return out;
+}
+
+/**
+ * Subdivide el espacio libre restante del cuarto en rectángulos máximos sin solapamiento
+ * usando compresión de coordenadas (vértices del cuarto + AABBs de muebles).
+ */
+export function computeRoomFreeSpaceZones(
+  room: RoomConfig,
+  models: CustomModel[]
+): RoomFreeSpaceReport {
+  const roomAreaM2 = polygonAreaM2Local(room.vertices);
+  if (room.vertices.length < 3) {
+    return { roomAreaM2: 0, occupiedAreaM2: 0, freeAreaM2: 0, freePct: 0, zones: [] };
+  }
+
+  const boxes = models.map(getModelAxisBox);
+  const xsRaw = room.vertices.map((v) => v.x);
+  const ysRaw = room.vertices.map((v) => v.y);
+  for (const b of boxes) {
+    xsRaw.push(b.minX, b.maxX);
+    ysRaw.push(b.minY, b.maxY);
+  }
+  const xs = dedupeSorted(xsRaw, 15);
+  const ys = dedupeSorted(ysRaw, 15);
+
+  const cols = Math.max(0, xs.length - 1);
+  const rows = Math.max(0, ys.length - 1);
+  const free: boolean[][] = Array.from({ length: rows }, () => new Array<boolean>(cols).fill(false));
+  const used: boolean[][] = Array.from({ length: rows }, () => new Array<boolean>(cols).fill(false));
+
+  let freeAreaMm2 = 0;
+  let roomGridMm2 = 0;
+
+  for (let r = 0; r < rows; r++) {
+    const y0 = ys[r];
+    const y1 = ys[r + 1];
+    const cy = (y0 + y1) * 0.5;
+    for (let c = 0; c < cols; c++) {
+      const x0 = xs[c];
+      const x1 = xs[c + 1];
+      const cx = (x0 + x1) * 0.5;
+      const cellArea = (x1 - x0) * (y1 - y0);
+      if (!isPointInsideOrOnPolygon({ x: cx, y: cy }, room.vertices, 0.5)) continue;
+      roomGridMm2 += cellArea;
+      const hitModel = boxes.some(
+        (b) => cx > b.minX + 1 && cx < b.maxX - 1 && cy > b.minY + 1 && cy < b.maxY - 1
+      );
+      if (!hitModel) {
+        free[r][c] = true;
+        freeAreaMm2 += cellArea;
+      }
+    }
+  }
+
+  const zones: FreeSpaceZone[] = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      if (!free[r][c] || used[r][c]) continue;
+      // Expandir ancho primero
+      let cEnd = c;
+      while (cEnd + 1 < cols && free[r][cEnd + 1] && !used[r][cEnd + 1]) {
+        cEnd += 1;
+      }
+      // Expandir alto solo si TODAS las celdas de la fila están libres y sin usar
+      let rEnd = r;
+      while (rEnd + 1 < rows) {
+        let allOk = true;
+        for (let cc = c; cc <= cEnd; cc++) {
+          if (!free[rEnd + 1][cc] || used[rEnd + 1][cc]) {
+            allOk = false;
+            break;
+          }
+        }
+        if (allOk) rEnd += 1;
+        else break;
+      }
+      for (let rr = r; rr <= rEnd; rr++) {
+        for (let cc = c; cc <= cEnd; cc++) {
+          used[rr][cc] = true;
+        }
+      }
+      const xMm = xs[c];
+      const yMm = ys[r];
+      const widthMm = xs[cEnd + 1] - xMm;
+      const depthMm = ys[rEnd + 1] - yMm;
+      if (widthMm >= 250 && depthMm >= 250) {
+        zones.push({
+          id: `zone-${zones.length + 1}`,
+          xMm,
+          yMm,
+          widthMm,
+          depthMm,
+          centerXMm: Math.round(xMm + widthMm * 0.5),
+          centerZMm: Math.round(yMm + depthMm * 0.5),
+          areaM2: Math.round((widthMm * depthMm) / 1_000_000 * 100) / 100,
+        });
+      }
+    }
+  }
+
+  const freeAreaM2 = Math.round((freeAreaMm2 / 1_000_000) * 100) / 100;
+  const occupiedAreaM2 = Math.max(0, Math.round((roomAreaM2 - freeAreaM2) * 100) / 100);
+  const denom = roomGridMm2 > 0 ? roomGridMm2 : roomAreaM2 * 1_000_000;
+  const freePct = denom > 0 ? Math.max(0, Math.min(100, Math.round((freeAreaMm2 / denom) * 100))) : 0;
+
+  return { roomAreaM2, occupiedAreaM2, freeAreaM2, freePct, zones };
 }

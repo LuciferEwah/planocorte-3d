@@ -2199,3 +2199,66 @@ describe('v0.13.1 walls aligned to interior line (no inward clipping)', () => {
     disposeObject3D(batched);
   });
 });
+
+describe('v0.13.2 free-space subdivision, 4-way clearances & cm/m/mm detail units', () => {
+  it('computes 4-way clearances, non-overlapping free zones & formats/parses cm/m/mm', async () => {
+    const {
+      computeModelClearances,
+      computeRoomFreeSpaceZones,
+      formatDetailLength,
+      parseDetailInputToMm,
+    } = await import('../roomBounds');
+
+    const room = {
+      name: 'Pieza L 168x267',
+      vertices: [
+        { x: 0, y: 0 },
+        { x: 1680, y: 0 },
+        { x: 1680, y: 2670 },
+        { x: 620, y: 2670 },
+        { x: 620, y: 2080 },
+        { x: 0, y: 2080 },
+      ],
+      ceilingHeightMm: 2400,
+      wallThicknessMm: 120,
+      openings: [],
+    };
+    const desk = createModelPreset('escritorio', 'desk-z');
+    desk.widthMm = 1200;
+    desk.heightMm = 750;
+    desk.depthMm = 600;
+    desk.posXMm = 1080; // [480..1680]
+    desk.posZMm = 300;  // [0..600]
+    desk.rotationDeg = 0;
+
+    const clr = computeModelClearances(room, [desk], desk.id)!;
+    expect(clr.left.distanceMm).toBe(480);
+    expect(clr.right.distanceMm).toBe(0);
+    expect(clr.top.distanceMm).toBe(0);
+    expect(clr.bottom.distanceMm).toBe(2070);
+    expect(clr.ceilingGapMm).toBe(1650);
+
+    const fs = computeRoomFreeSpaceZones(room, [desk]);
+    expect(fs.freeAreaM2).toBeCloseTo(3.4, 1);
+    expect(fs.freePct).toBeGreaterThan(80);
+    // Incluye la franja libre completa de 48 cm de ancho a la izquierda del escritorio (hasta el recorte en y=2080)
+    const sideZone = fs.zones.find((z) => z.xMm === 0 && z.yMm === 0);
+    expect(sideZone).toBeDefined();
+    expect(sideZone!.widthMm).toBe(480);
+    expect(sideZone!.depthMm).toBe(2080);
+    // Ninguna zona libre se mete dentro del escritorio [480..1680]×[0..600]
+    for (const z of fs.zones) {
+      const overlapsDesk =
+        z.xMm < 1680 && z.xMm + z.widthMm > 480 && z.yMm < 600 && z.yMm + z.depthMm > 0;
+      expect(overlapsDesk).toBe(false);
+    }
+
+    expect(formatDetailLength(1200, 'cm')).toBe('120 cm');
+    expect(formatDetailLength(1200, 'm')).toBe('1,20 m');
+    expect(formatDetailLength(1200, 'mm')).toBe('1200 mm');
+    expect(parseDetailInputToMm('1,20', 'm')).toBe(1200);
+    expect(parseDetailInputToMm('48,5', 'cm')).toBe(485);
+    expect(parseDetailInputToMm('600', 'mm')).toBe(600);
+    expect(parseDetailInputToMm('1,2 m', 'cm')).toBe(1200);
+  });
+});

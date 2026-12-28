@@ -100,6 +100,9 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
     private final int[] centerDepthSamples = new int[25];
     private int centerRawDepthMm = 0;
     private long centerRawDepthMs = 0L;
+    private volatile float centerNeuralDepthM = 0f;
+    private volatile long centerNeuralDepthMs = 0L;
+    private final boolean[] scannedYawSectors = new boolean[12];
     private final float[] anchorRenderXyz = new float[128 * 3];
 
     private Session session;
@@ -648,6 +651,10 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                                         ARCoreNeuralEngine.NeuralResult nr = ne.runInference(
                                             rgbSnap, NEURAL_RGB_SIZE, NEURAL_RGB_SIZE, rotCw);
                                         if (nr != null) {
+                                            if (nr.centerDepthMeters >= 0.30f && nr.centerDepthMeters <= 10.0f) {
+                                                centerNeuralDepthM = nr.centerDepthMeters;
+                                                centerNeuralDepthMs = System.currentTimeMillis();
+                                            }
                                             int fused = ve.ingestNeuralFrame(
                                                 dSnap, snapDRow, snapDPix,
                                                 cSnap, snapCRow, snapCPix,
@@ -938,13 +945,27 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                 hitLabel = "Depth HD";
             }
 
-            // Tier 5: Intersección exacta del rayo central con el plano bloqueado de Cielo o Piso
+            // Tier 4b: Profundidad métrica neuronal offline (Depth Anything V2 Metric Indoor) en paredes lisas sin textura
+            if (hitPose == null && centerNeuralDepthM >= 0.35f && centerNeuralDepthM <= 7.0f
+                && (nowMs - centerNeuralDepthMs) <= 1200L) {
+                float tM = centerNeuralDepthM;
+                hitPose = Pose.makeTranslation(
+                    rayOx + rayDx * tM,
+                    rayOy + rayDy * tM,
+                    rayOz + rayDz * tM
+                );
+                hitDist = tM;
+                hitHighConf = true;
+                hitLabel = "IA Métrica";
+            }
+
+            // Tier 5: Intersección exacta del rayo central con el plano bloqueado de Cielo o Piso (tope 6 m para evitar 9.81 m)
             if (hitPose == null) {
                 if (rayDy > 0.08f && (hasCeilingY || hasLockedCeilingAnchorY)) {
                     float refCeilY = hasCeilingY ? ceilingYMeters : lockedCeilingAnchorY;
                     if (refCeilY > rayOy + 0.25f) {
                         float t = (refCeilY - rayOy) / rayDy;
-                        if (t >= 0.4f && t <= 15.0f) {
+                        if (t >= 0.4f && t <= 6.0f) {
                             hitPose = Pose.makeTranslation(
                                 rayOx + rayDx * t, refCeilY, rayOz + rayDz * t);
                             hitDist = t;
@@ -956,7 +977,7 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
                     float refFloorY = hasFloorY ? floorYMeters : lockedFloorAnchorY;
                     if (refFloorY < rayOy - 0.25f) {
                         float t = (refFloorY - rayOy) / rayDy;
-                        if (t >= 0.4f && t <= 15.0f) {
+                        if (t >= 0.4f && t <= 6.0f) {
                             hitPose = Pose.makeTranslation(
                                 rayOx + rayDx * t, refFloorY, rayOz + rayDz * t);
                             hitDist = t;
@@ -1112,17 +1133,28 @@ public class ARCoreRoomScannerActivity extends AppCompatActivity implements GLSu
 
             overlayView.updateState(overlay);
 
+            // Cobertura automática 360° manos libres (12 sectores de 30°)
+            int yawSec = (int) Math.floor(((Math.atan2(rayDz, rayDx) + Math.PI) / (2.0 * Math.PI)) * 12.0);
+            if (yawSec >= 0 && yawSec < 12) {
+                scannedYawSectors[yawSec] = true;
+            }
+            int coveredCount = 0;
+            for (boolean b : scannedYawSectors) {
+                if (b) coveredCount++;
+            }
+            int coveragePct = Math.round((coveredCount / 12f) * 100f);
+
             String hint;
             if (overlay.snapToP1) {
                 hint = "¡Cerca de P1! Toca + para cerrar el plano exacto";
+            } else if (coveragePct >= 83 && liveWallCount >= 3) {
+                hint = "¡Sala mapeada (" + coveragePct + "%)! Toca Crear plano ✓";
             } else if (liveWallCount >= 3) {
-                hint = "Auto-VR detectó " + liveWallCount + " muros · sigue caminando o toca Crear plano";
-            } else if (hitPose != null && !hitHighConf) {
-                hint = "Camina un poco de lado para fijar profundidad real";
-            } else if (confirmedVoxels >= 120) {
-                hint = "Malla 3D lista · sigue girando para cerrar muros automáticamente";
+                hint = "Gira despacio 360° (sin tocar nada) · " + coveragePct + "% · " + liveWallCount + " muros VR";
+            } else if (confirmedVoxels >= 80) {
+                hint = "Auto-escaneo " + coveragePct + "% · gira lento sobre las 4 paredes";
             } else {
-                hint = "Solo camina despacio: los muros VR aparecen automáticamente (+ opcional)";
+                hint = "Gira despacio 360° sin apretar nada · IA mapeando muros";
             }
             updateHudThrottled(wallSnaps.size(), anchorCount, hint);
 
