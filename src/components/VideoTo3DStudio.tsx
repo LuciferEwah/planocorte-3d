@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Film, Ruler, Upload, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Download, Film, Ruler, Upload, X } from 'lucide-react';
+import { formatUncertaintyRange } from '../core/roomColorPalette';
 import {
   calibrateVideoReportByWall,
   processVideoFileTo3D,
@@ -32,8 +33,20 @@ export function VideoTo3DStudio({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [report, setReport] = useState<VideoTo3DReport | null>(null);
   const [calibWallM, setCalibWallM] = useState('');
+  const [copiedHex, setCopiedHex] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleDownloadPly = () => {
+    if (!report || !report.plyText) return;
+    const blob = new Blob([report.plyText], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(spaceName.trim() || 'video3d').replace(/\s+/g, '_')}.ply`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   const handleFile = async (file: File | null) => {
     if (!file) return;
@@ -194,17 +207,41 @@ export function VideoTo3DStudio({
           <div className="video3d-metrics">
             <div>
               <strong>Ancho:</strong> {report.widthM.toFixed(2)} m{' '}
-              <span className="muted-text">({report.widthRangeM[0]}–{report.widthRangeM[1]} m)</span>
+              <span className="muted-text">({formatUncertaintyRange(report.widthRangeM, 'm')})</span>
             </div>
             <div>
               <strong>Largo:</strong> {report.depthM.toFixed(2)} m{' '}
-              <span className="muted-text">({report.depthRangeM[0]}–{report.depthRangeM[1]} m)</span>
+              <span className="muted-text">({formatUncertaintyRange(report.depthRangeM, 'm')})</span>
             </div>
             <div>
               <strong>Área:</strong> {report.areaM2} m²{' '}
-              <span className="muted-text">({report.areaRangeM2[0]}–{report.areaRangeM2[1]} m²)</span>
+              <span className="muted-text">({formatUncertaintyRange(report.areaRangeM2, 'm²')})</span>
             </div>
           </div>
+
+          {report.palette.length > 0 && (
+            <div className="video3d-palette">
+              <span className="muted-text">Paleta dominante (toca para copiar):</span>
+              <div className="video3d-swatches">
+                {report.palette.map((sw) => (
+                  <button
+                    key={sw.hex}
+                    type="button"
+                    className="color-swatch-chip"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(sw.hex).catch(() => {});
+                      setCopiedHex(sw.hex);
+                      window.setTimeout(() => setCopiedHex(null), 1500);
+                    }}
+                  >
+                    <span className="color-swatch-dot" style={{ background: sw.hex }} />
+                    <span className="mono">{copiedHex === sw.hex ? '¡Copiado!' : sw.hex}</span>
+                    <span className="muted-text">{sw.sharePct}%</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {report.warnings.length > 0 && (
             <div className="video3d-warnings">
@@ -237,20 +274,30 @@ export function VideoTo3DStudio({
             <input type="text" value={spaceName} onChange={(e) => setSpaceName(e.target.value)} />
           </label>
 
-          <button
-            type="button"
-            className="btn-finish-green full-width"
-            onClick={() =>
-              onApply({
-                name: spaceName.trim() || 'Video 3D',
-                vertices: report.vertices,
-                ceilingHeightMm: report.ceilingHeightMm,
-                meshObjText: report.meshObjText,
-              })
-            }
-          >
-            Abrir plano + nube 3D ({report.areaM2} m²)
-          </button>
+          <div className="grid-2">
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={handleDownloadPly}
+              disabled={!report.plyText}
+            >
+              <Download size={15} /> Descargar .PLY
+            </button>
+            <button
+              type="button"
+              className="btn-finish-green"
+              onClick={() =>
+                onApply({
+                  name: spaceName.trim() || 'Video 3D',
+                  vertices: report.vertices,
+                  ceilingHeightMm: report.ceilingHeightMm,
+                  meshObjText: report.meshObjText,
+                })
+              }
+            >
+              Abrir plano 3D ({report.areaM2} m²)
+            </button>
+          </div>
         </div>
       )}
 

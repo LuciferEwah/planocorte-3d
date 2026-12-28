@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { Box, CheckCircle2, Eraser, Pencil, RotateCcw, Sparkles, Undo2, X } from 'lucide-react';
+import { Box, CheckCircle2, DoorOpen, Eraser, Pencil, RotateCcw, Sparkles, Undo2, X } from 'lucide-react';
 import {
   extractClosedRoomFromSketch,
   rescalePolygonByWall,
@@ -9,7 +9,7 @@ import {
   type SketchObstacle,
   type SketchSegment,
 } from '../core/freehandSketch';
-import type { CustomModel, Point2D } from '../core/types';
+import type { CustomModel, Point2D, WallOpening } from '../core/types';
 import { computeFloorAreaM2 } from '../core/webxr';
 
 interface FreehandRoomSketcherProps {
@@ -19,11 +19,12 @@ interface FreehandRoomSketcherProps {
     name: string;
     vertices: Point2D[];
     ceilingHeightMm: number;
+    openings?: WallOpening[];
     extraModels?: CustomModel[];
   }) => void;
 }
 
-type SketchTool = 'wall' | 'pillar' | 'builtin';
+type SketchTool = 'wall' | 'pillar' | 'builtin' | 'door';
 
 const MM_PER_PX = 20; // 1 px = 20 mm (canvas virtual 360px ≈ 7.2 m)
 
@@ -47,6 +48,7 @@ export function FreehandRoomSketcher({
   } | null>(null);
   const [editingWallIdx, setEditingWallIdx] = useState<number | null>(null);
   const [editingWallMeters, setEditingWallMeters] = useState('');
+  const [stampedDoors, setStampedDoors] = useState<number[]>([]);
   const [scaleOverride, setScaleOverride] = useState<{ factor: number; vertices: Point2D[] } | null>(null);
   const [history, setHistory] = useState<Array<{ segments: SketchSegment[]; obstacles: SketchObstacle[] }>>([]);
 
@@ -157,6 +159,7 @@ export function FreehandRoomSketcher({
     pushHistory();
     setSegments([]);
     setObstacles([]);
+    setStampedDoors([]);
     setScaleOverride(null);
     setEditingWallIdx(null);
   };
@@ -171,8 +174,52 @@ export function FreehandRoomSketcher({
     setScaleOverride(null);
   };
 
+  const applyTemplate = (kind: 'rect' | 'l' | 'u') => {
+    pushHistory();
+    let pts: Point2D[];
+    if (kind === 'rect') {
+      pts = [
+        { x: 1600, y: 1800 },
+        { x: 5600, y: 1800 },
+        { x: 5600, y: 4800 },
+        { x: 1600, y: 4800 },
+      ];
+    } else if (kind === 'l') {
+      pts = [
+        { x: 1400, y: 1400 },
+        { x: 5600, y: 1400 },
+        { x: 5600, y: 3400 },
+        { x: 3600, y: 3400 },
+        { x: 3600, y: 5400 },
+        { x: 1400, y: 5400 },
+      ];
+    } else {
+      pts = [
+        { x: 1000, y: 1400 },
+        { x: 2600, y: 1400 },
+        { x: 2600, y: 3000 },
+        { x: 4600, y: 3000 },
+        { x: 4600, y: 1400 },
+        { x: 6200, y: 1400 },
+        { x: 6200, y: 5200 },
+        { x: 1000, y: 5200 },
+      ];
+    }
+    const pairs = pts.map((a, i) => ({ a, b: pts[(i + 1) % pts.length] }));
+    setSegments(snapAndMergeSegments([], pairs, 100));
+    setStampedDoors([]);
+    setScaleOverride(null);
+    setEditingWallIdx(null);
+  };
+
   const handleOpenWallEdit = (idx: number) => {
     if (finalVertices.length < 3) return;
+    if (tool === 'door') {
+      setStampedDoors((prev) =>
+        prev.includes(idx) ? prev.filter((x) => x !== idx) : [...prev, idx]
+      );
+      return;
+    }
     const a = finalVertices[idx];
     const b = finalVertices[(idx + 1) % finalVertices.length];
     const lenM = Math.hypot(b.x - a.x, b.y - a.y) / 1000;
@@ -205,10 +252,29 @@ export function FreehandRoomSketcher({
       extracted.originOffsetY,
       scaleOverride?.factor ?? 1
     );
+    const openings: WallOpening[] = [];
+    for (const wi of stampedDoors) {
+      if (wi < 0 || wi >= finalVertices.length) continue;
+      const a = finalVertices[wi];
+      const b = finalVertices[(wi + 1) % finalVertices.length];
+      const lenMm = Math.hypot(b.x - a.x, b.y - a.y);
+      if (lenMm < 950) continue;
+      const widthMm = Math.min(900, Math.round(lenMm * 0.45));
+      openings.push({
+        id: `sk-door-${wi}-${Date.now()}`,
+        wallIndex: wi,
+        kind: 'door',
+        offsetMm: Math.max(0, Math.round((lenMm - widthMm) * 0.5)),
+        widthMm,
+        heightMm: Math.min(2100, ceilMm - 150),
+        sillHeightMm: 0,
+      });
+    }
     onApply({
       name: spaceName.trim() || 'Plano dibujado',
       vertices: finalVertices,
       ceilingHeightMm: ceilMm,
+      openings: openings.length > 0 ? openings : undefined,
       extraModels: extraModels.length > 0 ? extraModels : undefined,
     });
   };
@@ -254,11 +320,26 @@ export function FreehandRoomSketcher({
         </button>
         <button
           type="button"
+          className={`chip-btn ${tool === 'door' ? 'active-chip' : ''}`}
+          onClick={() => setTool('door')}
+          disabled={!extracted.closed}
+        >
+          <DoorOpen size={13} /> Puerta
+        </button>
+        <button
+          type="button"
           className={`chip-btn ${autoStraighten ? 'active-chip' : ''}`}
           onClick={() => setAutoStraighten((v) => !v)}
         >
           <Sparkles size={13} /> Auto-derecho
         </button>
+      </div>
+
+      <div className="sketcher-templates">
+        <span className="muted-text">Plantillas:</span>
+        <button type="button" className="chip-btn" onClick={() => applyTemplate('rect')}>Rectángulo</button>
+        <button type="button" className="chip-btn" onClick={() => applyTemplate('l')}>Forma L</button>
+        <button type="button" className="chip-btn" onClick={() => applyTemplate('u')}>Forma U</button>
       </div>
 
       <div className="sketcher-canvas-wrap">
@@ -375,8 +456,14 @@ export function FreehandRoomSketcher({
                     width={940}
                     height={340}
                     rx={170}
-                    fill={editingWallIdx === idx ? '#16a34a' : 'rgba(15,23,42,0.92)'}
-                    stroke="#38bdf8"
+                    fill={
+                      stampedDoors.includes(idx)
+                        ? '#15803d'
+                        : editingWallIdx === idx
+                          ? '#16a34a'
+                          : 'rgba(15,23,42,0.92)'
+                    }
+                    stroke={stampedDoors.includes(idx) ? '#4ade80' : '#38bdf8'}
                     strokeWidth={24}
                   />
                   <text
@@ -389,24 +476,54 @@ export function FreehandRoomSketcher({
                     textAnchor="middle"
                     dominantBaseline="central"
                   >
-                    {lenM.toFixed(2)} m
+                    {stampedDoors.includes(idx) ? `🚪 ${lenM.toFixed(2)}m` : `${lenM.toFixed(2)} m`}
                   </text>
                 </g>
               );
             })}
 
-          {/* Trazo libre activo */}
-          {activeStroke.length >= 2 && (
-            <polyline
-              points={activeStroke.map((p) => `${p.x},${p.y}`).join(' ')}
-              fill="none"
-              stroke="#fbbf24"
-              strokeWidth={55}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeDasharray="140 90"
-            />
-          )}
+          {/* Trazo libre activo + lectura en vivo de largo y ángulo */}
+          {activeStroke.length >= 2 && (() => {
+            const p0 = activeStroke[0];
+            const p1 = activeStroke[activeStroke.length - 1];
+            const lenM = Math.hypot(p1.x - p0.x, p1.y - p0.y) / 1000;
+            const deg = Math.round(((Math.atan2(p1.y - p0.y, p1.x - p0.x) * 180) / Math.PI + 360) % 180);
+            const isOrtho = deg <= 14 || deg >= 166 || Math.abs(deg - 90) <= 14;
+            return (
+              <g>
+                <polyline
+                  points={activeStroke.map((p) => `${p.x},${p.y}`).join(' ')}
+                  fill="none"
+                  stroke="#fbbf24"
+                  strokeWidth={55}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeDasharray="140 90"
+                />
+                <rect
+                  x={(p0.x + p1.x) * 0.5 - 620}
+                  y={(p0.y + p1.y) * 0.5 - 420}
+                  width={1240}
+                  height={320}
+                  rx={160}
+                  fill="rgba(15,23,42,0.95)"
+                  stroke={isOrtho && autoStraighten ? '#22c55e' : '#fbbf24'}
+                  strokeWidth={24}
+                />
+                <text
+                  x={(p0.x + p1.x) * 0.5}
+                  y={(p0.y + p1.y) * 0.5 - 260}
+                  fill="#f8fafc"
+                  fontSize={190}
+                  fontWeight="700"
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                >
+                  {`${lenM.toFixed(2)} m · ${deg}°${isOrtho && autoStraighten ? ' ✓' : ''}`}
+                </text>
+              </g>
+            );
+          })()}
 
           {/* Rectángulo activo de pilar/mueble */}
           {activeObstacleBox && (

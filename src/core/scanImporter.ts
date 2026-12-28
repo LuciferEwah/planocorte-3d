@@ -83,8 +83,12 @@ function countTriangles(meshes: THREE.Mesh[]): number {
 export function extractScanFootprint2D(group: THREE.Group): Point2D[] {
   const maxSamples = 6000;
   const meshes = collectMeshes(group);
-  const totalVertices = meshes.reduce(
-    (total, mesh) => total + (mesh.geometry.getAttribute('position')?.count ?? 0),
+  const cloudObjs: Array<THREE.Mesh | THREE.Points> = [...meshes];
+  group.traverse((child) => {
+    if (child instanceof THREE.Points) cloudObjs.push(child);
+  });
+  const totalVertices = cloudObjs.reduce(
+    (total, obj) => total + (obj.geometry.getAttribute('position')?.count ?? 0),
     0
   );
   if (totalVertices === 0) return [];
@@ -96,12 +100,12 @@ export function extractScanFootprint2D(group: THREE.Group): Point2D[] {
   const vertex = new THREE.Vector3();
   let vertexIndex = 0;
 
-  for (const mesh of meshes) {
-    const position = mesh.geometry.getAttribute('position');
+  for (const obj of cloudObjs) {
+    const position = obj.geometry.getAttribute('position');
     if (!position) continue;
     for (let i = 0; i < position.count; i++, vertexIndex++) {
       if (vertexIndex % stride !== 0) continue;
-      vertex.fromBufferAttribute(position, i).applyMatrix4(mesh.matrixWorld);
+      vertex.fromBufferAttribute(position, i).applyMatrix4(obj.matrixWorld);
       if (!Number.isFinite(vertex.x) || !Number.isFinite(vertex.z)) continue;
       rawXZ.push(vertex.x, vertex.z);
       points.push({ x: Math.round(vertex.x * 1000), y: Math.round(vertex.z * 1000) });
@@ -150,10 +154,179 @@ export function extractScanFootprint2D(group: THREE.Group): Point2D[] {
   return lower.concat(upper);
 }
 
+export type ScanColorMode = 'original' | 'height';
+
+/**
+ * Parsea una nube de puntos ASCII `.ply` (con `x y z` y `red green blue` opcionales)
+ * sin dependencias externas, lista para renderizar como `THREE.Points`.
+ */
+export function parseAsciiPlyToGroup(text: string): THREE.Group {
+  const lines = text.split(/\r?\n/);
+  let vertexCount = 0;
+  let headerEnd = -1;
+  let xIdx = 0;
+  let yIdx = 1;
+  let zIdx = 2;
+  let rIdx = -1;
+  let gIdx = -1;
+  let bIdx = -1;
+  let propIdx = 0;
+  let inVertexElement = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    if (line.startsWith('element vertex')) {
+      vertexCount = parseInt(line.split(/\s+/)[2] ?? '0', 10) || 0;
+      inVertexElement = true;
+      propIdx = 0;
+    } else if (line.startsWith('element ')) {
+      inVertexElement = false;
+    } else if (inVertexElement && line.startsWith('property ')) {
+      const parts = line.split(/\s+/);
+      const name = parts[parts.length - 1];
+      if (name === 'x') xIdx = propIdx;
+      else if (name === 'y') yIdx = propIdx;
+      else if (name === 'z') zIdx = propIdx;
+      else if (name === 'red' || name === 'r') rIdx = propIdx;
+      else if (name === 'green' || name === 'g') gIdx = propIdx;
+      else if (name === 'blue' || name === 'b') bIdx = propIdx;
+      propIdx += 1;
+    } else if (line === 'end_header') {
+      headerEnd = i + 1;
+      break;
+    }
+  }
+
+  const group = new THREE.Group();
+  if (headerEnd < 0 || vertexCount <= 0) return group;
+
+  const positions = new Float32Array(vertexCount * 3);
+  const colors = new Float32Array(vertexCount * 3);
+  let written = 0;
+  const hasRgb = rIdx >= 0 && gIdx >= 0 && bIdx >= 0;
+
+  for (let i = headerEnd; i < lines.length && written < vertexCount; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const cols = line.split(/\s+/);
+    const x = parseFloat(cols[xIdx]);
+    const y = parseFloat(cols[yIdx]);
+    const z = parseFloat(cols[zIdx]);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    const o = written * 3;
+    positions[o] = x;
+    positions[o + 1] = y;
+    positions[o + 2] = z;
+    if (hasRgb) {
+      const rv = parseFloat(cols[rIdx]);
+      const gv = parseFloat(cols[gIdx]);
+      const bv = parseFloat(cols[bIdx]);
+      const scale = rv > 1 || gv > 1 || bv > 1 ? 1 / 255 : 1;
+      colors[o] = Math.max(0, Math.min(1, Number.isFinite(rv) ? rv * scale : 0.22));
+      colors[o + 1] = Math.max(0, Math.min(1, Number.isFinite(gv) ? gv * scale : 0.74));
+      colors[o + 2] = Math.max(0, Math.min(1, Number.isFinite(bv) ? bv * scale : 0.97));
+    } else {
+      colors[o] = 0.22;
+      colors[o + 1] = 0.74;
+      colors[o + 2] = 0.97;
+    }
+    written += 1;
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(positions.subarray(0, written * 3), 3));
+  const colorArr = colors.subarray(0, written * 3);
+  geom.setAttribute('color', new THREE.BufferAttribute(colorArr, 3));
+  geom.userData.origColors = new Float32Array(colorArr);
+  const mat = new THREE.PointsMaterial({
+    size: 0.055,
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.9,
+  });
+  group.add(new THREE.Points(geom, mat));
+  return group;
+}
+
+/**
+ * Alterna entre colores originales y mapa térmico por altura (esmeralda piso -> cyan muro -> ámbar cielo).
+ */
+export function setScanColorMode(group: THREE.Group, mode: ScanColorMode): void {
+  const box = new THREE.Box3().setFromObject(group);
+  const minY = box.isEmpty() ? 0 : box.min.y;
+  const spanY = Math.max(0.5, box.isEmpty() ? 2.4 : box.max.y - box.min.y);
+  const vTmp = new THREE.Vector3();
+
+  group.traverse((child) => {
+    if (!(child instanceof THREE.Mesh || child instanceof THREE.Points)) return;
+    const geom = child.geometry;
+    const pos = geom.getAttribute('position');
+    if (!pos) return;
+
+    if (mode === 'original') {
+      const orig = geom.userData.origColors as Float32Array | undefined;
+      if (orig && orig.length === pos.count * 3) {
+        geom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(orig), 3));
+        const mat = child.material as THREE.Material & { vertexColors?: boolean };
+        if (mat) {
+          mat.vertexColors = true;
+          mat.needsUpdate = true;
+        }
+      } else if (child instanceof THREE.Mesh) {
+        const mat = child.material as THREE.MeshStandardMaterial;
+        if (mat && 'vertexColors' in mat) {
+          mat.vertexColors = false;
+          mat.needsUpdate = true;
+        }
+      }
+      return;
+    }
+
+    // Guardar copia de colores originales la primera vez
+    if (!geom.userData.origColors) {
+      const existing = geom.getAttribute('color');
+      if (existing) {
+        geom.userData.origColors = new Float32Array(existing.array as Float32Array);
+      }
+    }
+
+    const heat = new Float32Array(pos.count * 3);
+    child.updateWorldMatrix(true, false);
+    for (let i = 0; i < pos.count; i++) {
+      vTmp.fromBufferAttribute(pos, i).applyMatrix4(child.matrixWorld);
+      const t = Math.max(0, Math.min(1, (vTmp.y - minY) / spanY));
+      let r: number;
+      let g: number;
+      let b: number;
+      if (t < 0.5) {
+        const k = t * 2;
+        r = 0.06 + (0.22 - 0.06) * k;
+        g = 0.73 + (0.74 - 0.73) * k;
+        b = 0.51 + (0.97 - 0.51) * k;
+      } else {
+        const k = (t - 0.5) * 2;
+        r = 0.22 + (0.98 - 0.22) * k;
+        g = 0.74 + (0.68 - 0.74) * k;
+        b = 0.97 + (0.18 - 0.97) * k;
+      }
+      heat[i * 3] = r;
+      heat[i * 3 + 1] = g;
+      heat[i * 3 + 2] = b;
+    }
+    geom.setAttribute('color', new THREE.BufferAttribute(heat, 3));
+    const mat = child.material as THREE.Material & { vertexColors?: boolean };
+    if (mat && 'vertexColors' in mat) {
+      mat.vertexColors = true;
+      mat.needsUpdate = true;
+    }
+  });
+}
+
 export function setScanGroupOpacity(group: THREE.Group, opacity: number): void {
   const safeOpacity = Number.isFinite(opacity) ? THREE.MathUtils.clamp(opacity, 0.05, 1) : 1;
   group.traverse((child) => {
-    if (!(child instanceof THREE.Mesh)) return;
+    if (!(child instanceof THREE.Mesh || child instanceof THREE.Points)) return;
     const materials = Array.isArray(child.material) ? child.material : [child.material];
     for (const material of materials) {
       if (!material) continue;
@@ -165,7 +338,7 @@ export function setScanGroupOpacity(group: THREE.Group, opacity: number): void {
 }
 
 /**
- * Carga una malla 3D externa (.obj, .glb, .gltf, .usdz o .stl) como guía de calco.
+ * Carga una malla/nube 3D externa (.obj, .ply, .glb, .gltf, .usdz o .stl) como guía de calco.
  */
 export async function loadExternalScanWithMeta(file: File): Promise<ScanLoadResult> {
   const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
@@ -174,6 +347,8 @@ export async function loadExternalScanWithMeta(file: File): Promise<ScanLoadResu
   if (ext === 'obj') {
     const { OBJLoader } = await import('three/examples/jsm/loaders/OBJLoader.js');
     loaded = new OBJLoader().parse(await file.text());
+  } else if (ext === 'ply') {
+    loaded = parseAsciiPlyToGroup(await file.text());
   } else if (ext === 'glb' || ext === 'gltf') {
     const { GLTFLoader } = await import('three/examples/jsm/loaders/GLTFLoader.js');
     const buffer = await file.arrayBuffer();
@@ -190,10 +365,12 @@ export async function loadExternalScanWithMeta(file: File): Promise<ScanLoadResu
     loaded = new THREE.Group();
     loaded.add(new THREE.Mesh(geometry, new THREE.MeshStandardMaterial()));
   } else {
-    throw new Error('Formato no soportado. Usa un archivo .obj, .glb, .gltf, .usdz o .stl.');
+    throw new Error('Formato no soportado. Usa un archivo .obj, .ply, .glb, .gltf, .usdz o .stl.');
   }
 
-  applyReferenceMaterial(loaded);
+  if (ext !== 'ply') {
+    applyReferenceMaterial(loaded);
+  }
   const group = normalizeScanBounds(loaded);
   const bounds = new THREE.Box3().setFromObject(group);
   const size = bounds.isEmpty() ? new THREE.Vector3() : bounds.getSize(new THREE.Vector3());

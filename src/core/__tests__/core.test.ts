@@ -57,6 +57,13 @@ import {
   reconstructFromVideoFrames,
   selectSharpKeyframes,
 } from '../videoTo3D';
+import {
+  computeExposureGains,
+  extractDominantRoomColors,
+  formatUncertaintyRange,
+  runMonteCarloRoomUncertainty,
+} from '../roomColorPalette';
+import { parseAsciiPlyToGroup, setScanColorMode } from '../scanImporter';
 import { buildRoomFromARCoreResult } from '../nativeARCore';
 import { analyzeModelPhysics } from '../physicsEngine';
 import {
@@ -1385,7 +1392,11 @@ describe('v0.10.0 freehand sketch, irregular rooms & local Video-to-3D', () => {
     expect(report.confidenceScore).toBeGreaterThanOrEqual(5);
     expect(report.confidenceScore).toBeLessThanOrEqual(95);
     expect(report.widthRangeM[0]).toBeLessThanOrEqual(report.widthM);
-    expect(report.widthRangeM[1]).toBeGreaterThanOrEqual(report.widthM);
+    if (report.widthRangeM[1] === null) {
+      expect(report.lowerBoundOnly).toBe(true);
+    } else {
+      expect(report.widthRangeM[1]).toBeGreaterThanOrEqual(report.widthM);
+    }
     expect(report.meshObjText).toContain('o Video3D_Walls');
 
     const calibrated = calibrateVideoReportByWall(report, 0, 4.2);
@@ -1417,5 +1428,133 @@ describe('v0.10.0 freehand sketch, irregular rooms & local Video-to-3D', () => {
     const fit = fitArchitecturalRoomPolygon(pts, 50);
     expect(fit.normalizedPolygon.length).toBeGreaterThanOrEqual(6);
     expect(['l_shape', 'irregular']).toContain(fit.shapeKind);
+  });
+});
+
+describe('v0.11.0 video-to-3d deep highlights (CIELAB palette, Monte Carlo, colored PLY & height map)', () => {
+  it('computes gentle exposure gains and extracts dominant CIELAB room colors', () => {
+    const gains = computeExposureGains([60, 120, 220]);
+    expect(gains).toHaveLength(3);
+    expect(gains[0]).toBeGreaterThan(1.0);
+    expect(gains[2]).toBeLessThan(1.0);
+    for (const g of gains) {
+      expect(g).toBeGreaterThanOrEqual(0.75);
+      expect(g).toBeLessThanOrEqual(1.35);
+    }
+
+    const rgb: number[] = [];
+    for (let i = 0; i < 60; i++) rgb.push(240, 240, 235); // pared blanca cálida
+    for (let i = 0; i < 30; i++) rgb.push(140, 95, 60); // piso madera
+    for (let i = 0; i < 10; i++) rgb.push(40, 120, 200); // acento azul
+    const palette = extractDominantRoomColors(rgb, 3);
+    expect(palette.length).toBe(3);
+    expect(palette[0].sharePct).toBeGreaterThanOrEqual(palette[1].sharePct);
+    expect(palette[0].hex).toMatch(/^#[0-9a-f]{6}$/);
+  });
+
+  it('computes Monte Carlo 90% uncertainty ranges with lower-bound mode on missing walls', () => {
+    const wallPts = Array.from({ length: 24 }, (_, i) => {
+      const ang = (i / 24) * Math.PI * 2;
+      return { x: Math.cos(ang) * 2000, y: Math.sin(ang) * 1500 };
+    });
+
+    const full = runMonteCarloRoomUncertainty(wallPts, 4.0, 3.0, 12.0, {
+      scaleSource: 'camera',
+      coveragePct: 92,
+      keyframesUsed: 24,
+      fusedPointsCount: 200,
+      avgSharpness: 150,
+    });
+    expect(full.lowerBoundOnly).toBe(false);
+    expect(full.widthRangeM[1]).not.toBeNull();
+    expect(full.widthRangeM[0]).toBeLessThanOrEqual(4.0);
+    expect(full.widthRangeM[1]!).toBeGreaterThanOrEqual(4.0);
+
+    const cal = runMonteCarloRoomUncertainty(wallPts, 4.0, 3.0, 12.0, {
+      scaleSource: 'calibrated',
+      coveragePct: 92,
+      keyframesUsed: 24,
+      fusedPointsCount: 200,
+      avgSharpness: 150,
+    });
+    const fullSpread = full.areaRangeM2[1]! - full.areaRangeM2[0];
+    const calSpread = cal.areaRangeM2[1]! - cal.areaRangeM2[0];
+    expect(calSpread).toBeLessThanOrEqual(fullSpread);
+
+    const partial = runMonteCarloRoomUncertainty(wallPts, 4.0, 3.0, 12.0, {
+      scaleSource: 'camera',
+      coveragePct: 40,
+      keyframesUsed: 10,
+      fusedPointsCount: 50,
+      avgSharpness: 90,
+    });
+    expect(partial.lowerBoundOnly).toBe(true);
+    expect(partial.widthRangeM[1]).toBeNull();
+    expect(formatUncertaintyRange(partial.widthRangeM, 'm')).toContain('al menos');
+  });
+
+  it('parses colored ASCII .PLY clouds and toggles height heatmap losslessly', () => {
+    const ply = [
+      'ply',
+      'format ascii 1.0',
+      'element vertex 3',
+      'property float x',
+      'property float y',
+      'property float z',
+      'property uchar red',
+      'property uchar green',
+      'property uchar blue',
+      'end_header',
+      '0.0 0.0 0.0 255 0 0',
+      '2.0 1.2 0.0 0 255 0',
+      '4.0 2.4 0.0 0 0 255',
+    ].join('\n');
+
+    const group = parseAsciiPlyToGroup(ply);
+    expect(group.children.length).toBe(1);
+    const pts = group.children[0] as unknown as { geometry: { getAttribute(name: string): { array: Float32Array } } };
+    expect(pts.geometry.getAttribute('position').array.length).toBe(9);
+    expect(pts.geometry.getAttribute('color').array[0]).toBeCloseTo(1, 2);
+
+    setScanColorMode(group, 'height');
+    const heatR0 = pts.geometry.getAttribute('color').array[0];
+    expect(heatR0).toBeLessThan(0.2);
+
+    setScanColorMode(group, 'original');
+    expect(pts.geometry.getAttribute('color').array[0]).toBeCloseTo(1, 2);
+  });
+
+  it('emits colored PLY, dominant palette & uncertainty fields from Video-to-3D', () => {
+    const frameRgba = new Uint8ClampedArray(64 * 48 * 4);
+    for (let y = 0; y < 48; y++) {
+      for (let x = 0; x < 64; x++) {
+        const o = (y * 64 + x) * 4;
+        const isCeil = y < 12;
+        const isFloor = y > 34;
+        const r = isCeil ? 235 : isFloor ? 120 : ((x >> 3) % 2 === 0 ? 190 : 165);
+        const g = isCeil ? 235 : isFloor ? 95 : ((x >> 3) % 2 === 0 ? 185 : 160);
+        const b = isCeil ? 240 : isFloor ? 70 : ((x >> 3) % 2 === 0 ? 180 : 155);
+        frameRgba[o] = r;
+        frameRgba[o + 1] = g;
+        frameRgba[o + 2] = b;
+        frameRgba[o + 3] = 255;
+      }
+    }
+    const frames = Array.from({ length: 6 }, (_, i) => ({
+      rgba: frameRgba,
+      width: 64,
+      height: 48,
+      timeSec: i * 1.0,
+      sharpness: 160,
+    }));
+    const report = reconstructFromVideoFrames(frames, {
+      cameraHeightMm: 1500,
+      ceilingHeightMm: 2400,
+      durationSec: 6,
+    });
+    expect(report.plyText).toContain('format ascii 1.0');
+    expect(report.plyText).toContain('property uchar red');
+    expect(Array.isArray(report.palette)).toBe(true);
+    expect(typeof report.lowerBoundOnly).toBe('boolean');
   });
 });

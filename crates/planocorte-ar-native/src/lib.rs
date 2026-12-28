@@ -74,13 +74,18 @@ struct VoxelCell {
     last_frame: u32,
     sem_class: u8,
     sem_votes: u8,
-    _pad: u16,
+    views: u16,
 }
 
 impl VoxelCell {
     #[inline]
     fn centroid(self) -> (f32, f32, f32) {
         (self.mean_x, self.mean_y, self.mean_z)
+    }
+
+    #[inline]
+    fn is_confirmed(self) -> bool {
+        self.views >= 2
     }
 
     #[inline]
@@ -92,7 +97,10 @@ impl VoxelCell {
             self.mean_y += (y - self.mean_y) * inv;
             self.mean_z += (z - self.mean_z) * inv;
         }
-        self.last_frame = frame;
+        if self.last_frame != frame {
+            self.views = self.views.saturating_add(1);
+            self.last_frame = frame;
+        }
     }
 
     /// Votación de mayoría Boyer-Moore en O(1) para consenso semántico multi-cuadro.
@@ -248,7 +256,7 @@ impl VoxelFusionEngine {
         let now_frame = self.frame_counter;
         let before = self.voxels.len();
         self.voxels.retain(|_, cell| {
-            cell.count >= 2 || now_frame.saturating_sub(cell.last_frame) <= max_age_frames
+            cell.is_confirmed() || now_frame.saturating_sub(cell.last_frame) <= max_age_frames
         });
         before.saturating_sub(self.voxels.len())
     }
@@ -366,6 +374,26 @@ impl VoxelFusionEngine {
                     continue;
                 }
 
+                // Filtro de flying pixels 2D (evita fantasmas en bordes objeto/fondo)
+                if fast_bounds_ok && u >= step && u + step < width && v >= step && v + step < height {
+                    let max_jump = ((depth_mm as f32) * 0.14).max(180.0);
+                    let dl_off = d_row + (u - step) * depth_pixel_stride;
+                    let dr_off = d_row + (u + step) * depth_pixel_stride;
+                    let du_off = (v - step) * depth_row_stride + u * depth_pixel_stride;
+                    let dd_off = (v + step) * depth_row_stride + u * depth_pixel_stride;
+                    let dl = u16::from_le_bytes([depth_u16_le[dl_off], depth_u16_le[dl_off + 1]]);
+                    let dr = u16::from_le_bytes([depth_u16_le[dr_off], depth_u16_le[dr_off + 1]]);
+                    let du = u16::from_le_bytes([depth_u16_le[du_off], depth_u16_le[du_off + 1]]);
+                    let dd = u16::from_le_bytes([depth_u16_le[dd_off], depth_u16_le[dd_off + 1]]);
+                    let flying = (dl >= MIN_DEPTH_MM && (dl as f32 - depth_mm as f32).abs() > max_jump)
+                        || (dr >= MIN_DEPTH_MM && (dr as f32 - depth_mm as f32).abs() > max_jump)
+                        || (du >= MIN_DEPTH_MM && (du as f32 - depth_mm as f32).abs() > max_jump)
+                        || (dd >= MIN_DEPTH_MM && (dd as f32 - depth_mm as f32).abs() > max_jump);
+                    if flying {
+                        continue;
+                    }
+                }
+
                 let z_m = (depth_mm as f32) * 0.001;
                 // Espacio cámara ARCore: +X derecha, +Y arriba, -Z adelante
                 let xc = (u as f32 - cx) * z_m * inv_fx;
@@ -399,7 +427,7 @@ impl VoxelFusionEngine {
                             last_frame: current_frame,
                             sem_class: SEM_UNKNOWN,
                             sem_votes: 0,
-                            _pad: 0,
+                            views: 1,
                         });
                     }
                 }
@@ -751,6 +779,20 @@ impl VoxelFusionEngine {
                             continue;
                         }
                         let z_m = (1.0 / inv_z).clamp(0.45, 7.0);
+                        // Filtro flying pixel en profundidad neuronal (gradiente relativo >= 0.05)
+                        if ux > 0 && ux + 1 < nd_w && vy > 0 && vy + 1 < nd_h {
+                            let inv_l = a * neural_depth[vy * nd_w + (ux - 1)] + b;
+                            let inv_r = a * neural_depth[vy * nd_w + (ux + 1)] + b;
+                            let inv_u = a * neural_depth[(vy - 1) * nd_w + ux] + b;
+                            let inv_d = a * neural_depth[(vy + 1) * nd_w + ux] + b;
+                            if inv_l > 0.12 && inv_r > 0.12 && inv_u > 0.12 && inv_d > 0.12 {
+                                let gx = (1.0 / inv_r - 1.0 / inv_l).abs() * 0.5;
+                                let gy = (1.0 / inv_d - 1.0 / inv_u).abs() * 0.5;
+                                if gx.max(gy) / z_m >= 0.05 {
+                                    continue;
+                                }
+                            }
+                        }
                         let xc = (un * base_w - cx) * z_m * inv_fx;
                         let yc = -dy_norm * z_m;
                         let zc = -z_m;
@@ -781,7 +823,7 @@ impl VoxelFusionEngine {
                                     last_frame: current_frame,
                                     sem_class: SEM_UNKNOWN,
                                     sem_votes: 0,
-                                    _pad: 0,
+                                    views: 1,
                                 };
                                 cell.vote_semantic(cls);
                                 e.insert(cell);
@@ -881,7 +923,7 @@ impl VoxelFusionEngine {
             let mut best_t = f32::INFINITY;
             for (nx, ny, nz) in NEIGHBORS {
                 if let Some(cell) = self.voxels.get(&(vx + nx, vy + ny, vz + nz)) {
-                    if cell.count < 2 {
+                    if !cell.is_confirmed() {
                         continue;
                     }
                     let rx = cell.mean_x - ox;
@@ -935,7 +977,7 @@ impl VoxelFusionEngine {
     }
 
     pub fn confirmed_voxel_count(&self) -> usize {
-        self.voxels.values().filter(|c| c.count >= 2).count()
+        self.voxels.values().filter(|c| c.is_confirmed()).count()
     }
 
     pub fn estimated_ceiling_mm(&self, floor_y_opt: Option<f32>) -> i32 {
@@ -945,7 +987,7 @@ impl VoxelFusionEngine {
         let confirmed_ys: Vec<f32> = self
             .voxels
             .values()
-            .filter(|c| c.count >= 2)
+            .filter(|c| c.is_confirmed())
             .map(|c| c.centroid().1)
             .collect();
         if confirmed_ys.len() < 10 {
@@ -980,7 +1022,7 @@ impl VoxelFusionEngine {
         let now_frame = self.frame_counter;
         let valid_cam = cam_x.is_finite() && cam_z.is_finite();
         let is_visible = |c: &VoxelCell| -> bool {
-            c.count >= 2 || now_frame.saturating_sub(c.last_frame) <= 4
+            c.is_confirmed() || now_frame.saturating_sub(c.last_frame) <= 4
         };
         let is_near_or_fresh = |c: &VoxelCell| -> bool {
             if now_frame.saturating_sub(c.last_frame) <= 4 {
@@ -1079,7 +1121,7 @@ impl VoxelFusionEngine {
         let confirmed: Vec<(f32, f32, f32)> = self
             .voxels
             .values()
-            .filter(|c| c.count >= 2)
+            .filter(|c| c.is_confirmed())
             .map(|c| c.centroid())
             .collect();
         if confirmed.len() < 20 {
@@ -1362,7 +1404,7 @@ impl VoxelFusionEngine {
         let mut confirmed_keys: Vec<(i32, i32, i32)> = self
             .voxels
             .iter()
-            .filter_map(|(&k, c)| if c.count >= 2 { Some(k) } else { None })
+            .filter_map(|(&k, c)| if c.is_confirmed() { Some(k) } else { None })
             .collect();
         if confirmed_keys.is_empty() {
             return (String::new(), false);
@@ -1532,7 +1574,7 @@ impl VoxelFusionEngine {
 
         let mut vox_added = 0usize;
         for c in self.voxels.values() {
-            if c.count < 2 {
+            if !c.is_confirmed() {
                 continue;
             }
             // Ignorar muebles/cortinas clasificados con consenso por SegFormer ADE20K
@@ -1554,7 +1596,7 @@ impl VoxelFusionEngine {
         }
         if vox_added < 20 {
             for c in self.voxels.values() {
-                if c.count >= 2
+                if c.is_confirmed()
                     && !(c.sem_class == SEM_OBSTACLE && c.sem_votes >= 2)
                     && c.mean_y >= band2_min
                     && c.mean_y <= ceil_y
@@ -1566,7 +1608,7 @@ impl VoxelFusionEngine {
         }
         if vox_added < 16 {
             for c in self.voxels.values() {
-                if c.count >= 2 && !(c.sem_class == SEM_OBSTACLE && c.sem_votes >= 2) {
+                if c.is_confirmed() && !(c.sem_class == SEM_OBSTACLE && c.sem_votes >= 2) {
                     push_sample(c.mean_x, c.mean_z, 1.0);
                 }
             }
@@ -2118,7 +2160,7 @@ impl VoxelFusionEngine {
             let mut sem_win_bins = vec![0u16; nbins];
 
             for c in self.voxels.values() {
-                if c.count < 2 {
+                if !c.is_confirmed() {
                     continue;
                 }
                 let rx = c.mean_x - ax;
@@ -2990,7 +3032,7 @@ mod tests {
     #[test]
     fn extracts_clean_rectangle_from_high_slice_ignoring_furniture_clutter() {
         let mut eng = VoxelFusionEngine::new();
-        let add_pt = |e: &mut VoxelFusionEngine, x: f32, y: f32, z: f32| {
+        let add_pt = |e: &mut VoxelFusionEngine, x: f32, y: f32, z: f32, frame: u32| {
             let key = VoxelFusionEngine::world_to_voxel(x, y, z);
             let cell = e.voxels.entry(key).or_insert(VoxelCell {
                 mean_x: 0.0,
@@ -3000,31 +3042,31 @@ mod tests {
                 last_frame: 0,
                 sem_class: SEM_UNKNOWN,
                 sem_votes: 0,
-                _pad: 0,
+                views: 0,
             });
-            cell.push(x, y, z, 0);
+            cell.push(x, y, z, frame);
             if y < e.min_y { e.min_y = y; }
             if y > e.max_y { e.max_y = y; }
             e.has_bounds = true;
         };
 
-        for _pass in 0..2 {
+        for pass in 1..=2u32 {
             for yi in 0..16 {
                 let y = yi as f32 * 0.15;
                 for xi in 0..40 {
                     let x = xi as f32 * 0.1;
-                    add_pt(&mut eng, x, y, 0.0);
-                    add_pt(&mut eng, x, y, 3.0);
+                    add_pt(&mut eng, x, y, 0.0, pass);
+                    add_pt(&mut eng, x, y, 3.0, pass);
                 }
                 for zi in 0..30 {
                     let z = zi as f32 * 0.1;
-                    add_pt(&mut eng, 0.0, y, z);
-                    add_pt(&mut eng, 4.0, y, z);
+                    add_pt(&mut eng, 0.0, y, z, pass);
+                    add_pt(&mut eng, 4.0, y, z, pass);
                 }
             }
             for xi in 8..22 {
                 for zi in 6..18 {
-                    add_pt(&mut eng, xi as f32 * 0.1, 0.75, zi as f32 * 0.1);
+                    add_pt(&mut eng, xi as f32 * 0.1, 0.75, zi as f32 * 0.1, pass);
                 }
             }
         }
@@ -3071,7 +3113,7 @@ mod tests {
                     last_frame: 0,
                     sem_class: SEM_UNKNOWN,
                     sem_votes: 0,
-                    _pad: 0,
+                    views: 1,
                 },
             );
         }
@@ -3086,7 +3128,7 @@ mod tests {
                 last_frame: 0,
                 sem_class: SEM_UNKNOWN,
                 sem_votes: 0,
-                _pad: 0,
+                views: 3,
             },
         );
         eng.frame_counter = 25;
@@ -3111,7 +3153,7 @@ mod tests {
                         last_frame: 10,
                         sem_class: SEM_UNKNOWN,
                         sem_votes: 0,
-                        _pad: 0,
+                        views: 2,
                     },
                 );
             }
@@ -3149,7 +3191,7 @@ mod tests {
                     last_frame: 1,
                     sem_class: SEM_UNKNOWN,
                     sem_votes: 0,
-                    _pad: 0,
+                    views: 2,
                 },
             );
             if y < e.min_y { e.min_y = y; }
@@ -3228,10 +3270,10 @@ mod tests {
                 last_frame: 1,
                 sem_class: SEM_UNKNOWN,
                 sem_votes: 0,
-                _pad: 0,
+                views: 1,
             },
         );
-        // Pared confirmada (count >= 2) a 3.0 m en -Z
+        // Pared confirmada (views >= 2) a 3.0 m en -Z
         let wall_key = VoxelFusionEngine::world_to_voxel(0.0, 1.5, -3.0);
         eng.voxels.insert(
             wall_key,
@@ -3243,7 +3285,7 @@ mod tests {
                 last_frame: 2,
                 sem_class: SEM_UNKNOWN,
                 sem_votes: 0,
-                _pad: 0,
+                views: 3,
             },
         );
 
@@ -3296,7 +3338,7 @@ mod tests {
                     last_frame: 5,
                     sem_class: SEM_UNKNOWN,
                     sem_votes: 0,
-                    _pad: 0,
+                    views: 3,
                 },
             );
             if y < e.min_y { e.min_y = y; }
@@ -3402,7 +3444,7 @@ mod tests {
                     last_frame: 5,
                     sem_class: cls,
                     sem_votes: 3,
-                    _pad: 0,
+                    views: 3,
                 },
             );
             if y < e.min_y { e.min_y = y; }
@@ -3449,7 +3491,7 @@ mod tests {
                     last_frame: 4,
                     sem_class: SEM_WALL,
                     sem_votes: 2,
-                    _pad: 0,
+                    views: 3,
                 },
             );
             if y < e.min_y { e.min_y = y; }
@@ -3472,5 +3514,48 @@ mod tests {
 
         let poly = eng.extract_closed_perimeter_mm(Some(0.0), Some(2.4));
         assert!(poly.len() >= 6, "no debe aplanar planta en U a 4 esquinas: poly={poly:?}");
+    }
+
+    #[test]
+    fn filters_flying_pixels_and_requires_two_distinct_views() {
+        assert_eq!(std::mem::size_of::<VoxelCell>(), 24);
+        let mut cell = VoxelCell {
+            mean_x: 1.0,
+            mean_y: 1.0,
+            mean_z: -2.0,
+            count: 1,
+            last_frame: 1,
+            sem_class: SEM_UNKNOWN,
+            sem_votes: 0,
+            views: 1,
+        };
+        // Dos hits en el MISMO cuadro NO deben confirmar el vóxel
+        cell.push(1.01, 1.0, -2.0, 1);
+        assert_eq!(cell.views, 1);
+        assert!(!cell.is_confirmed());
+        // Hit en un cuadro DISTINTO sí lo confirma
+        cell.push(1.02, 1.0, -2.0, 2);
+        assert_eq!(cell.views, 2);
+        assert!(cell.is_confirmed());
+
+        // Probar filtro de flying pixels 2D en ingest_raw_depth
+        let mut eng = VoxelFusionEngine::new();
+        let w = 9usize;
+        let h = 9usize;
+        let mut depth = vec![0u8; w * h * 2];
+        let conf = vec![200u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let d_mm: u16 = if x == 4 && y == 4 { 1000 } else { 3000 };
+                let b = d_mm.to_le_bytes();
+                let o = (y * w + x) * 2;
+                depth[o] = b[0];
+                depth[o + 1] = b[1];
+            }
+        }
+        let mat = identity_mat();
+        eng.ingest_raw_depth(&depth, w * 2, 2, &conf, w, 1, w, h, 80.0, 80.0, 4.0, 4.0, &mat, 100, 1);
+        let has_flying_1m = eng.voxels.values().any(|c| (c.mean_z + 1.0).abs() < 0.25);
+        assert!(!has_flying_1m, "el flying pixel aislado a 1.0 m debe filtrarse");
     }
 }

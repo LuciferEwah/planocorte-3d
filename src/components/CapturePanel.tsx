@@ -542,7 +542,7 @@ export function CapturePanel({
         <input
           ref={scanInputRef}
           type="file"
-          accept=".obj,.glb,.gltf,.usdz,.stl"
+          accept=".obj,.ply,.glb,.gltf,.usdz,.stl"
           hidden
           onChange={(e) => handleScanFileChange(e.target.files?.[0] ?? null)}
         />

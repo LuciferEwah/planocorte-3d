@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { Eye, EyeOff, Layers, RotateCcw, Scale, Sun, X } from 'lucide-react';
-import { setScanGroupOpacity } from '../core/scanImporter';
+import { Eye, EyeOff, Layers, Palette, RotateCcw, Ruler, Scale, Sun, X } from 'lucide-react';
+import { setScanColorMode, setScanGroupOpacity, type ScanColorMode } from '../core/scanImporter';
 import {
   applyBatchedExplodeFactor,
   buildBatchedViewportGroup,
@@ -122,6 +122,8 @@ function Viewport3DInner({
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const projectGroupRef = useRef<THREE.Group | null>(null);
   const scanHolderRef = useRef<THREE.Group | null>(null);
+  const rulerGroupRef = useRef<THREE.Group | null>(null);
+  const rulerPtsRef = useRef<THREE.Vector3[]>([]);
   const gridRef = useRef<THREE.GridHelper | null>(null);
   const dirLightRef = useRef<THREE.DirectionalLight | null>(null);
   const explodeFactorRef = useRef(explodeFactor);
@@ -146,6 +148,16 @@ function Viewport3DInner({
   const [selectedPiece, setSelectedPiece] = useState<PieceUserData | null>(null);
   const [activePreset, setActivePreset] = useState<CameraPreset>('iso');
   const [shadowsEnabled, setShadowsEnabled] = useState(false);
+  const [rulerMode, setRulerMode] = useState(false);
+  const rulerModeRef = useRef(false);
+  rulerModeRef.current = rulerMode;
+  const [rulerMeasurement, setRulerMeasurement] = useState<{
+    distM: number;
+    dxMm: number;
+    dyMm: number;
+    dzMm: number;
+  } | null>(null);
+  const [scanColorMode, setScanColorModeState] = useState<ScanColorMode>('original');
   const [wallMode, setWallMode] = useState<WallDisplayMode>(() => (showWalls ? 'cutaway' : 'hidden'));
   const wallModeRef = useRef<WallDisplayMode>(wallMode);
 
@@ -313,6 +325,11 @@ function Viewport3DInner({
     scanHolder.name = 'Escaneo_Holder';
     scene.add(scanHolder);
     scanHolderRef.current = scanHolder;
+
+    const rulerGroup = new THREE.Group();
+    rulerGroup.name = 'Regla_3D';
+    scene.add(rulerGroup);
+    rulerGroupRef.current = rulerGroup;
 
     applyCameraPreset('iso');
 
@@ -547,7 +564,7 @@ function Viewport3DInner({
     };
 
     const onPointerUp = (e: PointerEvent) => {
-      if (activePointers.size === 1 && downPos && projectGroupRef.current) {
+      if (activePointers.size === 1 && downPos) {
         const moved = Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y);
         if (moved < 6) {
           const rect = canvas.getBoundingClientRect();
@@ -556,16 +573,60 @@ function Viewport3DInner({
             -((e.clientY - rect.top) / rect.height) * 2 + 1
           );
           raycaster.setFromCamera(ndc, camera);
-          const hit = pickBatchedPieceByRay(
-            projectGroupRef.current,
-            raycaster.ray,
-            explodeFactorRef.current
-          );
-          if (hit) {
-            setSelectedPiece(hit);
-            onSelectModelRef.current?.(hit.modelId);
-          } else {
-            setSelectedPiece(null);
+
+          if (rulerModeRef.current) {
+            const targets: THREE.Object3D[] = [];
+            if (projectGroupRef.current) targets.push(projectGroupRef.current);
+            if (scanHolderRef.current && scanHolderRef.current.children.length > 0) {
+              targets.push(scanHolderRef.current);
+            }
+            raycaster.params.Points = { threshold: 0.14 };
+            const hits = raycaster.intersectObjects(targets, true);
+            const pt = hits[0]?.point;
+            if (pt && rulerGroupRef.current) {
+              const pts = rulerPtsRef.current;
+              if (pts.length >= 2) {
+                while (rulerGroupRef.current.children.length > 0) {
+                  const ch = rulerGroupRef.current.children[0];
+                  rulerGroupRef.current.remove(ch);
+                }
+                pts.length = 0;
+                setRulerMeasurement(null);
+              }
+              pts.push(pt.clone());
+              const sphere = new THREE.Mesh(
+                new THREE.SphereGeometry(0.055, 12, 12),
+                new THREE.MeshBasicMaterial({ color: 0xf59e0b })
+              );
+              sphere.position.copy(pt);
+              rulerGroupRef.current.add(sphere);
+
+              if (pts.length === 2) {
+                const lineGeom = new THREE.BufferGeometry().setFromPoints([pts[0], pts[1]]);
+                const lineMat = new THREE.LineBasicMaterial({ color: 0xfbbf24 });
+                rulerGroupRef.current.add(new THREE.Line(lineGeom, lineMat));
+                const distM = pts[0].distanceTo(pts[1]);
+                setRulerMeasurement({
+                  distM,
+                  dxMm: Math.round(Math.abs(pts[1].x - pts[0].x) * 1000),
+                  dyMm: Math.round(Math.abs(pts[1].y - pts[0].y) * 1000),
+                  dzMm: Math.round(Math.abs(pts[1].z - pts[0].z) * 1000),
+                });
+              }
+              markDirty();
+            }
+          } else if (projectGroupRef.current) {
+            const hit = pickBatchedPieceByRay(
+              projectGroupRef.current,
+              raycaster.ray,
+              explodeFactorRef.current
+            );
+            if (hit) {
+              setSelectedPiece(hit);
+              onSelectModelRef.current?.(hit.modelId);
+            } else {
+              setSelectedPiece(null);
+            }
           }
         }
       }
@@ -651,6 +712,11 @@ function Viewport3DInner({
         disposeObject3D(projectGroupRef.current);
         scene.remove(projectGroupRef.current);
         projectGroupRef.current = null;
+      }
+      if (rulerGroupRef.current) {
+        disposeObject3D(rulerGroupRef.current);
+        scene.remove(rulerGroupRef.current);
+        rulerGroupRef.current = null;
       }
       grid.geometry.dispose();
       if (Array.isArray(grid.material)) {
@@ -802,6 +868,7 @@ function Viewport3DInner({
       externalScan.scale.setScalar(scanTransform.scale);
       externalScan.rotation.y = (-scanTransform.rotationDeg * Math.PI) / 180;
       setScanGroupOpacity(externalScan, scanTransform.opacity);
+      setScanColorMode(externalScan, scanColorMode);
       holder.position.set(
         (bounds.centerX + scanTransform.offsetXMm) * MM_TO_M,
         0,
@@ -813,7 +880,19 @@ function Viewport3DInner({
       rendererRef.current.shadowMap.needsUpdate = true;
     }
     markDirtyRef.current();
-  }, [externalScan, scanTransform, room]);
+  }, [externalScan, scanTransform, room, scanColorMode]);
+
+  const handleClearRuler = () => {
+    rulerPtsRef.current.length = 0;
+    if (rulerGroupRef.current) {
+      disposeObject3D(rulerGroupRef.current);
+      while (rulerGroupRef.current.children.length > 0) {
+        rulerGroupRef.current.remove(rulerGroupRef.current.children[0]);
+      }
+    }
+    setRulerMeasurement(null);
+    markDirtyRef.current();
+  };
 
   const wallTitle =
     wallMode === 'cutaway'
@@ -852,6 +931,37 @@ function Viewport3DInner({
         </div>
 
         <div className="hud-actions">
+          <button
+            type="button"
+            className={`hud-icon-btn ${rulerMode ? 'active-hud-btn' : ''}`}
+            onClick={() => {
+              setRulerMode((v) => {
+                if (v) handleClearRuler();
+                return !v;
+              });
+            }}
+            title={rulerMode ? 'Desactivar Regla 3D' : 'Medir 2 puntos en 3D (Regla)'}
+            aria-label="Regla 3D"
+          >
+            <Ruler size={15} />
+          </button>
+          {externalScan && (
+            <button
+              type="button"
+              className={`hud-icon-btn ${scanColorMode === 'height' ? 'active-hud-btn' : ''}`}
+              onClick={() =>
+                setScanColorModeState((m) => (m === 'original' ? 'height' : 'original'))
+              }
+              title={
+                scanColorMode === 'height'
+                  ? 'Nube: Color por altura (clic: original)'
+                  : 'Nube: Original (clic: color por altura)'
+              }
+              aria-label="Alternar color por altura"
+            >
+              <Palette size={15} />
+            </button>
+          )}
           <button
             type="button"
             className={`hud-icon-btn ${shadowsEnabled ? 'active-hud-btn' : ''}`}
@@ -899,6 +1009,26 @@ function Viewport3DInner({
           </button>
         </div>
       </div>
+
+      {rulerMode && (
+        <div className="ruler-hud-pill" role="status">
+          {rulerMeasurement ? (
+            <>
+              <strong className="mono">
+                {rulerMeasurement.distM.toFixed(2)} m ({Math.round(rulerMeasurement.distM * 1000)} mm)
+              </strong>
+              <span className="muted-text mono">
+                ΔX {rulerMeasurement.dxMm} · ΔY {rulerMeasurement.dyMm} · ΔZ {rulerMeasurement.dzMm}
+              </span>
+              <button type="button" className="banner-close" onClick={handleClearRuler} aria-label="Limpiar regla">
+                <X size={13} />
+              </button>
+            </>
+          ) : (
+            <span>Regla 3D activa: toca 2 puntos en la escena para medir</span>
+          )}
+        </div>
+      )}
 
       {selectedPiece && (
         <div className="piece-inspector" role="status">
